@@ -220,3 +220,89 @@ fn worker_credit_covers_live_and_peak_capacity() {
         crate::diagnostics::TEST_ENLARGE.set(false);
     }
 }
+
+#[test]
+fn split_sa_credit_survives_projection_and_emission_errors() {
+    let mut bases = random_bases(84512);
+    let (a, b) = (bases(200), bases(200));
+    let name = vec![b'X'; 24 * 1024];
+    let fixture = Pairs::new(
+        &[
+            b"ACGT\n>".as_slice(),
+            &name,
+            b"a\n",
+            &a,
+            b"\n>",
+            &name,
+            b"b\n",
+            &b,
+        ]
+        .concat(),
+    );
+    let path = fixture.dir.path().join("split.fq");
+    fs::write(
+        &path,
+        [
+            b"@split\n".as_slice(),
+            &a[40..120],
+            &b[50..130],
+            b"\n+\n",
+            &[b'I'; 160],
+            b"\n",
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let batch = InputReader::new(vec![FastqInput::single(path)], 4096)
+        .unwrap()
+        .next_batch()
+        .unwrap()
+        .unwrap();
+    let memory = MemoryBudget::new(32 << 20).unwrap();
+    let worker = MappingWorkers {
+        context: MapperRunContext {
+            reference: &fixture.reference,
+            index: std::slice::from_ref(&fixture.index),
+            mode: AnalysisMode::Dna,
+            interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
+        },
+        config: config(32 << 20),
+        progress_reserve_bytes: 0,
+        memory: &memory,
+        mapper_stats: None,
+        cancelled: &AtomicBool::new(false),
+    };
+    for fail in [false, true] {
+        let mut scratch = WorkerScratch::default();
+        let mut during = 0;
+        MEASURE.set(Some(Heap::default()));
+        let result = worker.map_batch(&batch, &mut scratch, |record, work| {
+            assert_eq!(record.as_record().sources.len(), 2);
+            during = memory.snapshot().current_bytes;
+            crate::output::bam::project_and_encode_with_scratch(
+                record.as_record(),
+                &fixture.reference,
+                "worker",
+                &mut work.bam,
+            )
+            .unwrap();
+            assert!(work.bam.heap_bytes() > 32 * 1024);
+            if fail {
+                Err(RuntimeError::Sink(String::new()))
+            } else {
+                Ok(())
+            }
+        });
+        if fail {
+            assert!(matches!(result, Err(RuntimeError::Sink(_))));
+        } else {
+            result.unwrap();
+        }
+        let retained = memory.snapshot().current_bytes;
+        assert!(retained < during && retained == MEASURE.get().unwrap().credit);
+        drop(scratch);
+        let h = MEASURE.take().unwrap();
+        assert!(!h.underflow && h.excess == 0 && h.live == 0, "{h:?}");
+        assert_eq!(memory.snapshot().current_bytes, 0);
+    }
+}

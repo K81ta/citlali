@@ -125,22 +125,21 @@ impl MappingWorkers<'_> {
                     return Err(RuntimeError::Cancelled);
                 }
                 let mut flags = Events::default();
-                #[cfg(feature = "diagnostics")]
-                let ordinal = job.ordinal();
-                #[cfg(feature = "diagnostics")]
-                crate::diagnostics::begin_mapping();
-                let record = mapper
-                    .finish(job, self.context, self.config.max_mate_gap, &mut flags)
-                    .map_err(|e| RuntimeError::Mapper(e.to_string()))?;
-                #[cfg(feature = "diagnostics")]
-                crate::diagnostics::finish_mapping(ordinal);
+                let record = {
+                    #[cfg(feature = "diagnostics")]
+                    let _trace = crate::diagnostics::begin_mapping(job.ordinal());
+                    mapper
+                        .finish(job, self.context, self.config.max_mate_gap, &mut flags)
+                        .map_err(|e| RuntimeError::Mapper(e.to_string()))?
+                };
                 if self.mapper_stats.is_some() {
                     counts.add(flags);
                 }
                 // Pre-admit exceptional SA tag growth on split records with
                 // unusually long contig names before emission allocates them.
                 let sources = &record.as_record().sources;
-                let sa_guard = if sources.len() > 1 {
+                let prior = credit.accounted_bytes;
+                if sources.len() > 1 {
                     let per_sa: usize = sources
                         .iter()
                         .map(|s| {
@@ -152,38 +151,24 @@ impl MappingWorkers<'_> {
                         })
                         .fold(0usize, usize::saturating_add);
                     let sa_est = per_sa.saturating_mul(sources.len().saturating_mul(2));
-                    if sa_est > projection {
-                        let extra = sa_est - projection;
-                        match credit
-                            .budget
-                            .try_acquire_now(extra, credit.progress_reserve_bytes)?
-                        {
-                            Some(guard) => Some(guard),
-                            None => {
-                                let snapshot = credit.budget.snapshot();
-                                return Err(MemoryError::MemoryUnavailable {
-                                    requested_bytes: extra,
-                                    reserved_progress_bytes: credit.progress_reserve_bytes,
-                                    current_bytes: snapshot.current_bytes,
-                                    limit_bytes: snapshot.limit_bytes,
-                                }
-                                .into());
-                            }
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                emit(record, &mut scratch.projection)?;
-                drop(sa_guard);
-                let capacity = scratch.projection.capacity();
-                if capacity > projection {
-                    reserved = reserved.saturating_add(capacity - projection);
-                    credit.ensure_at_least(reserved)?;
-                    projection = capacity;
+                    credit.ensure_at_least(
+                        reserved.saturating_add(sa_est.saturating_sub(projection)),
+                    )?;
+                    #[cfg(test)]
+                    super::tests::admission::credit(credit.accounted_bytes);
                 }
+                // Settle the same account before propagating an emission
+                // error. Retained buffers stay charged throughout.
+                let emitted = emit(record, &mut scratch.projection);
+                let capacity = scratch.projection.capacity();
+                if capacity > projection || credit.accounted_bytes > prior {
+                    reserved = reserved.saturating_add(capacity.saturating_sub(projection));
+                    projection = projection.max(capacity);
+                    credit.ensure(reserved.max(prior))?;
+                    #[cfg(test)]
+                    super::tests::admission::credit(credit.accounted_bytes);
+                }
+                emitted?;
             }
         }
         debug_assert!(mapper.retained_bytes() <= resident);

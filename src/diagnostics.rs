@@ -367,16 +367,21 @@ struct MaskCounts {
     state_dependent: u64,
 }
 
-/// Start the trace of the next fragment on this worker.
-pub(crate) fn begin_mapping() {
+pub(crate) struct MappingGuard(u64);
+
+/// Always drain this worker's trace, including on a mapping error.
+pub(crate) fn begin_mapping(ordinal: u64) -> MappingGuard {
     if active() {
         MAPPING.set(Some(Box::default()));
     }
+    MappingGuard(ordinal)
 }
 
-pub(crate) fn finish_mapping(ordinal: u64) {
-    if let Some(trace) = MAPPING.take() {
-        fragment(ordinal, |f| f.mapping = trace);
+impl Drop for MappingGuard {
+    fn drop(&mut self) {
+        if let Some(trace) = MAPPING.take() {
+            fragment(self.0, |f| f.mapping = trace);
+        }
     }
 }
 
