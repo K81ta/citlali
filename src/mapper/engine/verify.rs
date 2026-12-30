@@ -556,8 +556,7 @@ impl<'a> FlankProfile<'a> {
 pub(super) struct NeutralProfile<'a> {
     reference: &'a CanonicalReference,
     contigs: ContigCursor<'a>,
-    words: [ScoreWord; MAX_BASES.div_ceil(16)],
-    words_len: usize,
+    words: [[ScoreWord; WORDS]; 2],
     packable: bool,
     first: usize,
     len: usize,
@@ -571,31 +570,33 @@ impl<'a> NeutralProfile<'a> {
         reference: &'a CanonicalReference,
     ) -> Self {
         let len = bases.len();
-        let mut words = [ScoreWord::default(); MAX_BASES.div_ceil(16)];
+        let mut words = [[ScoreWord::default(); WORDS]; 2];
         let mut packable = true;
         for i in 0..len {
-            let w = &mut words[i / 16];
-            let shift = 4 * (15 - i % 16);
             let base = match arm.orientation {
                 GenomicOrientation::Forward => bases[i],
                 GenomicOrientation::Reverse => crate::output::complement_base(bases[len - 1 - i]),
             };
-            for (k, chem) in [ChemistryComparison::C2T, ChemistryComparison::G2A]
-                .into_iter()
-                .enumerate()
-            {
-                w.accept[k] |= u64::from(accepted(base, chem)) << shift;
-            }
-            w.refund[0] |= u64::from(base == b'A') << shift;
-            w.refund[1] |= u64::from(base == b'T') << shift;
             packable &= penalties[i] < 16;
-            w.weights |= u64::from(penalties[i]) << shift;
+            for (phase, row) in words.iter_mut().enumerate() {
+                let j = 1 + phase + i;
+                let w = &mut row[j / 16];
+                let shift = 4 * (15 - j % 16);
+                for (k, chem) in [ChemistryComparison::C2T, ChemistryComparison::G2A]
+                    .into_iter()
+                    .enumerate()
+                {
+                    w.accept[k] |= u64::from(accepted(base, chem)) << shift;
+                }
+                w.refund[0] |= u64::from(base == b'A') << shift;
+                w.refund[1] |= u64::from(base == b'T') << shift;
+                w.weights |= u64::from(penalties[i]) << shift;
+            }
         }
         Self {
             reference,
             contigs: ContigCursor::new(reference),
             words,
-            words_len: len.div_ceil(16),
             packable,
             first: usize::from(arm.chemistry == ChemistryComparison::G2A),
             len,
@@ -603,6 +604,15 @@ impl<'a> NeutralProfile<'a> {
     }
 
     pub(super) fn score(&mut self, start: i64, min_score: i32) -> Option<[i32; 2]> {
+        self.rank::<false>(start, min_score).map(|p| p.0)
+    }
+
+    #[inline]
+    pub(super) fn rank<const FLANKS: bool>(
+        &mut self,
+        start: i64,
+        min_score: i32,
+    ) -> Option<([i32; 2], [u32; 2])> {
         let start = u64::try_from(start).ok()?;
         // None requests both exact scalar comparisons from the caller.
         if !self.packable {
@@ -611,7 +621,7 @@ impl<'a> NeutralProfile<'a> {
         let begin = start.checked_sub(1)?;
         self.contigs.locate(begin, self.len as u64 + 2)?;
         // Validate exactly the same rounded words as may_be_irregular, including
-        // the unused nibbles beside the two flanks. Align them as we score.
+        // the unused nibbles beside the two flanks. Padding has zero cost.
         let bytes = self.reference.packed_bases();
         let first = (begin / 2) as usize;
         let offset = 1 + (begin & 1) as usize;
@@ -627,10 +637,11 @@ impl<'a> NeutralProfile<'a> {
         if !CanonicalReference::definite(word) {
             return None;
         }
-        let shift = offset * 4;
         let mut score = [2 * self.len as i32; 2];
-        let mut previous = word >> (64 - shift);
-        for w in &self.words[..self.words_len] {
+        let mut previous = 0u64;
+        let (mut left, mut refunded) = (0, 0);
+        let split = offset + self.len / 2;
+        for (i, w) in self.words[offset - 1][..words].iter().enumerate() {
             let next = if let Some(next) = chunks.next() {
                 if !CanonicalReference::definite(next) {
                     return None;
@@ -639,23 +650,41 @@ impl<'a> NeutralProfile<'a> {
             } else {
                 0
             };
-            let packed = (word << shift) | (next >> (64 - shift));
+            let packed = word;
             // C and G are encoded by bits 1 and 2 of each nibble.
             let g = packed >> 2;
             let c = packed >> 1;
             let at_g = g & ((c >> 4) | ((previous >> 1) << 60));
-            let at_c = c & ((g << 4) | ((next << shift) >> 62));
+            let at_c = c & ((g << 4) | (next >> 62));
             let bad = w.accept.map(|a| !occupied(packed & a));
             let refund = [at_g & w.refund[0], at_c & w.refund[1]];
+            if FLANKS {
+                // Reuse the current alphabet's score. Only the word
+                // straddling the midpoint and actual CpG refunds need
+                // a separate sum to recover both raw flanks.
+                if i == split / 16 {
+                    let right = u64::MAX >> (4 * (split % 16));
+                    left = (2 * self.len as i32 - score[self.first]) as u32
+                        + refunded
+                        + weighted_loss(w.weights, bad[self.first] & !right);
+                }
+                if refund[self.first] != 0 {
+                    refunded += weighted_loss(w.weights, refund[self.first]);
+                }
+            }
             score[0] -= weighted_loss(w.weights, bad[0] & !refund[0]) as i32;
             score[1] -= weighted_loss(w.weights, bad[1] & !refund[1]) as i32;
             if score[0].max(score[1]) < min_score {
-                return Some([i32::MIN; 2]);
+                return Some(([i32::MIN; 2], [u32::MAX; 2]));
             }
             previous = packed;
             word = next;
         }
-        Some([score[self.first], score[1 - self.first]])
+        let total = (2 * self.len as i32 - score[self.first]) as u32 + refunded;
+        Some((
+            [score[self.first], score[1 - self.first]],
+            [left, total - left],
+        ))
     }
 }
 
@@ -862,6 +891,12 @@ mod tests {
                 queries[0].penalties(),
                 &reference,
             );
+            let mut opposite = NeutralProfile::new(
+                queries[1].arm,
+                queries[1].bases(),
+                queries[1].penalties(),
+                &reference,
+            );
             for start in 0..=sequence.len() as u64 {
                 let end = start + n as u64;
                 let scores = profile.score(start as i64, i32::MIN);
@@ -874,6 +909,11 @@ mod tests {
                             panic!()
                         };
                         assert_eq!(scored[j], neutral_score(q, start as i64, &ev, &reference));
+                        let fast = if j == 0 { &mut profile } else { &mut opposite };
+                        let (both, raw) = fast.rank::<true>(start as i64, i32::MIN).unwrap();
+                        let left = ev.prefix_cost(q, n / 2);
+                        assert_eq!(both, [scored[j], scored[1 - j]]);
+                        assert_eq!(raw, [left, ev.cost - left]);
                         if j == 0 {
                             let left = ev.prefix_cost(q, n / 2);
                             assert_eq!(

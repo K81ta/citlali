@@ -62,13 +62,11 @@ impl Pipeline {
         } + refine;
         let joint_extra = extension + refine;
         let per_query = arms * candidates + joint_extra;
-        let seeds = per_query * size_of::<(usize, i64, i32, usize)>();
         let projections = per_query * if neutral { 2 } else { 1 } * size_of::<Projection>();
         let pairs = 4 * witnesses() * size_of::<Pair>();
         let resident = size_of::<Self>()
             + ring
             + Corridor::workspace_bytes(paired.then_some(gap))
-            + seeds
             + projections
             + pairs;
         let live = job_extra + if paired { 2 * joint_extra } else { 0 };
@@ -91,8 +89,7 @@ impl Pipeline {
         } else {
             0
         };
-        let grow = seeds
-            .max(projections)
+        let grow = projections
             .max(pairs)
             .max(fragment_limit() * size_of::<Hypothesis>());
         let posting = (joint_extra + candidates + extension.max(refine)) * size_of::<Candidate>()

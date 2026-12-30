@@ -1061,7 +1061,6 @@ impl<'a> Job<'a> {
 pub(crate) struct Pipeline {
     ring: Ring,
     corridor: Corridor,
-    seeds: Vec<(usize, i64, i32, usize)>,
     projections: Vec<Projection>,
     pairs: Vec<Pair>,
 }
@@ -1072,7 +1071,6 @@ impl Pipeline {
         size_of::<Self>()
             + self.ring.heap_bytes()
             + self.corridor.heap_bytes()
-            + vec_bytes(&self.seeds)
             + vec_bytes(&self.projections)
             + vec_bytes(&self.pairs)
     }
@@ -1886,16 +1884,30 @@ impl Pipeline {
         let reference = ctx.reference;
         let n = q.bases.len();
         let count: usize = q.arms.iter().map(|s| s.candidates.len()).sum();
-        let seeds = &mut self.seeds;
-        let projections = &mut self.projections;
-        seeds.clear();
-        projections.clear();
-        seeds.reserve_exact(count);
-        if ctx.mode == AnalysisMode::Meth {
-            projections.reserve_exact(2 * count);
-        } else {
-            projections.reserve_exact(count);
+        // Whole and flank order share the same stable discovery index.
+        // Only the best eight of each can enter the affine shortlist.
+        fn insert<T: Copy + Ord>(list: &mut [T; 8], key: T) {
+            if key < list[7] {
+                let at = list[..7].partition_point(|k| *k < key);
+                list.copy_within(at..7, at + 1);
+                list[at] = key;
+            }
         }
+        let empty = (Reverse(i32::MIN), usize::MAX, 0usize, 0i64);
+        let mut whole = [empty; 8];
+        let mut flanks = [[(u32::MAX, empty); 8]; 2];
+        let mut order = 0;
+        let neutral = ctx.mode == AnalysisMode::Meth;
+        let compare_flanks = count > 8
+            && (neutral
+                || q.arms
+                    .iter()
+                    .filter_map(|a| a.loss().map(|l| (l, a.decision.residual)))
+                    .min_by_key(|t| t.0)
+                    .is_none_or(|(l, high)| l > 0 && high));
+        let projections = &mut self.projections;
+        projections.clear();
+        projections.reserve_exact(if neutral { 2 * count } else { count });
         // At most two orientations per conversion alphabet. Share the
         // scalar fallback with flank ranking and traceback.
         let prepared = [const { std::cell::OnceCell::new() }; 4];
@@ -1904,7 +1916,6 @@ impl Pipeline {
         let mut any_proof = false;
         let mut min_loss = i32::MAX;
         let mut cursor = crate::search::ContigCursor::new(reference);
-        let mut leaders = [i32::MIN; 8];
         for (index, search) in q.arms.iter().enumerate() {
             let d = search.decision;
             events.intersection |= d.intersected;
@@ -1912,7 +1923,8 @@ impl Pipeline {
             if d.certificate.certified || d.capped || d.overflow {
                 min_loss = min_loss.min(d.exhausted_cost);
             }
-            let neutral = ctx.mode == AnalysisMode::Meth;
+            let flank = (!neutral && compare_flanks)
+                .then(|| super::verify::FlankProfile::new(prepare(index)));
             let mut profile = (neutral && search.candidates.len() > 1).then(|| {
                 super::verify::NeutralProfile::new(
                     search.arm,
@@ -1923,7 +1935,10 @@ impl Pipeline {
             });
             for (i, c) in search.candidates.iter().enumerate() {
                 let mut rescored = false;
-                if neutral && let Some(next) = search.candidates.get(i + 8) {
+                let mut raw = None;
+                if (neutral || compare_flanks)
+                    && let Some(next) = search.candidates.get(i + 8)
+                {
                     super::ring::prefetch_window(reference, next.projected_start, n);
                 }
                 let mut score = i32::MIN;
@@ -1940,13 +1955,12 @@ impl Pipeline {
                     let ranked = profile
                         .as_mut()
                         .and_then(|profile| {
-                            // A pruned start must miss both the projection floor
-                            // and the eight whole-read finalists. Flank ties
-                            // recover its exact score in the second pass.
-                            let floor = leaders[0]
-                                .min(24)
-                                .min(strongest.map_or(i32::MIN, |(s, _)| s));
-                            profile.score(c.projected_start, floor)
+                            profile
+                                .rank::<true>(c.projected_start, i32::MIN)
+                                .map(|(scores, f)| {
+                                    raw = Some(f);
+                                    scores
+                                })
                         })
                         .or_else(|| {
                             let p = prepare(index);
@@ -1968,6 +1982,8 @@ impl Pipeline {
                             ) else {
                                 return None;
                             };
+                            let left = e.prefix_cost(p, n / 2);
+                            raw = Some([left, e.cost - left]);
                             Some([
                                 residual::neutral_score(p, c.projected_start, &e, reference),
                                 residual::neutral_score(other, c.projected_start, &o, reference),
@@ -1976,10 +1992,6 @@ impl Pipeline {
                     if let Some([current, competing]) = ranked {
                         score = current;
                         rescored = true;
-                        if current > leaders[0] {
-                            leaders[0] = current;
-                            leaders.sort_unstable();
-                        }
                         if competing >= 24 {
                             projections.push(Projection::new(
                                 competing,
@@ -2004,7 +2016,25 @@ impl Pipeline {
                     strongest = Some((score, d.residual || c.state == State::Pending));
                     any_proof = d.certificate.certified;
                 }
-                seeds.push((index, c.projected_start, score, seeds.len()));
+                let key = (Reverse(score), order, index, c.projected_start);
+                insert(&mut whole, key);
+                order += 1;
+                if compare_flanks {
+                    let reverse =
+                        usize::from(search.arm.orientation == GenomicOrientation::Reverse);
+                    let costs = raw.or_else(|| {
+                        flank.as_ref()?.score(
+                            reference,
+                            &mut cursor,
+                            c.projected_start,
+                            [flanks[reverse][7].0, flanks[1 - reverse][7].0],
+                        )
+                    });
+                    if let Some(costs) = costs {
+                        insert(&mut flanks[0], (costs[reverse], key));
+                        insert(&mut flanks[1], (costs[1 - reverse], key));
+                    }
+                }
             }
         }
         // The first omitted distinct coordinate determines the rank
@@ -2067,7 +2097,7 @@ impl Pipeline {
         result.certified = (any_proof || neutral_complete)
             && result.clear_lead()
             && strongest.is_some_and(|(score, _)| score >= q.perfect() - min_loss + MARGIN);
-        if seeds.is_empty() && ctx.mode == AnalysisMode::Dna {
+        if count == 0 && ctx.mode == AnalysisMode::Dna {
             return Self::unseeded(q, reference);
         }
         let best = result.hits.first().map_or(24, |h| h.score);
@@ -2076,8 +2106,8 @@ impl Pipeline {
         let best_start = best_projection
             .filter(|_| result.hits.get(1).is_none_or(|h| h.score < best))
             .map(|(_, start)| start);
-        let affine = seeds.len() > 1 && banded_sw::competitive(q.perfect(), best);
-        if seeds.is_empty() || (!high && !affine) || best == q.perfect() {
+        let affine = count > 1 && banded_sw::competitive(q.perfect(), best);
+        if count == 0 || (!high && !affine) || best == q.perfect() {
             return result;
         }
         result.certified = false;
@@ -2086,70 +2116,28 @@ impl Pipeline {
         // Non-directional reads can nominate a start under both
         // chemistries. Allow the same four entries per alphabet.
         let affine_limit = if ctx.mode == AnalysisMode::Meth { 8 } else { 4 };
-        let top = seeds.len().min(if high { 8 } else { affine_limit });
-        if seeds.len() > top {
-            seeds.select_nth_unstable_by_key(top, |s| (Reverse(s.2), s.3));
-        }
-        seeds[..top].sort_unstable_by_key(|s| (Reverse(s.2), s.3));
+        let top = count.min(if high { 8 } else { affine_limit });
         let mut finalists = Vec::new();
-        // Up to eight whole-read candidates and four per flank.
-        let mut selected: [usize; 16] = std::array::from_fn(|i| i);
+        let mut selected = [empty; 16];
+        selected[..top].copy_from_slice(&whole[..top]);
         let mut selected_len = top;
-        if high && seeds.len() > 8 {
-            // A breakpoint can leave the correct short diagonal far down
-            // the whole-read ranking. Compare flanks in physical order.
-            let profiles = [const { std::cell::OnceCell::new() }; 4];
-            let mut flanks = [[(u32::MAX, Reverse(i32::MIN), usize::MAX, usize::MAX); 8]; 2];
-            // A duplicated whole-read nominee leaves room for another
-            // tied flank in a damaged consensus, within the same 16 slots.
+        if high && count > 8 {
+            // Whole-read duplicates leave room for extra tied arms in a
+            // damaged consensus, within the same sixteen positions.
             let keep = if q.joint.is_some() && best + residual::LOCAL_SPLIT <= q.perfect() {
                 8
             } else {
                 4
             };
-            for i in 0..seeds.len() {
-                if let Some(next) = seeds.get(i + 8) {
-                    super::ring::prefetch_window(reference, next.1, n);
-                }
-                let (idx, start, score, _) = seeds[i];
-                let query = prepare(idx);
-                let profile = profiles[idx].get_or_init(|| super::verify::FlankProfile::new(query));
-                let reverse = query.arm.orientation == GenomicOrientation::Reverse;
-                let mut limits = flanks.each_ref().map(|side| side[keep - 1].0);
-                if reverse {
-                    limits.swap(0, 1)
-                }
-                if let Some(mut costs) = profile.score(reference, &mut cursor, start, limits) {
-                    if reverse {
-                        costs.swap(0, 1)
-                    }
-                    if ctx.mode == AnalysisMode::Meth && score == i32::MIN {
-                        let Outcome::Complete(ev) =
-                            query.verify_with_cursor(reference, start, u32::MAX, &mut cursor)
-                        else {
-                            continue;
-                        };
-                        seeds[i].2 = residual::neutral_score(query, start, &ev, reference);
-                    }
-                    for (side, cost) in flanks.iter_mut().zip(costs) {
-                        let key = (cost, Reverse(seeds[i].2), seeds[i].3, i);
-                        if key < side[keep - 1] {
-                            let at = side[..keep - 1].partition_point(|k| *k < key);
-                            side.copy_within(at..keep - 1, at + 1);
-                            side[at] = key;
-                        }
-                    }
-                }
-            }
             for range in [0..4, 4..keep] {
                 for side in &flanks {
-                    for &(cost, _, _, i) in &side[range.clone()] {
+                    for &(cost, key) in &side[range.clone()] {
                         if cost <= side[3].0
-                            && i != usize::MAX
+                            && cost != u32::MAX
                             && selected_len < selected.len()
-                            && !selected[..selected_len].contains(&i)
+                            && !selected[..selected_len].iter().any(|k| k.1 == key.1)
                         {
-                            selected[selected_len] = i;
+                            selected[selected_len] = key;
                             selected_len += 1;
                         }
                     }
@@ -2158,8 +2146,7 @@ impl Pipeline {
         }
         let profiles = [const { std::cell::OnceCell::new() }; 4];
         let mut floor = best.saturating_sub(MARGIN).max(24);
-        for &i in &selected[..selected_len] {
-            let (idx, start, score, _) = seeds[i];
+        for (i, &(Reverse(score), _, idx, start)) in selected[..selected_len].iter().enumerate() {
             let split = high && (best <= q.perfect() - 16 || score >= best - 24);
             let compete = affine && i < affine_limit && Some(start) != best_start;
             if !compete && !split {
