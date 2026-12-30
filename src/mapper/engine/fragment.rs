@@ -249,9 +249,69 @@ impl Joint {
         }
     }
 
-    // A high-quality agreement costs exactly the representative loss:
-    // either the allele is accepted, or the shared mutation costs eight.
-    // Only disagreements and low-quality representatives need a lookup.
+    // Exhaustion of the finite posting domain is distinct from an
+    // early certificate. In addition, guard alternative representatives
+    // which can change every key at the very same disagreement cost.
+    // A conditional opposite-conversion refund alone is not a second
+    // representative. Such refunds still relax every pending-key proof.
+    pub(super) fn aliases(&self, arm: Arm, keys: &[super::keys::Key]) -> bool {
+        let mut free = [false; super::MAX_BASES];
+        for site in &self.corrections {
+            let c = site.column(physical(arm));
+            if c.unavoidable > 0 && c.extra == 0 {
+                let offset = site.offset as usize;
+                let i = if arm.orientation == GenomicOrientation::Reverse {
+                    self.len - 1 - offset
+                } else {
+                    offset
+                };
+                free[i] = true;
+            }
+        }
+        !keys.is_empty()
+            && keys
+                .iter()
+                .all(|k| free[k.start()..k.dependency_end()].contains(&true))
+    }
+
+    // Return the physical deficit against a perfect molecule. Replace
+    // the representative loss exactly once at each exceptional column.
+    pub(super) fn projection_loss(
+        &self,
+        ctx: MapperRunContext<'_>,
+        arm: Arm,
+        start: u64,
+        mut loss: i32,
+    ) -> i32 {
+        if !self.canonical || self.corrections.is_empty() {
+            return loss;
+        }
+        if loss == 0 {
+            return self.baseline(physical(arm));
+        }
+        let rev = arm.orientation == GenomicOrientation::Reverse;
+        let get = |(b, q)| {
+            Observation::new(
+                if rev {
+                    crate::output::complement_base(b)
+                } else {
+                    b
+                },
+                q,
+                arm.chemistry,
+            )
+        };
+        for site in &self.corrections {
+            let k = site.offset as usize;
+            let pos = start + if rev { self.len - 1 - k } else { k } as u64;
+            let allowed = allowed_bases(ctx, arm.chemistry, pos);
+            let a = get(site.representative);
+            loss += joint_loss(a, get(site.other), allowed, arm.chemistry)
+                - a.cost * i32::from(verify::accepted(a.base, arm.chemistry) & allowed == 0);
+        }
+        loss
+    }
+
     pub(super) fn score(
         &self,
         ctx: MapperRunContext<'_>,
@@ -264,40 +324,14 @@ impl Joint {
             && s.intervals.iter().all(|r| r.is_match())
             && s.intervals.iter().map(|r| r.length as usize).sum::<usize>() == n
         {
-            let mut result = if h.score == 2 * n as i32 {
-                self.perfect()
-                    - self.baseline(physical(Arm {
-                        orientation: s.orientation,
-                        chemistry: s.chemistry,
-                    }))
-            } else {
-                let start = ctx.reference.contigs()[s.contig_id as usize].base_offset
-                    + s.intervals[0].reference_start;
-                let rev = s.orientation == GenomicOrientation::Reverse;
-                let get = |(b, q)| {
-                    Observation::new(
-                        if rev {
-                            crate::output::complement_base(b)
-                        } else {
-                            b
-                        },
-                        q,
-                        s.chemistry,
-                    )
-                };
-                let mut score = self.perfect() - (2 * n as i32 - h.score);
-                for site in &self.corrections {
-                    let k = site.offset as usize;
-                    let pos = start + if rev { n - 1 - k } else { k } as u64;
-                    let allowed = allowed_bases(ctx, s.chemistry, pos);
-                    let a = get(site.representative);
-                    let b = get(site.other);
-                    score += a.cost
-                        * i32::from(verify::accepted(a.base, s.chemistry) & allowed == 0)
-                        - joint_loss(a, b, allowed, s.chemistry);
-                }
-                score
+            let start = ctx.reference.contigs()[s.contig_id as usize].base_offset
+                + s.intervals[0].reference_start;
+            let arm = Arm {
+                orientation: s.orientation,
+                chemistry: s.chemistry,
             };
+            let mut result =
+                self.perfect() - self.projection_loss(ctx, arm, start, 2 * n as i32 - h.score);
             let mask = evidence.mapping_mask();
             for role in ReadRole::ALL {
                 let (lo, hi) = self.ends[role.index()];

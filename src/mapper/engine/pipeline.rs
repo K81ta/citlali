@@ -141,6 +141,31 @@ fn retain_pairs(pairs: &mut Vec<Pair>, keep: usize) -> Option<Discarded> {
     })
 }
 
+// Two bounded scores fit in the space of the former single i32. The
+// correction can charge at most two observations per column.
+#[derive(Clone, Copy)]
+struct Projection {
+    start: i64,
+    arm: Arm,
+    score: i16,
+    rank: i16,
+    trim: i8,
+}
+
+impl Projection {
+    fn new(score: i32, arm: Arm, start: i64, trim: i8) -> Self {
+        const _: () = assert!(16 * MAX_BASES < i16::MAX as usize);
+        let score = i16::try_from(score).expect("short-read projection score");
+        Self {
+            start,
+            arm,
+            score,
+            rank: score,
+            trim,
+        }
+    }
+}
+
 type Raw = [Option<u32>; 2];
 #[derive(Default)]
 struct Query {
@@ -1017,7 +1042,7 @@ pub(crate) struct Pipeline {
     ring: Ring,
     corridor: Corridor,
     seeds: Vec<(usize, i64, i32, usize)>,
-    projections: Vec<(i32, Arm, i64, i8)>,
+    projections: Vec<Projection>,
     pairs: Vec<Pair>,
 }
 
@@ -1085,7 +1110,7 @@ impl Pipeline {
         // Seeds, the two chemistry projections, flank costs and rank scratch.
         let ranking = (arms * candidates + per_query + extra)
             * (size_of::<(usize, i64, i32, usize)>()
-                + 2 * size_of::<(i32, Arm, i64, i8)>()
+                + 2 * size_of::<Projection>()
                 + size_of::<([u32; 2], usize)>());
         // Long reads use bounded tiles and ungapped intervals. Only a
         // short query can need per-column residual traceback and CIGARs.
@@ -1214,6 +1239,8 @@ struct Choices {
     unseen: Option<i32>,
     // A discarded verified alignment need not disrupt the seed keys.
     omitted: Option<i32>,
+    // Only full, verified projections have a reusable coordinate.
+    unlocated: Option<i32>,
     one_edit: bool,
     best_overlap: Option<i32>,
     certified: bool,
@@ -1236,6 +1263,7 @@ impl Choices {
         } else {
             self.blocked = true;
             self.omitted = self.omitted.max(Some(h.score));
+            self.unlocated = self.unlocated.max(Some(h.score));
         }
     }
 
@@ -1245,6 +1273,7 @@ impl Choices {
         self.blocked |= newer.blocked;
         self.uncertain_tail |= newer.uncertain_tail;
         self.omitted = self.omitted.max(newer.omitted);
+        self.unlocated = self.unlocated.max(newer.unlocated);
         self.best_overlap = self.best_overlap.max(newer.best_overlap);
         for h in newer.hits {
             self.union(h, route, mate_limit());
@@ -1285,7 +1314,8 @@ impl Choices {
                 // Exhausting an arm leaves no more starts to nominate.
                 // A free disagreement across all keys can nevertheless
                 // hide a second copy even in that finite search.
-                let alias = baseline > 0 && loss <= baseline;
+                let alias =
+                    baseline > 0 && loss <= baseline && joint.aliases(search.arm, &search.keys);
                 if d.capped || pending || alias {
                     bound = bound.max(Some(joint.perfect() - loss));
                 }
@@ -1433,7 +1463,8 @@ impl Choices {
     fn rank(&mut self) {
         self.hits.sort_by_key(|h| std::cmp::Reverse(h.score));
         if self.hits.len() > witnesses() {
-            self.omitted = self.omitted.max(Some(self.hits[witnesses()].score));
+            self.unlocated = self.unlocated.max(Some(self.hits[witnesses()].score));
+            self.omitted = self.omitted.max(self.unlocated);
             self.unseen = self.unseen.max(self.omitted);
             self.hits.truncate(witnesses());
         }
@@ -1846,6 +1877,7 @@ impl Pipeline {
         let mut result = Choices {
             unseen: q.screened,
             omitted: q.screened,
+            unlocated: q.screened,
             ..Choices::default()
         };
         let reference = ctx.reference;
@@ -1952,12 +1984,22 @@ impl Pipeline {
                             leaders.sort_unstable();
                         }
                         if competing >= 24 {
-                            projections.push((competing, other_arm, c.projected_start, 0));
+                            projections.push(Projection::new(
+                                competing,
+                                other_arm,
+                                c.projected_start,
+                                0,
+                            ));
                         }
                     }
                 }
                 if score >= 24 {
-                    projections.push((score, search.arm, c.projected_start, c.trim));
+                    projections.push(Projection::new(
+                        score,
+                        search.arm,
+                        c.projected_start,
+                        c.trim,
+                    ));
                 }
                 if (c.state == State::Scored || (c.state == State::Pending && rescored))
                     && strongest.is_none_or(|(prior, _)| score > prior)
@@ -1973,10 +2015,29 @@ impl Pipeline {
         // A diagonal can be nominated under both alphabets, so deduplicate
         // through offer() before counting it against the shortlist.
         if projections.len() > witnesses() {
-            projections.sort_by_key(|p| Reverse(p.0));
+            if let Some(joint) = &q.joint {
+                for p in projections.iter_mut().filter(|p| p.trim == 0) {
+                    let loss = joint.projection_loss(
+                        ctx,
+                        p.arm,
+                        p.start as u64,
+                        q.perfect() - i32::from(p.score),
+                    );
+                    p.rank = i16::try_from(q.perfect() - loss).expect("short-read physical score");
+                }
+            }
+            projections.sort_by_key(|p| Reverse((p.rank, p.score)));
         }
         let mut best_projection = None;
-        for &(score, arm, start, trim) in projections.iter() {
+        for &Projection {
+            score,
+            arm,
+            start,
+            trim,
+            rank,
+        } in projections.iter()
+        {
+            let score = i32::from(score);
             if let Some(source) = q.source(
                 reference,
                 arm,
@@ -1989,6 +2050,9 @@ impl Pipeline {
                 }
                 result.offer(score, vec![source]);
                 if result.hits.len() > witnesses() {
+                    result.hits.pop();
+                    result.omitted = result.omitted.max(Some(i32::from(rank)));
+                    result.unseen = result.unseen.max(result.omitted);
                     break;
                 }
             }

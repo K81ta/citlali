@@ -488,6 +488,52 @@ fn disjoint_limit(
     bound
 }
 
+// An omitted verified projection need not disrupt any key. With an
+// identified partner it must still overlap the partner on the same
+// contig, strand and chemistry. Non-projection and unknown-coordinate
+// omissions retain their original unrestricted ceiling.
+fn omitted_overlap(
+    q: &Query,
+    c: &Choices,
+    anchors: &[super::Hypothesis],
+    ctx: MapperRunContext<'_>,
+    floor: i32,
+) -> Option<i32> {
+    let ceiling = c.omitted?;
+    if ceiling <= floor
+        || !q.single_role
+        || ctx.mode == AnalysisMode::Meth
+        || c.unlocated == c.omitted
+    {
+        return Some(ceiling);
+    }
+    let mut upper = c.unlocated;
+    for a in &q.arms {
+        for d in &a.candidates {
+            let score = q.perfect() + d.score;
+            if d.state != super::State::Scored
+                || score > ceiling
+                || score <= floor.max(upper.unwrap_or(i32::MIN))
+            {
+                continue;
+            }
+            let pos = d.projected_start as u64;
+            if anchors.iter().flat_map(|h| &h.sources).any(|s| {
+                let base = ctx.reference.contigs()[s.contig_id as usize].base_offset;
+                source_arm(s) == a.arm
+                    && pos < base + s.intervals.last().unwrap().reference_end()
+                    && base + s.intervals[0].reference_start < pos + q.raw.len() as u64
+            }) {
+                upper = Some(score);
+                if score == ceiling {
+                    break;
+                }
+            }
+        }
+    }
+    upper
+}
+
 /// A mate can be paired with the anchor, another retained copy, or an
 /// unseen copy. Sum scores on disjoint paths. Only a potentially winning
 /// shared path needs to inspect the sequences and key intervals.
@@ -566,12 +612,24 @@ pub(super) fn bounds(
             deficits[j] = p[j] - y;
             let cutoff = perfect - bound.max(best - STABLE);
             let mut loss = g.shared_loss(perfect, known, deficits, cutoff);
-            // Truncated verified diagonals can retain every key.
-            for m in 0..2 {
-                if known.is_none_or(|(role, _)| role != m)
-                    && let Some(score) = found[m].omitted
+            // Relax only the missing domain. A fixed anchor is not
+            // another unknown start, even when a different mate was
+            // truncated at the same score.
+            if let Some((_, first)) = known {
+                let anchors = if first {
+                    &mate.hits[..1]
+                } else {
+                    &mate.hits[1..]
+                };
+                if let Some(score) = omitted_overlap(&parts[i], found[i], anchors, ctx, p[i] - loss)
                 {
-                    loss = loss.min(p[m] - score);
+                    loss = loss.min(p[i] - score);
+                }
+            } else {
+                for m in 0..2 {
+                    if let Some(score) = found[m].omitted {
+                        loss = loss.min(p[m] - score);
+                    }
                 }
             }
             let ceiling = perfect - loss;

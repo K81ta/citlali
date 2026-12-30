@@ -96,6 +96,7 @@ impl Choices {
     // No new finalist or flank. Only the discovery ceiling changed.
     pub(super) fn refresh(&mut self, q: &Query) {
         self.omitted = self.omitted.max(q.screened);
+        self.unlocated = self.unlocated.max(q.screened);
         self.unseen = self.omitted;
         self.copies = 0;
         for a in &q.arms {
