@@ -1,8 +1,4 @@
-// Build in an empty directory containing this file and zrender-options.patch.
-// npm install --no-save echarts@6.1.0 esbuild@0.25.12
-// git apply zrender-options.patch
-// ./node_modules/.bin/esbuild echarts-entry.js --bundle --minify --format=iife --global-name=echarts --legal-comments=none --banner:js='/* CITLALI modified zrender to guard chart option cloning and merging. */' --outfile=echarts.min.js
-// Copy echarts/{LICENSE,NOTICE,licenses/LICENSE-d3}, zrender/LICENSE and tslib/LICENSE.txt alongside the bundle (LF).
+// Rebuild and verify with python3 maintenance/rebuild_frontend.py (see --help).
 import { use, init, connect } from "echarts/core";
 import { LineChart, BarChart } from "echarts/charts";
 import {

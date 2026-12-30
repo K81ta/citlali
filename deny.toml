@@ -1,0 +1,20 @@
+[graph]
+all-features = true
+
+[advisories]
+# Include indirect dependencies as well as immediate workspace dependencies.
+unsound = "all"
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "Unicode-3.0", "Zlib"]
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+# The unpublished maintenance crate uses a local path to the CLI.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

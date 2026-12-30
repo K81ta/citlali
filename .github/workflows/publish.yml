@@ -2,7 +2,12 @@ name: Publish release
 
 on:
   pull_request:
-    paths: [.github/workflows/publish.yml, CITATION.cff, maintenance/bundle_licenses.py]
+    paths:
+      - .github/workflows/publish.yml
+      - CITATION.cff
+      - Cargo.toml
+      - Cargo.lock
+      - maintenance/bundle_licenses.py
   push:
     branches: [main]
     tags: ['v*']
@@ -71,16 +76,17 @@ jobs:
           key: ${{ matrix.os }}-publish-${{ matrix.target }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ matrix.os }}-publish-${{ matrix.target }}-${{ env.RUSTUP_TOOLCHAIN }}-
+      # zstd-sys treats even an empty override as a request for system Zstd.
       - name: Build the native executable
         shell: bash
-        run: cargo build --release --locked --target "$TARGET" --bin citlali
+        run: env -u ZSTD_SYS_USE_PKG_CONFIG cargo build --release --locked --target "$TARGET" --bin citlali
       - name: Test the command line on the release target
         shell: bash
-        run: cargo test --release --locked --target "$TARGET" --test cli_smoke
+        run: env -u ZSTD_SYS_USE_PKG_CONFIG cargo test --release --locked --target "$TARGET" --test cli_smoke
       - name: Test Unix cancellation on macOS
         if: runner.os == 'macOS' && github.event_name != 'push'
         shell: bash
-        run: cargo test --release --locked --target "$TARGET" --test cancellation
+        run: env -u ZSTD_SYS_USE_PKG_CONFIG cargo test --release --locked --target "$TARGET" --test cancellation
       - name: Archive and test the packaged executable
         shell: bash
         run: |

@@ -322,7 +322,8 @@ impl BamWriter {
             writer: writer.into_inner(),
             reference_sequence_count: header.reference_sequences().len(),
             index: NoodlesIndexBuilder::new(index_kind),
-            pending_index: PendingIndexQueue::new(),
+            pending_index: PendingIndexQueue::new(worker_count)
+                .map_err(|source| io_error("reserve BAM index queue", path, source))?,
             records: 0,
             mapped_records: 0,
         })
@@ -354,6 +355,7 @@ impl BamWriter {
             start,
             end,
             |context, chunk| index.add_record(context, chunk),
+            || BamOutputError::Projection("BAM index queue full".to_owned()),
         )?;
         self.records = self
             .records

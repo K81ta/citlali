@@ -18,22 +18,11 @@ except ImportError:  # pragma: no cover
     yaml = None
 
 
-def make_metadata(
+def make_packages(
     root_dir: Path,
     crates: dict[str, dict[str, object]],
-) -> dict[str, object]:
-    packages = [
-        {
-            "id": "citlali",
-            "name": "citlali",
-            "version": "0.4.0",
-            "license": "MIT",
-            "repository": "https://example.invalid/citlali",
-            "manifest_path": str(root_dir / "Cargo.toml"),
-        }
-    ]
-    deps = []
-    nodes = []
+) -> list[dict[str, object]]:
+    packages = []
     for name, spec in crates.items():
         crate_dir = root_dir / name
         crate_dir.mkdir()
@@ -51,10 +40,7 @@ def make_metadata(
                 "manifest_path": str(crate_dir / "Cargo.toml"),
             }
         )
-        deps.append({"pkg": name, "dep_kinds": [{"kind": None}]})
-        nodes.append({"id": name, "deps": []})
-    nodes.append({"id": "citlali", "deps": deps})
-    return {"packages": packages, "resolve": {"nodes": nodes}}
+    return packages
 
 
 class BundleLicensesTests(unittest.TestCase):
@@ -68,7 +54,7 @@ class BundleLicensesTests(unittest.TestCase):
         )
         raw_mit = "MIT License\nLine with: colon\n"
         with tempfile.TemporaryDirectory() as tmp:
-            metadata = make_metadata(
+            packages = make_packages(
                 Path(tmp),
                 {
                     "sample": {
@@ -82,7 +68,7 @@ class BundleLicensesTests(unittest.TestCase):
                 },
             )
             libraries = bundle_licenses.collect_libraries(
-                metadata, fallback_notices={}, extra_notice_comments={}
+                packages, fallback_notices={}, extra_notice_comments={}
             )
             rendered = bundle_licenses.render_yaml("x86_64-unknown-linux-gnu", libraries)
 
@@ -110,15 +96,15 @@ class BundleLicensesTests(unittest.TestCase):
 
     def test_missing_notice_without_fallback_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            metadata = make_metadata(Path(tmp), {"missing-license": {"files": {}}})
+            packages = make_packages(Path(tmp), {"missing-license": {"files": {}}})
             with self.assertRaisesRegex(RuntimeError, "no license or notice files"):
                 bundle_licenses.collect_libraries(
-                    metadata, fallback_notices={}, extra_notice_comments={}
+                    packages, fallback_notices={}, extra_notice_comments={}
                 )
 
     def test_stale_fallback_fails_when_crate_ships_notice(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            metadata = make_metadata(
+            packages = make_packages(
                 Path(tmp),
                 {"now-has-license": {"files": {"LICENSE": b"MIT\n"}}},
             )
@@ -132,12 +118,12 @@ class BundleLicensesTests(unittest.TestCase):
             }
             with self.assertRaisesRegex(RuntimeError, "stale fallback"):
                 bundle_licenses.collect_libraries(
-                    metadata, fallback_notices=fallbacks, extra_notice_comments={}
+                    packages, fallback_notices=fallbacks, extra_notice_comments={}
                 )
 
     def test_unused_fallback_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            metadata = make_metadata(
+            packages = make_packages(
                 Path(tmp),
                 {"present": {"files": {"LICENSE": b"MIT\n"}}},
             )
@@ -151,18 +137,18 @@ class BundleLicensesTests(unittest.TestCase):
             }
             with self.assertRaisesRegex(RuntimeError, "unused fallback"):
                 bundle_licenses.collect_libraries(
-                    metadata, fallback_notices=fallbacks, extra_notice_comments={}
+                    packages, fallback_notices=fallbacks, extra_notice_comments={}
                 )
 
     def collect_with_extra(
         self, files: dict[str, bytes], extras: dict[str, tuple[str, ...]]
     ) -> list[dict[str, object]]:
         with tempfile.TemporaryDirectory() as tmp:
-            metadata = make_metadata(
+            packages = make_packages(
                 Path(tmp), {"native": {"files": {"LICENSE": b"MIT\n", **files}}}
             )
             return bundle_licenses.collect_libraries(
-                metadata, fallback_notices={}, extra_notice_comments=extras
+                packages, fallback_notices={}, extra_notice_comments=extras
             )
 
     def test_extra_notice_keeps_only_the_leading_comment(self) -> None:
@@ -198,13 +184,17 @@ class BundleLicensesTests(unittest.TestCase):
             self.collect_with_extra({}, {"obsolete": ("lib/a.h",)})
 
     def test_workspace_generation_covers_all_linked_crates(self) -> None:
-        target = bundle_licenses.detect_host_target()
+        target = "x86_64-unknown-linux-gnu"
         manifest = Path(__file__).resolve().parent.parent / "Cargo.toml"
-        metadata = bundle_licenses.load_metadata(target, manifest)
-        libraries = bundle_licenses.collect_libraries(metadata) + bundle_licenses.report_libraries()
+        packages = bundle_licenses.load_runtime_packages(target, manifest)
+        rust = bundle_licenses.collect_libraries(packages)
+        self.assertEqual(len(rust), 64)  # 65 including citlali itself.
+        self.assertFalse(any(
+            target["kind"] == ["proc-macro"] for pkg in packages for target in pkg["targets"]
+        ))
+        libraries = rust + bundle_licenses.report_libraries()
         rendered = bundle_licenses.render_yaml(target, libraries)
 
-        self.assertGreaterEqual(len(libraries), 80)
         self.assertNotIn("NOT FOUND", rendered)
         by_name = {lib["package_name"]: lib for lib in libraries}
         for name in ("echarts", "zrender", "d3", "tslib"):
@@ -215,6 +205,11 @@ class BundleLicensesTests(unittest.TestCase):
         self.assertNotIn("citlali", by_name)
         self.assertNotIn("citlali-maintenance", by_name)
         self.assertNotIn("r-efi", by_name)
+        excluded = {
+            "borsh", "toml_edit", "winnow", "embedded-io", "clap_derive",
+            "serde_derive", "thiserror-impl", "proc-macro2", "quote", "syn", "heck",
+        }
+        self.assertEqual(excluded.intersection(by_name), set())
 
         self.assertEqual(
             [item["file"] for item in by_name["zstd-sys"]["licenses"]],

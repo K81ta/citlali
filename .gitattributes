@@ -1,0 +1,5 @@
+src/report/assets/zrender-options.patch text eol=lf
+src/report/assets/echarts.min.js text eol=lf
+src/report/assets/echarts-entry.js text eol=lf
+src/report/assets/*-LICENSE text eol=lf
+src/report/assets/*-NOTICE text eol=lf
