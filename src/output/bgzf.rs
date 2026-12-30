@@ -17,14 +17,16 @@ use crate::runtime::memory::{MemoryBudget, MemoryCredit};
 /// Maximum background compression workers for a single BGZF writer.
 pub(crate) const MAX_BGZF_WORKERS: usize = 16;
 
-/// Stack reservation for the dedicated BGZF writer thread.
-const WRITER_THREAD_STACK_BYTES: usize = 1024 * 1024;
-/// Stack reservation per BGZF compression worker thread.
-const WORKER_THREAD_STACK_BYTES: usize = 1024 * 1024;
-/// Two 128 KiB src/dst block buffers per compression worker (`2 * worker_count` in-flight).
-const WORKER_BUFFERS_BYTES: usize = 2 * 128 * 1024;
-/// Approximate `zlib_rs::Deflate` state per compression worker.
-const WORKER_DEFLATE_STATE_BYTES: usize = 320 * 1024;
+/// noodles uses thread::spawn for the writer and workers. Budget the usual
+/// 2 MiB stack plus thread, channel and allocator overhead for each.
+const THREAD_BYTES: usize = (2048 + 64) * 1024;
+/// A recycled pair can retain its destination even while staging input.
+/// zlib-rs compress_bound(65536) is 73737 bytes. Allow Vec growth up to
+/// twice that bound when a short, flushed block precedes a full one.
+const BUFFER_PAIR_BYTES: usize = (64 + 2 * 73) * 1024;
+/// zlib-rs 0.6 uses 368 KiB of tables and buffers plus state and alignment.
+/// noodles keeps the original encoder alive during a level-0 retry.
+const DEFLATE_STATE_BYTES: usize = 448 * 1024;
 /// Bounded pending index queue allowance per worker for indexed streams (BAM/PAT).
 const INDEXED_QUEUE_PER_WORKER_BYTES: usize = 256 * 1024;
 
@@ -266,15 +268,17 @@ pub(crate) fn multithreaded_worker_memory_bytes(worker_count: usize, indexed: bo
     if worker_count == 0 {
         return 0;
     }
-    let per_worker = WORKER_THREAD_STACK_BYTES
-        + WORKER_BUFFERS_BYTES
-        + WORKER_DEFLATE_STATE_BYTES
+    // Two in-flight pairs per worker and one staging pair per stream.
+    let writer = THREAD_BYTES + BUFFER_PAIR_BYTES;
+    let per_worker = THREAD_BYTES
+        + 2 * BUFFER_PAIR_BYTES
+        + 2 * DEFLATE_STATE_BYTES
         + if indexed {
             INDEXED_QUEUE_PER_WORKER_BYTES
         } else {
             0
         };
-    WRITER_THREAD_STACK_BYTES.saturating_add(worker_count.saturating_mul(per_worker))
+    writer.saturating_add(worker_count.saturating_mul(per_worker))
 }
 
 /// Scales `desired_workers` down gracefully (all the way to `0` = single-threaded)
@@ -415,6 +419,59 @@ mod tests {
         assert!(!single.is_multithreaded());
         let multi = BgzfWriter::new(Vec::new(), 6, 1, true).unwrap();
         assert!(multi.is_multithreaded());
+    }
+
+    #[test]
+    fn admission_preserves_headroom_or_falls_back_to_serial() {
+        let headroom = 4096;
+        for indexed in [false, true] {
+            let one = multithreaded_worker_memory_bytes(1, indexed);
+            // Two stacks, three src/dst pairs and two simultaneous deflaters.
+            assert!(one >= 4 * 1024 * 1024 + 3 * (65536 + 73737) + 2 * 368 * 1024);
+            let budget = MemoryBudget::new(one + headroom).unwrap();
+            let (workers, credit) = acquire_worker_memory(&budget, 2, indexed, headroom);
+            assert_eq!(workers, 1);
+            assert_eq!(credit.unwrap().bytes(), one);
+            assert_eq!(budget.snapshot().current_bytes, 0);
+
+            let (workers, credit) = acquire_worker_memory(&budget, 2, indexed, headroom + 1);
+            assert_eq!(workers, 0);
+            assert!(credit.is_none());
+            let writer = BgzfWriter::new(Vec::new(), 6, workers, indexed).unwrap();
+            assert!(!writer.is_multithreaded());
+            assert_eq!(budget.snapshot().current_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn incompressible_full_blocks_match_level_zero_and_round_trip() {
+        use std::io::Read;
+
+        // Fill whole noodles blocks, excluding header, trailer and stored-block overhead.
+        let mut state = 1_u32;
+        let input: Vec<_> = (0..6 * (65536 - 18 - 8 - 15))
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        let encode = |level, workers| {
+            let mut writer = BgzfWriter::new(Vec::new(), level, workers, false).unwrap();
+            writer.write_all(&input).unwrap();
+            writer.finish().unwrap()
+        };
+        let stored = encode(0, 0);
+        for workers in [0, 1, 2] {
+            let compressed = encode(6, workers);
+            assert!(compressed == stored);
+            let mut decoded = Vec::new();
+            bgzf::io::Reader::new(&compressed[..])
+                .read_to_end(&mut decoded)
+                .unwrap();
+            assert!(decoded == input);
+        }
     }
 
     #[test]
