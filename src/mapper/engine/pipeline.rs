@@ -463,7 +463,16 @@ impl Search {
             }
             extra.sort_unstable_by_key(|c| c.projected_start);
             extra.dedup_by_key(|c| c.projected_start);
-            extra.retain(|c| prior.binary_search(&c.projected_start).is_err());
+            let mut rest = prior.as_slice();
+            extra.retain(|c| {
+                while let Some((&x, next)) = rest.split_first() {
+                    if x >= c.projected_start {
+                        return x != c.projected_start;
+                    }
+                    rest = next;
+                }
+                true
+            });
         };
         'runs: for (k, range) in &mut self.runs {
             if plan.selected & (1 << *k) == 0 {
@@ -475,11 +484,13 @@ impl Search {
             let mut positions = range.clone().map(|p| index.projected_at(p, offset));
             let mut fetch = || {
                 let x = positions.next().transpose()?;
-                if let Some(x) = x {
+                if let Some(x) = x
+                    && (strict || !neutral)
+                {
                     let p = x.saturating_add(if reverse { n as i64 - 1 } else { 0 });
                     if x >= 0 && !strict && !neutral {
                         super::ring::prefetch_window(ctx.reference, x, n as usize);
-                    } else if p >= 0 && (p as u64) < ctx.reference.base_count() {
+                    } else if p >= 0 {
                         ctx.reference.prefetch(p as u64);
                     }
                 }

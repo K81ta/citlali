@@ -36,6 +36,7 @@ impl Candidate {
 #[derive(Default)]
 pub(crate) struct Table {
     inline: [Option<Candidate>; INLINE],
+    seen: [u64; 2],
     used: usize,
     verified: usize,
     overflow: Vec<Candidate>,
@@ -48,6 +49,7 @@ impl Table {
     }
 
     pub(crate) fn clear(&mut self) {
+        self.seen.fill(0);
         self.used = 0;
         self.verified = 0;
         self.overflow.clear();
@@ -77,9 +79,14 @@ impl Table {
 
     /// Adjacent diagonals remain separate, even when they share a read arm.
     pub(crate) fn insert(&mut self, start: i64, arm: Arm, capacity: usize) -> bool {
-        if self
-            .iter()
-            .any(|c| c.projected_start == start && c.arm == arm)
+        // Tag runs arrive in coordinate order. Most starts are new.
+        // A bucket collision still requires the exact arm and start.
+        let word = (start as usize >> 6) & 1;
+        let bit = 1u64 << (start as usize & 63);
+        if self.seen[word] & bit != 0
+            && self
+                .iter()
+                .any(|c| c.projected_start == start && c.arm == arm)
         {
             return false;
         }
@@ -87,6 +94,7 @@ impl Table {
             self.unresolved = true;
             return false;
         }
+        self.seen[word] |= bit;
         let item = Candidate::new(start, arm);
         if self.used < INLINE {
             self.inline[self.used] = Some(item);
@@ -168,5 +176,26 @@ impl Repeats {
             exhausted,
             uncertain: true,
         })
+    }
+}
+
+#[test]
+fn a_seen_bucket_cannot_coalesce_distinct_starts_or_arms() {
+    use super::{ChemistryComparison::Dna, GenomicOrientation::*};
+    let mut table = Table::default();
+    for _ in 0..2 {
+        for orientation in [Forward, Reverse] {
+            let arm = Arm {
+                orientation,
+                chemistry: Dna,
+            };
+            for k in -2..14 {
+                assert!(table.insert(k * 128, arm, 32));
+                assert!(!table.insert(k * 128, arm, 32));
+            }
+        }
+        assert_eq!(table.pending().count(), 32);
+        assert!(!table.unresolved);
+        table.clear();
     }
 }

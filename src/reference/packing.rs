@@ -176,7 +176,8 @@ const LANES: u64 = 0x1111_1111_1111_1111;
 /// The lowest bit of every nibble that is not zero.
 #[inline]
 pub(crate) fn occupied(word: u64) -> u64 {
-    (word | (word >> 1) | (word >> 2) | (word >> 3)) & LANES
+    let pairs = word | (word >> 2);
+    (pairs | (pairs >> 1)) & LANES
 }
 
 /// Sixteen codes that are all exactly A, C, G or T: one bit in every nibble.
