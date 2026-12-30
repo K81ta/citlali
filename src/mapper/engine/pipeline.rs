@@ -2139,12 +2139,11 @@ impl Pipeline {
         q2: &Query,
         reference: &CanonicalReference,
         gap: u64,
-        pool: &mut [Choices; 2],
-    ) {
+    ) -> Option<[Choices; 2]> {
         let many =
             |q: &Query| q.arms.iter().map(|s| s.candidates.len()).sum::<usize>() > witnesses();
         if (!many(q1) && !many(q2)) || q1.keyless_orientation() || q2.keyless_orientation() {
-            return;
+            return None;
         }
         let top = |q: &Query| {
             let all = q
@@ -2160,19 +2159,20 @@ impl Pipeline {
             scored.sort_unstable_by_key(|c| c.projected_start);
             Some((best, scored))
         };
-        let (Some((lscore, left)), Some((rscore, right))) = (top(q1), top(q2)) else {
-            return;
-        };
+        let (lscore, left) = top(q1)?;
+        let (rscore, right) = top(q2)?;
         let ceiling = q1.perfect() + q2.perfect();
         let independent = ceiling + lscore + rscore;
         // With one unambiguous anchor, use the local search instead. Also
         // fall through once the pair loses enough points to admit a deletion.
-        if left.len() <= 1 || right.len() <= 1 || independent <= ceiling - banded_sw::GAP_OPEN {
-            return;
+        if left.len() <= 1 || right.len() <= 1 || banded_sw::competitive(ceiling, independent) {
+            return None;
         }
 
         let gap = i64::try_from(gap).unwrap_or(i64::MAX);
-        for l in left {
+        let mut pool = [Choices::default(), Choices::default()];
+        let mut supported = false;
+        'ranges: for l in left {
             let forward = l.arm.orientation == GenomicOrientation::Forward;
             let (lo, hi) = if forward {
                 let end = l.projected_start + q1.raw.len() as i64;
@@ -2205,6 +2205,11 @@ impl Pipeline {
                 if a.contig_id != b.contig_id {
                     continue;
                 }
+                // Independently perfect copies need not form a legal pair.
+                // If every such join can lose to a gap, leave nomination to
+                // ordinary placement. A single ungapped decoy cannot stand
+                // in for the unexamined affine alternatives.
+                supported |= !banded_sw::competitive(ceiling, score);
                 for (p, s, value) in [
                     (0, a, q1.perfect() + l.score),
                     (1, b, q2.perfect() + r.score),
@@ -2214,10 +2219,11 @@ impl Pipeline {
                 // The ordinary rank cutoff still bounds every unselected
                 // start. These nominations can only enlarge the shortlist.
                 if pool.iter().any(|p| p.hits.len() >= witnesses()) {
-                    return;
+                    break 'ranges;
                 }
             }
         }
+        supported.then_some(pool)
     }
 
     fn place_single(
@@ -2408,18 +2414,19 @@ impl Pipeline {
                         .into_iter()
                         .all(|role| mask.range(role).end == length as u64)
                 });
-        let mut nominated = [Choices::default(), Choices::default()];
-        if ctx.mode == AnalysisMode::Dna && !coextensive {
-            Self::nominate_ranges(q1, q2, ctx.reference, gap, &mut nominated);
-        }
+        let nominated = if ctx.mode == AnalysisMode::Dna && !coextensive {
+            Self::nominate_ranges(q1, q2, ctx.reference, gap)
+        } else {
+            None
+        };
         let mut budget = continuation_budget();
         if ctx.mode == AnalysisMode::Meth {
             q1.extend_alone(ctx)?;
             q2.extend_alone(ctx)?;
         }
         let mut placements = [self.place(q1, ctx, events)?, self.place(q2, ctx, events)?];
-        for (p, extra) in placements.iter_mut().zip(nominated) {
-            if !extra.hits.is_empty() {
+        if let Some(nominated) = nominated {
+            for (p, extra) in placements.iter_mut().zip(nominated) {
                 for h in extra.hits {
                     p.union(h, Discovery::RANGE, mate_limit());
                 }
