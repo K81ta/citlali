@@ -869,3 +869,118 @@ fn automatic_adapter_warnings_are_limited_to_conflicts_and_missing_single_end_bo
         );
     }
 }
+
+#[test]
+fn non_conversion_requires_explicit_opt_in_and_exact_thresholds() {
+    let run = &[
+        "run",
+        "meth",
+        "-r",
+        "ref",
+        "-1",
+        "fq",
+        "-o",
+        "out",
+        "-d",
+        "directional",
+    ][..];
+    let replay = &["export", "saved", "-r", "ref", "-o", "out"][..];
+    let enable = "--filter-non-conversion";
+    let rate = "--non-conversion-min-rate";
+    let retained = "--non-conversion-min-retained";
+    let context = "--non-conversion-context";
+    for prefix in [run, replay] {
+        let parse = |extra: &[&str]| {
+            citlali::cli::command().try_get_matches_from(
+                std::iter::once("citlali").chain(prefix.iter().chain(extra).copied()),
+            )
+        };
+        for args in [[context, "ch"], [rate, "50%"], [retained, "5"]] {
+            assert_eq!(
+                parse(&args).unwrap_err().kind(),
+                clap::error::ErrorKind::MissingRequiredArgument
+            );
+        }
+        for value in [
+            "0", "0%", "50", "1.", "1.01", "101%", "nan", "inf", "1e-1", "+1", ".5 ",
+        ] {
+            assert!(parse(&[enable, rate, value]).is_err(), "{value}");
+        }
+        for value in ["0", "-1", "+1", "1.5", "18446744073709551616"] {
+            assert!(parse(&[enable, retained, value]).is_err(), "{value}");
+        }
+        assert!(parse(&[enable, context, "ca"]).is_err());
+        for value in [".5", "50%", "12.5%", "1", "100%"] {
+            parse(&[
+                enable,
+                context,
+                "cpy",
+                rate,
+                value,
+                retained,
+                "18446744073709551615",
+            ])
+            .unwrap();
+        }
+    }
+    for command in [["run", "dna"], ["calibrate", "meth"]] {
+        for flag in [enable, rate, retained, context] {
+            failure(
+                cli::command(&[command[0], command[1], flag]),
+                2,
+                "unexpected argument",
+            );
+        }
+    }
+}
+
+#[test]
+fn non_conversion_rejects_bam_alone_and_saved_dna_before_publication() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let reference = sample_reference();
+    let (r1, r2) = (root.join("1.fq"), root.join("2.fq"));
+    let reads = [r1.as_path(), r2.as_path()];
+    write_pair(
+        reads,
+        [
+            &PAIRED_REFERENCE[..40],
+            &reverse_complement(&PAIRED_REFERENCE[25..]),
+        ],
+    );
+    let out = root.join("rejected");
+    let flag = "--filter-non-conversion";
+    let message = "requires a methylation library";
+    failure(
+        run_read(
+            "meth",
+            &reference,
+            reads,
+            &out,
+            &["-d", "directional", flag, "-e", "bam"],
+        ),
+        1,
+        message,
+    );
+    assert!(!out.exists());
+    for mode in ["dna", "meth"] {
+        let saved = root.join(mode);
+        let args = if mode == "dna" {
+            &[][..]
+        } else {
+            &["-d", "directional"][..]
+        };
+        cli::assert_success(&run_read(mode, &reference, reads, &saved, args));
+        let artifact = saved.join("mapping.citlali-fragments");
+        failure(
+            export(&reference, &artifact, &out, &[flag, "-e", "bam"]),
+            1,
+            message,
+        );
+        assert!(!out.exists());
+        if mode == "dna" {
+            failure(export(&reference, &artifact, &out, &[flag]), 1, message);
+            assert!(!out.exists());
+        }
+    }
+}

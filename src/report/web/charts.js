@@ -3,8 +3,6 @@ const repaints = [];
 const resize = new ResizeObserver((entries) => {
   for (const { target } of entries) if (target.clientWidth) target.chart?.resize();
 });
-const compact = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
-const tick = (n) => (Math.abs(n) < 10000 ? count(n) : compact.format(n).replace("-", "−"));
 const text = (tone = "ink-muted") => ({
   color: color(tone),
   fontFamily: color("sans"),
@@ -68,26 +66,61 @@ function axis(name, max, integer = false) {
     name,
     nameLocation: "end",
     nameGap: 10,
-    nameTextStyle: { ...text("ink-secondary"), align: "left", padding: [0, 0, 0, -44] },
+    nameTextStyle: { ...text("ink-secondary"), align: "left" },
     type: "value",
     min: 0,
     max,
-    interval: max ? max / 5 : undefined,
+    interval: max && (!integer || Number.isInteger(max / 5)) ? max / 5 : undefined,
     minInterval: integer ? 1 : undefined,
     splitNumber: 4,
     axisLine: { show: false },
     axisTick: { show: false },
-    axisLabel: labelsFor(tick),
+    axisLabel: labelsFor(count),
     splitLine: { lineStyle: { color: color("grid"), width: 1 } },
   };
 }
 function percentAxis(top) {
   return { ...axis("", top), axisLabel: labelsFor((v) => +v.toFixed(4) + "%") };
 }
+// Keep the plot rectangle independent of ECharts' automatic label layout.
+let tickContext;
+function textWidth(label) {
+  tickContext ??= document.createElement?.("canvas").getContext("2d");
+  if (tickContext) tickContext.font = "12px " + color("sans");
+  return tickContext ? tickContext.measureText(label).width : label.length * 8;
+}
+function gridLeft(labels, small = false) {
+  return Math.max(small ? 34 : 44, Math.ceil(maximum(labels.map(textWidth))) + 14);
+}
+function paddedAxis(y, left) {
+  return { ...y, nameTextStyle: { ...y.nameTextStyle, padding: [0, 0, 0, -left] } };
+}
+function tickLabels(y, series) {
+  const format = y.axisLabel.formatter;
+  if (y.axisLabel.customValues) return y.axisLabel.customValues.map(format);
+  let top = y.max;
+  if (top === undefined) {
+    let peak = 1;
+    for (const { data } of series) {
+      for (const point of data) {
+        const value = Array.isArray(point) ? point[1] : (point?.value ?? point);
+        if (typeof value === "number") peak = Math.max(peak, value);
+      }
+    }
+    top = y.type === "log" ? 10 ** Math.ceil(Math.log10(peak)) : niceStep(peak * 1.1);
+  }
+  const labels = [format(y.min), format(top)];
+  // Decimal positions between the bounds can have more digits than either end.
+  if (y.interval) {
+    for (let i = 1; y.min + i * y.interval < top; i++) labels.push(format(y.min + i * y.interval));
+  }
+  return labels;
+}
 function plot({
   x,
   y,
   labels,
+  formatX = count,
   series,
   tip,
   legend = false,
@@ -95,13 +128,19 @@ function plot({
   min = 0,
   max,
   small = false,
+  left = gridLeft(tickLabels(y, series), small),
 }) {
+  let right = small ? 4 : 12;
+  if (!labels && max !== undefined) {
+    // Histograms end half a bin beyond the last integer tick.
+    right = Math.max(right, Math.ceil(textWidth(formatX(Math.floor(max))) / 2) + 6);
+  }
   const baseline = { color: color("rule-strong"), width: 1 };
   return {
     grid: {
       top: small ? 14 : legend ? 34 : 30,
-      left: small ? 34 : 44,
-      right: small ? 4 : 12,
+      left,
+      right,
       bottom: 44,
       outerBoundsMode: "none",
     },
@@ -129,12 +168,12 @@ function plot({
       nameTextStyle: text("ink-secondary"),
       minInterval: 1,
       splitNumber: 6,
-      axisLabel: labelsFor((v) => (labels ? v : Number.isInteger(v) && v >= 0 ? tick(v) : "")),
+      axisLabel: labelsFor((v) => (labels ? v : Number.isInteger(v) ? formatX(v) : "")),
       axisLine: { show: true, onZero: false, lineStyle: baseline },
       axisTick: { show: !labels, length: 4, lineStyle: baseline },
       splitLine: { show: false },
     },
-    yAxis: y,
+    yAxis: Array.isArray(y) ? y : paddedAxis(y, left),
     tooltip: {
       trigger: "axis",
       confine: true,
@@ -447,8 +486,12 @@ function rawPanels(mates, quality, x, label) {
   const options = mates.map((rows) => rawCycles(rows, quality, x));
   const y = options.reduce((a, b) => (a.yAxis.max >= b.yAxis.max ? a : b)).yAxis;
   const max = maximum(options.map((o) => o.xAxis.max));
+  const left = maximum(options.map((o) => o.grid.left));
+  const right = maximum(options.map((o) => o.grid.right));
   return options.map((option, i) => {
-    option.yAxis = y;
+    option.grid.left = left;
+    option.grid.right = right;
+    option.yAxis = paddedAxis(y, left);
     option.xAxis.max = max;
     const title = "R" + (i + 1);
     return { title, caption: [label + " · " + title], option };

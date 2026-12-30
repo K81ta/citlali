@@ -91,6 +91,26 @@ The top-level `mode` is `meth` or `dna`. Use the following paths relative to the
 | `per_contig.contigs[]` | Each entry has `name`, `mapped_fragments` and optional `context_calls` |
 | `mbias.pre_exclusion`, `mbias.far_end` | Profiles by 1-based distance from the read start or actual fragment end, then by mate (`r1`, `r2`) |
 
+### Molecule non-conversion
+
+When computing methylation, both commands include `execution_summary.methylation_details.non_conversion`, even with only coverage requested or M-bias disabled. DNA and BAM-only output omit this QC. CH includes resolved CHG and CHH. CpY is the subset with CC or CT on the cytosine strand.
+
+| Field within `non_conversion` | Meaning |
+| --- | --- |
+| `evaluated_representatives` | All selected representatives before filtering, including those with zero callable sites. Equals `molecule_summary.groups`. |
+| `pre_filter.min_retained`, `pre_filter.min_rate` | Fixed minimum of five retained calls and rate of 1/2. Each rate stores the exact reduced `numerator` and `denominator`. |
+| `pre_filter.ch`, `pre_filter.cpy` | Each has `meeting_rule` and its `fraction` of all evaluated representatives. Both thresholds include equality. The two sets can overlap. |
+| `insufficient_callable_sites` in each context | Representatives with fewer than five callable sites in that context, including zero. This count is independent of any custom filter. |
+| `retention_histogram` in each context | Counts of representatives with at least five callable sites before filtering. The 20 bins cover [0%, 5%), [5%, 10%), …, [95%, 100%]. Their sum plus the insufficient count equals the evaluated count. |
+| `applied_filter` | Present only when enabled. Reports `context` (`ch` or `cpy`), `min_retained`, `min_rate`, `excluded_representatives` and their `fraction` of all evaluated representatives. |
+| `applied_filter.removed_calls` | Each of `cg`, `chg` and `chh` gives `methylated` and `unmethylated` calls lost across the entire excluded molecule. Add each count to the corresponding final call count to recover the unfiltered total. |
+
+All three representative fractions are null when no representative was evaluated. With a positive denominator and zero flagged or excluded, the fraction is zero. The histogram tooltip uses the smaller plotted population. Shading marks the applied rate range only. A molecule must also meet the retained count threshold to be excluded.
+
+Coverage, context and per-contig methylation totals, PAT, depth and length-binned methylation describe survivors. Reference CpG denominators and uncovered rows in the CpG report remain intact. Mapping, BAM records and duplicate flags, confidence rejections, group sizes and both M-bias profiles remain pre-filter. A BAM record or cycle observation can therefore remain for an excluded molecule.
+
+Rust callers can set `workflow::command::OutputRequest::non_conversion_filter` to `Some(workflow::NonConversionFilter::default())` for the default CH rule. Use `None` (the request default) to keep all representatives. Add the field when updating exhaustive request literals.
+
 ## Calibration reports
 
 `calibrate meth` writes the offline `calibrate.html` and links to the following tab-separated files. Changing only ignore lengths reuses a placement, including its strand counts. Download figures from the report controls.

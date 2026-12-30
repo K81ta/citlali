@@ -25,6 +25,9 @@ function profiles(panels, x, y, denominator, methylation, full = false) {
       cycles.map((n, i) => [n, rows[i] ? ratio(rows[i].n, rows[i].total) : null]),
     ),
   );
+  // Reserve both full-range support and fractional percentage ticks across every zoom.
+  const depthMax = maximum(panels.map((p) => maximum(p.rows.map((r) => r.total))));
+  const left = gridLeft(["100%", "0.0001%", count(niceStep(Math.max(1, depthMax), true))]);
   function scales(first, last, panel) {
     const start = Math.max(0, Math.ceil(first) - 1),
       stop = Math.floor(last);
@@ -80,6 +83,7 @@ function profiles(panels, x, y, denominator, methylation, full = false) {
       max: length + 0.5,
       x,
       y: scale(0.5, length + 0.5).axes,
+      left,
       legend: series.length > 1,
       series,
       tip: (i) =>
@@ -102,7 +106,7 @@ function profiles(panels, x, y, denominator, methylation, full = false) {
           })
           .join("\n"),
     });
-    const grid = { left: 44, right: 8, outerBoundsMode: "none" };
+    const grid = { left, right: 8, outerBoundsMode: "none" };
     option.grid = [
       { ...grid, top: series.length > 1 ? 34 : 24, bottom: 128 },
       { ...grid, bottom: 46, height: 44 },

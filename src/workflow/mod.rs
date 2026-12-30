@@ -23,6 +23,9 @@ use crate::mapper::runtime::RuntimeStats;
 use crate::methylation::aggregation::{
     BismarkCoverageConfig, EvidenceBuilder, MolecularMethylationConsumer,
 };
+pub use crate::methylation::non_conversion::{
+    NonConversionContext, NonConversionFilter, NonConversionRate,
+};
 pub use crate::molecule::MoleculeSummary;
 use crate::molecule::{Grouping, MoleculeConsumer, Prepared};
 use crate::output::bam::BamInput;
@@ -100,6 +103,7 @@ impl ResolvedProducts<'_> {
         coverage.merged_coverage_path = self.staged(OutputKind::MergedCoverage);
         coverage.fragment_length_methylation_path =
             self.staged(OutputKind::FragmentLengthMethylation);
+        coverage.non_conversion_filter = self.config.outputs.non_conversion_filter;
         coverage.mbias_report = self.config.outputs.mbias_report;
         coverage.compression_level = self.config.compression_level;
         coverage.output_threads = self.config.output_threads.max(1);

@@ -2,6 +2,8 @@
 use super::web::{count, number_table, percent, table};
 use super::{escape_html, web, WorkflowSummary};
 use crate::fragment_record::{MoleculeGroupingPolicy, MoleculeKeyCounts};
+use crate::methylation::aggregation::MethylationDetails;
+use crate::workflow::{NonConversionContext, NonConversionFilter};
 use std::fmt::Write as _;
 
 /// `write!` into a `String`, which cannot fail.
@@ -154,41 +156,7 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
         html.push_str(r#"<section class="interactive" id="mbias" data-nav="M-bias"><div class="head"><h2>M-bias</h2></div></section>"#);
     }
     if let Some(details) = details {
-        html.push_str(r#"<section id="coverage" data-nav="Methylation"><h2>Methylation and CpG coverage</h2><div class="pair"><div><h3>Methylation by context</h3>"#);
-        let contexts = &details.context_calls;
-        let rows = [
-            ("CpG", &contexts.cg),
-            ("CHG", &contexts.chg),
-            ("CHH", &contexts.chh),
-        ]
-        .map(|(name, calls)| {
-            let total = calls.methylated + calls.unmethylated;
-            vec![
-                name.to_owned(),
-                percent(calls.methylated, total, 2),
-                meter(calls.methylated, total, "blue"),
-                count(calls.methylated),
-                count(calls.unmethylated),
-            ]
-        });
-        let head = ["Context", "Level", "", "Methylated", "Unmethylated"];
-        number_table(&mut html, &head, &rows);
-        if contexts.cg.methylated + contexts.cg.unmethylated == 0 {
-            html.push_str("<p>No CpG has a methylated or unmethylated call.</p>");
-        }
-        html.push_str("<h3>Reference CpGs covered</h3>");
-        let coverage = &details.cpg_coverage;
-        let rows = [("Forward", coverage.forward), ("Reverse", coverage.reverse)].map(
-            |(strand, covered)| {
-                vec![
-                    strand.to_owned(),
-                    count(covered.covered_cpgs),
-                    percent(covered.covered_cpgs, coverage.reference_cpgs, 2),
-                ]
-            },
-        );
-        number_table(&mut html, &["Strand", "Covered CpGs", "Share"], &rows);
-        html.push_str(r#"</div><figure class="interactive" id="depth"><div class="head"><h3>CpG depth</h3></div><div id="depth-tabs" class="controls"></div></figure></div></section>"#);
+        coverage_section(&mut html, details);
     }
     html.push_str(r#"<section class="interactive" id="length" data-nav="Fragment length"><div class="head"><h2>Fragment length</h2></div></section>"#);
     let heading = if grouped.is_some() {
@@ -366,6 +334,14 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
         add("Maximum unsequenced mate gap", format!("{gap} bp"));
     }
     add("Adapter kit", adapter.to_owned());
+    if let Some(qc) = details.and_then(|details| details.non_conversion.as_ref()) {
+        add(
+            "Non-conversion filter",
+            qc.applied_filter
+                .as_ref()
+                .map_or_else(|| "Off".to_owned(), |filter| rule_label(filter.rule)),
+        );
+    }
     add(
         "Version",
         format!("CITLALI {}", escape_html(run.citlali_version)),
@@ -413,4 +389,135 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
         include_str!("web/report.js")
     };
     web::render(title, &html, summary, js)
+}
+
+fn rule_label(rule: NonConversionFilter) -> String {
+    let context = match rule.context {
+        NonConversionContext::Ch => "CH",
+        NonConversionContext::Cpy => "CpY",
+    };
+    format!(
+        "{context}, ≥{}, ≥{} retained",
+        rule.min_rate,
+        count(rule.min_retained.get())
+    )
+}
+
+fn coverage_section(html: &mut String, details: &MethylationDetails) {
+    let qc = details.non_conversion.as_ref();
+    let applied = qc.and_then(|qc| qc.applied_filter.as_ref());
+    html.push_str(
+        r#"<section id="coverage" data-nav="Methylation"><h2>Methylation and CpG coverage</h2>"#,
+    );
+    if applied.is_none() {
+        html.push_str(r#"<div class="pair"><div>"#);
+    }
+    html.push_str("<h3>Methylation by context</h3>");
+    let contexts = &details.context_calls;
+    let mut head = vec!["Context", "Level", "", "Methylated", "Unmethylated"];
+    if applied.is_some() {
+        head.extend(["Removed M", "Removed U"]);
+    }
+    let rows = [
+        ("CpG", &contexts.cg),
+        ("CHG", &contexts.chg),
+        ("CHH", &contexts.chh),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (name, calls))| {
+        let total = calls.methylated + calls.unmethylated;
+        let mut row = vec![
+            name.to_owned(),
+            percent(calls.methylated, total, 2),
+            meter(calls.methylated, total, "blue"),
+            count(calls.methylated),
+            count(calls.unmethylated),
+        ];
+        if let Some(filter) = applied {
+            let removed = &filter.removed_calls;
+            let calls = [removed.cg, removed.chg, removed.chh][i];
+            row.extend([count(calls.methylated), count(calls.unmethylated)]);
+        }
+        row
+    })
+    .collect::<Vec<_>>();
+    number_table(html, &head, &rows);
+    if contexts.cg.methylated + contexts.cg.unmethylated == 0 {
+        html.push_str("<p>No CpG has a methylated or unmethylated call.</p>");
+    }
+    if applied.is_some() {
+        html.push_str(r#"<div class="pair"><div>"#);
+    }
+    html.push_str("<h3>Reference CpGs covered</h3>");
+    let coverage = &details.cpg_coverage;
+    let rows =
+        [("Forward", coverage.forward), ("Reverse", coverage.reverse)].map(|(strand, covered)| {
+            vec![
+                strand.to_owned(),
+                count(covered.covered_cpgs),
+                percent(covered.covered_cpgs, coverage.reference_cpgs, 2),
+            ]
+        });
+    number_table(html, &["Strand", "Covered CpGs", "Share"], &rows);
+    if let Some(qc) = qc {
+        let n = qc.evaluated_representatives;
+        if let Some(filter) = applied {
+            let excluded = filter.excluded_representatives;
+            let kept = n - excluded;
+            html.push_str(r#"<h3>Applied filter</h3><div class="share" aria-hidden="true">"#);
+            for (value, tone) in [(kept, "blue"), (excluded, "rust")] {
+                if value > 0 {
+                    put!(
+                        html,
+                        r#"<i style="flex:{value};background:var(--{tone})"></i>"#
+                    );
+                }
+            }
+            html.push_str("</div>");
+            number_table(
+                html,
+                &["Applied rule", "Kept", "Excluded", "Share"],
+                &[vec![
+                    rule_label(filter.rule),
+                    count(kept),
+                    count(excluded),
+                    percent(excluded, n, 2),
+                ]],
+            );
+        }
+        let fixed = &qc.pre_filter;
+        put!(
+            html,
+            "</div><div><h3>Molecule non-conversion (≥{}, ≥{} retained)</h3>",
+            fixed.min_rate,
+            count(fixed.min_retained)
+        );
+        let rows = [("CH", &fixed.ch), ("CpY", &fixed.cpy)].map(|(label, indicator)| {
+            vec![
+                label.to_owned(),
+                count(indicator.meeting_rule),
+                percent(indicator.meeting_rule, n, 2),
+                count(indicator.insufficient_callable_sites),
+                count(n),
+            ]
+        });
+        number_table(
+            html,
+            &["Context", "Flagged", "Share", "&lt;5 sites", "Evaluated"],
+            &rows,
+        );
+    }
+    html.push_str(r#"</div></div><div class="pair interactive"><figure id="depth"><div class="head"><h3>CpG depth</h3></div><div id="depth-tabs" class="controls"></div></figure>"#);
+    if qc.is_some() {
+        // Preserve the exact label even when the rational exceeds JavaScript integer precision.
+        let rate = applied
+            .map(|f| f.rule.min_rate.to_string())
+            .unwrap_or_default();
+        put!(
+            html,
+            r#"<figure id="retention" data-rate="{rate}"><div class="head"><h3>Non-CpG retention per molecule</h3></div><div id="retention-tabs" class="controls"></div></figure>"#
+        );
+    }
+    html.push_str("</div></section>");
 }

@@ -139,5 +139,129 @@ function mbiasPlot(mapping, execution) {
 }
 function renderAssay(mapping, execution) {
   if (execution.methylation_details) coveragePlot(execution.methylation_details);
+  if (execution.methylation_details?.non_conversion)
+    retentionPlot(execution.methylation_details.non_conversion);
   if (execution.mbias) mbiasPlot(mapping, execution);
+}
+
+function retentionOption(histogram, rate, log = true, rateLabel) {
+  const total = sum(histogram);
+  const y = axis("Molecules", undefined, true);
+  if (log) {
+    const exponent = Math.max(1, Math.ceil(Math.log10(maximum(histogram) || 1)));
+    const ticks = Array.from({ length: exponent + 1 }, (_, i) => 10 ** i);
+    // ECharts otherwise starts log bars at 1, hiding all singleton bins.
+    Object.assign(y, { type: "log", logBase: 10, min: 0.5, startValue: 0.5, max: 10 ** exponent });
+    y.axisLabel.customValues = y.splitLine.customValues = ticks;
+  }
+  // Empty bins stay on the baseline so axis hover can still find their raw counts.
+  const series = bars(
+    "Molecules",
+    histogram.map((n, i) => [5 * i + 2.5, n || y.min]),
+  );
+  series.markLine = marker(50, "50%");
+  if (rate) {
+    const cutoff = ratio(rate.numerator, rate.denominator);
+    const formatted = rateLabel ?? cutoff + "%";
+    series.markArea = {
+      silent: true,
+      itemStyle: { color: color("exclude") },
+      data: [[{ xAxis: cutoff }, { xAxis: 100 }]],
+    };
+    if (formatted !== "50%") {
+      const { label, lineStyle } = marker(cutoff, formatted, true);
+      // Allow for a 240 px inner plot at print width and the marker padding.
+      const px = 240 / 100;
+      const gap = Math.abs(cutoff - 50) * px;
+      const width = textWidth(formatted);
+      const fixed = series.markLine.label;
+      const placeLeft = (target) => Object.assign(target, { align: "right", padding: [0, 6, 0, 0] });
+      if (cutoff < 50) {
+        if (gap < width + 14) {
+          if (cutoff * px >= width + 8) placeLeft(label);
+          else fixed.padding = [0, 0, 0, 6 + width + 14 - gap];
+        }
+      } else {
+        const left = (100 - cutoff) * px < width + 12;
+        if (left) placeLeft(label);
+        if (gap < textWidth("50%") + 14 + (left ? width : 0)) placeLeft(fixed);
+      }
+      series.markLine.data.push({ xAxis: cutoff, label, lineStyle });
+    }
+  }
+  const option = plot({
+    x: "Retention",
+    formatX: (v) => v + "%",
+    max: 100,
+    zoom: false,
+    y,
+    series: [series],
+    tip: (i) =>
+      "Retention  " +
+      5 * i +
+      "% to " +
+      (i === 19 ? "100%" : "<" + 5 * (i + 1) + "%") +
+      "\nMolecules  " +
+      count(histogram[i]) +
+      "\nShare  " +
+      (histogram[i] ? percent(histogram[i], total, 4) : "0%"),
+  });
+  option.xAxis.interval = 20;
+  return option;
+}
+
+function retentionPlot(qc) {
+  const box = byId("retention");
+  const filter = qc.applied_filter;
+  const show = workspace(box, "non-cpg-retention", false);
+  const note = el(box, "p", "note");
+  const labels = ["CH", "CpY"];
+  let i = filter?.context === "cpy" ? 1 : 0;
+  let log = true;
+  const draw = () =>
+    show(() => {
+      const context = labels[i].toLowerCase();
+      const { retention_histogram: hist, insufficient_callable_sites: low } =
+        qc.pre_filter[context];
+      const rate = filter?.context === context ? filter.min_rate : null;
+      const total = sum(hist);
+      note.textContent =
+        count(total) + " molecules with ≥5 callable sites · " + count(low) + " with <5";
+      if (!total) return [];
+      return [
+        {
+          caption: [
+            "Non-CpG retention per molecule · " +
+              labels[i] +
+              " · ≥5 callable sites · " +
+              (log ? "Log" : "Linear"),
+          ],
+          option: retentionOption(hist, rate, log, box.dataset.rate),
+        },
+      ];
+    });
+  const controls = byId("retention-tabs");
+  tabs(
+    controls,
+    "Context",
+    labels,
+    (index) => {
+      i = index;
+      draw();
+    },
+    i,
+    true,
+  );
+  tabs(
+    controls,
+    "Scale",
+    ["Log", "Linear"],
+    (index) => {
+      log = index === 0;
+      draw();
+    },
+    0,
+    true,
+  );
+  draw();
 }

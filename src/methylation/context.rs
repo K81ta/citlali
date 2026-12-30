@@ -42,6 +42,29 @@ pub(crate) fn reference_context(
     coordinate: u64,
     chemistry: Conversion,
 ) -> Result<Option<CytosineContext>, ReferenceError> {
+    Ok(classified_context(reference, contig, coordinate, chemistry)?.map(|site| site.context))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ClassifiedContext {
+    pub context: CytosineContext,
+    pub is_cpy: bool,
+}
+
+impl ClassifiedContext {
+    fn new(context: CytosineContext, second_is_y: bool) -> Self {
+        let is_cpy = matches!(context, CytosineContext::Chg | CytosineContext::Chh) && second_is_y;
+        Self { context, is_cpy }
+    }
+}
+
+#[inline]
+pub(crate) fn classified_context(
+    reference: &CanonicalReference,
+    contig: &ContigRecord,
+    coordinate: u64,
+    chemistry: Conversion,
+) -> Result<Option<ClassifiedContext>, ReferenceError> {
     if coordinate >= contig.base_length {
         return Err(ReferenceError::Invalid(format!(
             "requested base crosses contig {}",
@@ -74,7 +97,7 @@ pub(crate) fn reference_context(
         // Preserve the first invalid-code error in strand order.
         return context_at_edge(reference, contig, coordinate, chemistry);
     }
-    Ok(Some(if b == g {
+    let context = if b == g {
         CytosineContext::Cg
     } else if !b.is_power_of_two() || !third.is_power_of_two() {
         CytosineContext::Unresolved
@@ -82,7 +105,12 @@ pub(crate) fn reference_context(
         CytosineContext::Chg
     } else {
         CytosineContext::Chh
-    }))
+    };
+    let second_is_y = match chemistry {
+        Conversion::C2T => matches!(b, 2 | 8),
+        Conversion::G2A => matches!(b, 4 | 1),
+    };
+    Ok(Some(ClassifiedContext::new(context, second_is_y)))
 }
 
 fn context_at_edge(
@@ -90,7 +118,7 @@ fn context_at_edge(
     contig: &ContigRecord,
     coordinate: u64,
     chemistry: Conversion,
-) -> Result<Option<CytosineContext>, ReferenceError> {
+) -> Result<Option<ClassifiedContext>, ReferenceError> {
     let decode = |position| reference.base_at(contig.base_offset + position);
     let canonical = decode(coordinate)?;
     if canonical.to_ascii_uppercase() != chemistry.bases().0 {
@@ -108,8 +136,9 @@ fn context_at_edge(
             Conversion::G2A => complement_base(decode(coordinate - offset)?).unwrap_or(b'N'),
         };
     }
-    Ok(Some(classify_oriented_context(
-        &oriented[..length as usize],
+    Ok(Some(ClassifiedContext::new(
+        classify_oriented_context(&oriented[..length as usize]),
+        matches!(oriented[1], b'C' | b'T'),
     )))
 }
 
@@ -173,7 +202,7 @@ mod tests {
         for i in 0..contig.base_length {
             for chem in [Conversion::C2T, Conversion::G2A] {
                 assert_eq!(
-                    reference_context(&reference, contig, i, chem).unwrap(),
+                    classified_context(&reference, contig, i, chem).unwrap(),
                     context_at_edge(&reference, contig, i, chem).unwrap()
                 );
             }
@@ -234,6 +263,16 @@ mod tests {
             ("CAN", "NTG", Unresolved),
             ("CAG", "CTG", Chg),
             ("CAA", "TTG", Chh),
+            ("CCG", "CGG", Chg),
+            ("CTG", "CAG", Chg),
+            ("CCA", "TGG", Chh),
+            ("CTA", "TAG", Chh),
+            ("CTN", "NAG", Unresolved),
+            ("CCN", "NGG", Unresolved),
+            ("CYA", "TRG", Unresolved),
+            ("CT", "AG", Unresolved),
+            ("CC", "GG", Unresolved),
+            ("CGN", "NCG", Cg),
         ];
         let dir = tempfile::tempdir().unwrap();
         let fasta = dir.path().join("reference.fa");
@@ -245,15 +284,19 @@ mod tests {
         std::fs::write(&fasta, sequences).unwrap();
         crate::reference::prepare_reference(&fasta, &artifact).unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
-        for (i, (_, reverse, expected)) in cases.into_iter().enumerate() {
+        for (i, (forward, reverse, context)) in cases.into_iter().enumerate() {
+            let expected = ClassifiedContext {
+                context,
+                is_cpy: matches!(forward, "CCA" | "CTA" | "CCG" | "CTG"),
+            };
             let forward_contig = reference.contig_by_internal_id(2 * i as u64).unwrap();
             let reverse_contig = reference.contig_by_internal_id(2 * i as u64 + 1).unwrap();
             assert_eq!(
-                reference_context(&reference, forward_contig, 0, Conversion::C2T).unwrap(),
+                classified_context(&reference, forward_contig, 0, Conversion::C2T).unwrap(),
                 Some(expected)
             );
             assert_eq!(
-                reference_context(
+                classified_context(
                     &reference,
                     reverse_contig,
                     reverse.len() as u64 - 1,

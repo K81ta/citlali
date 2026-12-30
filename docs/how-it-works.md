@@ -32,6 +32,14 @@ For each strand-specific cytosine, the program checks the reference context and 
 
 For example, suppose three read pairs share endpoints and all six reads cover a CpG cytosine. A fourth pair with different endpoints covers it once. With coordinate grouping and confident calls, these data contribute two votes. If one is methylated and the other unmethylated, the estimate is 50%. Turning off grouping lets each pair contribute separately. Overlapping mates still share one vote.
 
+## Evaluate retention after choosing a representative
+
+The caller combines repeated observations at the same reference position and cytosine strand before counting retained (M) and converted (U) calls. Stronger evidence can resolve a disagreement. Withheld or uncertain positions, excluded read ends, unresolved contexts and no-calls contribute neither M nor U to the retention test. All eligible pieces of a split representative contribute, including pieces on different contigs.
+
+For the chosen context, let N = M + U. A minimum of k retained calls and a rate of a/b require N > 0, M ≥ k and M × b ≥ N × a. CITLALI compares integer products without rounding. With the default thresholds, 5 of 10 qualifies and 5 of 11 does not. The fixed CH and CpY indicators are recorded before applying any custom rule.
+
+With filtering enabled, a failing representative loses all methylation calls, including CpG calls, before writing any methylation product. Its duplicate copies remain duplicates. With `--no-dedup`, each mapped fragment is evaluated independently. The filter leaves placement, duplicate selection, the saved archive and raw-cycle M-bias unchanged.
+
 ## Scope and limitations
 
 - **Read technology.** CITLALI is designed for short Illumina reads and a linear reference. PacBio and Oxford Nanopore long reads, including direct modified-base signals, are outside its scope.

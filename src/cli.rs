@@ -22,7 +22,10 @@ use crate::workflow::command::{
     execute_export, execute_run, AnalysisRunRequest, EndLengths, MethDirectionality, OutputKind,
     OutputRequest, Outputs,
 };
-use crate::workflow::WorkflowSummary;
+use crate::workflow::{
+    NonConversionContext, NonConversionFilter, NonConversionRate, WorkflowSummary,
+};
+use std::num::NonZeroU64;
 
 const EMIT_HELP: &str = "\
 Outputs to write, comma-separated. A selection replaces the default,
@@ -109,7 +112,7 @@ pub enum TopLevelCommand {
         command: Box<calibrate::CalibrateCommand>,
     },
     #[command(about = "Write outputs again from a saved run, without mapping")]
-    Export(ExportArgs),
+    Export(Box<ExportArgs>),
 }
 #[derive(Debug, Args)]
 #[command(next_display_order = 10)]
@@ -392,9 +395,76 @@ pub struct MethRunArgs {
     pub common: RunArgs,
     #[command(flatten)]
     pub settings: MethSettings,
+    #[command(flatten)]
+    pub non_conversion: NonConversionArgs,
     #[arg(long, help = NO_MBIAS_HELP)]
     pub no_mbias: bool,
 }
+
+#[derive(Debug, Default, Args)]
+pub struct NonConversionArgs {
+    /// Exclude molecules meeting both retention thresholds from methylation outputs. BAM and M-bias stay unchanged
+    #[arg(long)]
+    pub filter_non_conversion: bool,
+    /// Sites for --filter-non-conversion. Use ch (default) or cpy for CC and CT only
+    #[arg(
+        long,
+        value_enum,
+        requires = "filter_non_conversion",
+        value_name = "CONTEXT"
+    )]
+    pub non_conversion_context: Option<NonConversionContext>,
+    /// Minimum retained fraction for --filter-non-conversion, e.g. 0.5 or 50% (default 50%)
+    #[arg(long, requires = "filter_non_conversion", value_name = "RATE")]
+    pub non_conversion_min_rate: Option<NonConversionRate>,
+    /// Minimum retained cytosines for --filter-non-conversion (default 5)
+    #[arg(long, requires = "filter_non_conversion", value_name = "COUNT", value_parser = retained_count)]
+    pub non_conversion_min_retained: Option<NonZeroU64>,
+}
+
+fn retained_count(s: &str) -> Result<NonZeroU64, &'static str> {
+    if s.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(value) = s.parse()
+    {
+        return Ok(value);
+    }
+    Err("expected a positive integer up to 18446744073709551615")
+}
+
+impl ValueEnum for NonConversionContext {
+    fn value_variants<'a>() -> &'a [Self] {
+        &[Self::Ch, Self::Cpy]
+    }
+    fn to_possible_value(&self) -> Option<PossibleValue> {
+        Some(PossibleValue::new(match self {
+            Self::Ch => "ch",
+            Self::Cpy => "cpy",
+        }))
+    }
+}
+
+impl NonConversionArgs {
+    fn resolve(self) -> Result<Option<NonConversionFilter>, String> {
+        if !self.filter_non_conversion {
+            if self.non_conversion_context.is_some()
+                || self.non_conversion_min_rate.is_some()
+                || self.non_conversion_min_retained.is_some()
+            {
+                return Err("non-conversion options require --filter-non-conversion".into());
+            }
+            return Ok(None);
+        }
+        let defaults = NonConversionFilter::default();
+        Ok(Some(NonConversionFilter {
+            context: self.non_conversion_context.unwrap_or(defaults.context),
+            min_rate: self.non_conversion_min_rate.unwrap_or(defaults.min_rate),
+            min_retained: self
+                .non_conversion_min_retained
+                .unwrap_or(defaults.min_retained),
+        }))
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct MethSettings {
     #[arg(
@@ -499,6 +569,8 @@ pub struct ExportArgs {
     pub end_3p: Option<End3p>,
     #[command(flatten)]
     pub emit: OutputSelection,
+    #[command(flatten)]
+    pub non_conversion: NonConversionArgs,
     #[arg(long, help = NO_MBIAS_HELP)]
     pub no_mbias: bool,
     #[command(flatten)]
@@ -620,7 +692,7 @@ fn dispatch(cli: Cli) -> Result<(), String> {
     match cli.command {
         TopLevelCommand::Calibrate { command } => calibrate::dispatch(*command),
         TopLevelCommand::Prepare(args) => run_prepare(args),
-        TopLevelCommand::Export(args) => run_export(args),
+        TopLevelCommand::Export(args) => run_export(*args),
         TopLevelCommand::Run { command } => dispatch_run(*command),
     }
 }
@@ -653,7 +725,8 @@ impl TryFrom<MethRunArgs> for AnalysisRunRequest {
     fn try_from(args: MethRunArgs) -> Result<Self, Self::Error> {
         let paired = args.common.input.fastq.is_paired();
         let mode = args.settings.directionality.mode();
-        let outputs = args.common.emit.request(!args.no_mbias)?;
+        let mut outputs = args.common.emit.request(!args.no_mbias)?;
+        outputs.non_conversion_filter = args.non_conversion.resolve()?;
         let ignore = args.settings.ignore_lengths(paired)?;
         analysis_request(args.common, mode, ignore, outputs)
     }
@@ -700,6 +773,7 @@ fn analysis_request(
 
 fn run_export(args: ExportArgs) -> Result<(), String> {
     let mut outputs = OutputRequest {
+        non_conversion_filter: args.non_conversion.resolve()?,
         ignore: args.ignore,
         ignore_3p: args.ignore_3p,
         end_3p: args.end_3p,
@@ -826,6 +900,16 @@ mod tests {
             parse("1073741825").unwrap_err().kind(),
             clap::error::ErrorKind::ValueValidation
         );
+    }
+
+    #[test]
+    fn non_conversion_overrides_also_require_opt_in_outside_clap() {
+        assert!(NonConversionArgs {
+            non_conversion_context: Some(NonConversionContext::Ch),
+            ..Default::default()
+        }
+        .resolve()
+        .is_err());
     }
 
     #[test]

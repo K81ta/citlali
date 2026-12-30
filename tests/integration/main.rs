@@ -14,6 +14,7 @@ mod calibrate_profile;
 mod cpg_counts;
 mod methylation_state;
 mod molecule_grouping_contract;
+mod non_conversion;
 mod output_compression;
 mod parallel_export;
 mod parallel_run;

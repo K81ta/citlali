@@ -170,6 +170,10 @@ impl Fixture {
                 emit: Some(kinds.into_iter().collect()),
                 mbias_report: true,
                 grouping_override: grouping,
+                non_conversion_filter: Some(citlali::workflow::NonConversionFilter {
+                    min_rate: "20%".parse().unwrap(),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
             save_fragments: false,
@@ -216,6 +220,20 @@ impl Fixture {
                 "failed export published an output directory"
             )
         })?;
+        let execution = &summary.execution_summary;
+        let qc = execution
+            .methylation_details
+            .as_ref()
+            .unwrap()
+            .non_conversion
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            qc.evaluated_representatives,
+            execution.molecule_summary.as_ref().unwrap().groups
+        );
+        let excluded = qc.applied_filter.as_ref().unwrap().excluded_representatives;
+        assert!(excluded > 0 && excluded < qc.evaluated_representatives);
         let runtime = &summary.runtime;
         assert_eq!(runtime.downstream_memory_budget_bytes, memory_bytes);
         assert!(

@@ -1538,3 +1538,164 @@ fn bam_nm_and_md_report_ambiguous_bases_as_differences() {
         );
     }
 }
+
+#[test]
+fn non_conversion_gates_every_product_and_replay_starts_unfiltered() {
+    use std::io::Read;
+    let temp = tempfile::tempdir().unwrap();
+    let at = |name: &str| temp.path().join(name);
+    let reference = sample_reference();
+    let (r1, r2) = (at("1.fq"), at("2.fq"));
+    let reads = [r1.as_path(), r2.as_path()];
+    write_pair(
+        reads,
+        [PAIRED_REFERENCE, &reverse_complement(PAIRED_REFERENCE)],
+    );
+    let products = "bam,coverage,merged-coverage,cpg-report,cx-report,pat";
+    let flag = "--filter-non-conversion";
+    let run = |name, extra: &[&str]| {
+        let mut args = vec!["-d", "directional", "-e", products];
+        args.extend(extra);
+        cli::assert_success(&run_read("meth", &reference, reads, &at(name), &args));
+        read_report(&at(name), "run")
+    };
+    let off = run("off", &[]);
+    let on = run("on", &[flag]);
+    let archive = "mapping.citlali-fragments";
+    assert_same_file(archive, &at("on"), &at("off"));
+    assert_same_file("alignments.bam", &at("on"), &at("off"));
+    assert_eq!(off["mapping_summary"], on["mapping_summary"]);
+    for key in [
+        "mbias",
+        "molecule_summary",
+        "methylation_confidence_rejected_fragments",
+    ] {
+        assert_eq!(on["execution_summary"][key], off["execution_summary"][key]);
+    }
+    let before = &off["execution_summary"]["methylation_details"];
+    let after = &on["execution_summary"]["methylation_details"];
+    let qc = &after["non_conversion"];
+    assert_eq!(qc["evaluated_representatives"], 1);
+    assert_eq!(qc["pre_filter"], before["non_conversion"]["pre_filter"]);
+    assert!(before["non_conversion"].get("applied_filter").is_none());
+    assert_eq!(qc["applied_filter"]["fraction"], 1.0);
+    for ctx in ["cg", "chg", "chh"] {
+        for state in ["methylated", "unmethylated"] {
+            assert_eq!(
+                qc["applied_filter"]["removed_calls"][ctx][state],
+                before["context_calls"][ctx][state]
+            );
+            assert_eq!(after["context_calls"][ctx][state], 0);
+        }
+    }
+    assert_eq!(
+        after["cpg_coverage"]["reference_cpgs"],
+        before["cpg_coverage"]["reference_cpgs"]
+    );
+    assert_eq!(after["cpg_coverage"]["forward"]["fraction"], 0.0);
+    assert_eq!(after["site_depth_histogram"], serde_json::json!({}));
+    let text = |file| {
+        let mut text = String::new();
+        flate2::read::MultiGzDecoder::new(fs::File::open(at("on").join(file)).unwrap())
+            .read_to_string(&mut text)
+            .unwrap();
+        text
+    };
+    let files = [
+        "methylation.cov.gz",
+        "methylation.merged_CpG.cov.gz",
+        "methylation.CX_report.txt.gz",
+        "methylation.pat.gz",
+    ];
+    for file in files {
+        assert_eq!(text(file), "");
+    }
+    let cpg = text("methylation.CpG_report.txt.gz");
+    assert!(!cpg.is_empty() && cpg.lines().all(|line| line.contains("\t0\t0\tCG\t")));
+    noodles_csi::fs::read(at("on/methylation.pat.gz.csi")).unwrap();
+
+    for (name, original, args) in [
+        ("restore", "off", vec!["-e", products]),
+        ("again", "on", vec!["-e", products, flag]),
+    ] {
+        cli::assert_success(&export(
+            &reference,
+            &at("on").join(archive),
+            &at(name),
+            &args,
+        ));
+        let replay = read_report(&at(name), "export");
+        let expected = read_report(&at(original), "run");
+        for key in [
+            "methylation_details",
+            "mbias",
+            "molecule_summary",
+            "per_contig",
+        ] {
+            assert_eq!(
+                replay["execution_summary"][key], expected["execution_summary"][key],
+                "{key}"
+            );
+        }
+        for file in files.into_iter().chain([
+            "alignments.bam",
+            "methylation.CpG_report.txt.gz",
+            "methylation.pat.gz.csi",
+        ]) {
+            assert_same_file(file, &at(name), &at(original));
+        }
+    }
+    for product in [
+        "coverage",
+        "merged-coverage",
+        "cpg-report",
+        "cx-report",
+        "pat",
+        "fragment-length-methylation",
+    ] {
+        cli::assert_success(&export(
+            &reference,
+            &at("off").join(archive),
+            &at(product),
+            &["-e", product, flag, "--no-mbias"],
+        ));
+        let replay = read_report(&at(product), "export");
+        assert_eq!(
+            replay["execution_summary"]["methylation_details"]["non_conversion"],
+            *qc
+        );
+        assert!(replay["execution_summary"]["mbias"].is_null());
+    }
+    let length = fs::read_to_string(at(
+        "fragment-length-methylation/methylation.fragment-length.tsv",
+    ))
+    .unwrap();
+    assert!(length
+        .lines()
+        .skip(1)
+        .all(|line| line.ends_with("\t0\t0\t0\t.")));
+    let no_archive = run(
+        "no-archive",
+        &[flag, "--no-fragments", "--no-mbias", "--no-dedup"],
+    );
+    assert!(!at("no-archive").join(archive).exists());
+    assert_eq!(
+        no_archive["execution_summary"]["methylation_details"]["non_conversion"],
+        *qc
+    );
+
+    for path in reads {
+        fs::write(path, []).unwrap();
+    }
+    let empty = run("empty", &[flag]);
+    let qc = &empty["execution_summary"]["methylation_details"]["non_conversion"];
+    assert_eq!(qc["evaluated_representatives"], 0);
+    assert!(qc["applied_filter"]["fraction"].is_null());
+    assert!(qc["pre_filter"]["ch"]["fraction"].is_null());
+    let html = fs::read_to_string(at("empty/citlali.html")).unwrap();
+    for label in ["CH", "CpY"] {
+        assert!(html.contains(&format!(
+            r#"<th scope="row">{label}</th><td>0</td><td>–</td><td>0</td><td>0</td>"#
+        )));
+    }
+}
