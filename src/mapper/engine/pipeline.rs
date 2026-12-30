@@ -508,13 +508,24 @@ impl Search {
                     starts[slot] = decode(range.start + AHEAD)?;
                 }
                 slot = if slot + 1 == AHEAD { 0 } else { slot + 1 };
-                let score = if x < 0
-                    || (strict
-                        && !costs.can_reach(ctx.reference, x as u64, limit, neutral, reverse))
+                let score = if x < 0 {
+                    None
+                } else if !neutral {
+                    costs
+                        .score(
+                            ctx.reference,
+                            &mut contigs,
+                            x as u64,
+                            limit,
+                            strict && reverse,
+                        )
+                        .map(|loss| (-(loss as i32), State::Scored))
+                } else if (strict
+                    && !costs.can_reach(ctx.reference, x as u64, limit, true, reverse))
                     || contigs.locate(x as u64, n).is_none()
                 {
                     None
-                } else if neutral {
+                } else {
                     // The ranker evaluates both chemistries and the raw
                     // flanks. Keep irregular windows for its scalar fallback.
                     (!both
@@ -522,12 +533,6 @@ impl Search {
                         .and_then(|p| p.score(x, floor))
                         .is_some_and(|s| s[0].max(s[1]) < floor))
                     .then_some((0, State::Pending))
-                } else if let Outcome::Complete(loss) =
-                    costs.verify_checked(ctx.reference, x as u64, limit)
-                {
-                    Some((-(loss as i32), State::Scored))
-                } else {
-                    None
                 };
                 if let Some((score, state)) = score {
                     if extra.len() == cap {

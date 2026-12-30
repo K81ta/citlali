@@ -415,75 +415,69 @@ impl<'a> CostProfile<'a> {
         neutral: bool,
         reverse: bool,
     ) -> bool {
+        self.scan::<false>(reference, start, limit, neutral, reverse)
+            .is_none_or(|v| v <= limit)
+    }
+
+    /// A short word, a wide quality or an ambiguous exact comparison
+    /// needs scalar verification. Neither a score nor a successful bound
+    /// is a placement until the entire window lies on one contig.
+    #[inline(always)]
+    fn scan<const EXACT: bool>(
+        &self,
+        reference: &CanonicalReference,
+        start: u64,
+        limit: u32,
+        neutral: bool,
+        reverse: bool,
+    ) -> Option<u32> {
         if !self.query.packable {
-            return true;
+            return None;
         }
         let phase = (start & 1) as usize;
         let count = (phase + self.query.len).div_ceil(16);
         let byte = (start / 2) as usize;
-        let Some(bytes) = reference.packed_bases().get(byte..byte + count * 8) else {
-            return true;
-        };
+        let bytes = reference.packed_bases().get(byte..byte + count * 8)?;
         let chunks = bytes.as_chunks::<8>().0;
         let mut cost = 0;
         for w in 0..count {
             let i = if reverse { count - w - 1 } else { w };
             let word = &self.query.phases[phase][i];
+            let packed = u64::from_ne_bytes(chunks[i]);
+            if EXACT && !CanonicalReference::definite(packed) {
+                return None;
+            }
             let mut mask = word.accept;
             if neutral {
                 const LOW: u64 = 0x3333_3333_3333_3333;
                 mask |= ((mask & LOW) << 2) | ((mask & !LOW) >> 2);
             }
-            cost += weighted_loss(
-                word.weights,
-                !occupied(u64::from_ne_bytes(chunks[i]) & mask),
-            );
+            cost += weighted_loss(word.weights, !occupied(packed & mask));
             if cost > limit {
-                return false;
+                break;
             }
         }
-        true
+        Some(cost)
     }
 
-    /// The caller has already located the entire window with its cursor.
-    pub(super) fn verify_checked(
+    #[inline]
+    pub(super) fn score(
         &self,
         reference: &CanonicalReference,
+        cursor: &mut ContigCursor<'_>,
         start: u64,
         limit: u32,
-    ) -> Outcome<u32> {
-        let fallback = || match self.query.scalar(reference, start, limit) {
-            Outcome::Complete(ev) => Outcome::Complete(ev.cost),
-            Outcome::OverLimit => Outcome::OverLimit,
-            Outcome::OutsideContig => Outcome::OutsideContig,
-        };
-        let phase = (start & 1) as usize;
-        let count = (phase + self.query.len).div_ceil(16);
-        let bytes = &reference.packed_bases()[(start / 2) as usize..];
-        if !self.query.packable {
-            return fallback();
+        reverse: bool,
+    ) -> Option<u32> {
+        let cost = self.scan::<true>(reference, start, limit, false, reverse);
+        if cost.is_some_and(|v| v > limit) {
+            return None;
         }
-        let Some(bytes) = bytes.get(..count * 8) else {
-            return fallback();
-        };
-        let mut cost = 0;
-        for (&bytes, word) in bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .zip(&self.query.phases[phase])
-        {
-            let packed = u64::from_ne_bytes(bytes);
-            if !CanonicalReference::definite(packed) {
-                return fallback();
-            }
-            // Padding has zero weight, including the unused leading nibble.
-            cost += weighted_loss(word.weights, !occupied(packed & word.accept));
-            if cost > limit {
-                return Outcome::OverLimit;
-            }
-        }
-        Outcome::Complete(cost)
+        cursor.locate(start, self.query.len as u64)?;
+        cost.or_else(|| match self.query.scalar(reference, start, limit) {
+            Outcome::Complete(ev) => Some(ev.cost),
+            _ => None,
+        })
     }
 }
 
@@ -752,16 +746,16 @@ mod tests {
                                     Outcome::Complete(exact)
                                 };
                                 assert_eq!(q.verify_words(&reference, start, limit), want);
-                                let cost =
-                                    CostProfile::new(&q).verify_checked(&reference, start, limit);
-                                assert_eq!(
-                                    cost,
-                                    if limit < exact.cost {
-                                        Outcome::OverLimit
-                                    } else {
-                                        Outcome::Complete(exact.cost)
-                                    }
-                                );
+                                for reverse in [false, true] {
+                                    let cost = CostProfile::new(&q).score(
+                                        &reference,
+                                        &mut ContigCursor::new(&reference),
+                                        start,
+                                        limit,
+                                        reverse,
+                                    );
+                                    assert_eq!(cost, (limit >= exact.cost).then_some(exact.cost));
+                                }
                                 assert_eq!(q.verify(&reference, start as i64, limit), want);
                                 #[cfg(target_arch = "x86_64")]
                                 if q.packable && std::is_x86_feature_detected!("bmi2") {
@@ -835,10 +829,21 @@ mod tests {
                                         ));
                                     }
                                 }
-                                if expected != Outcome::OutsideContig {
+                                for reverse in [false, true] {
+                                    let wanted = if let Outcome::Complete(c) = expected {
+                                        Some(c)
+                                    } else {
+                                        None
+                                    };
                                     assert_eq!(
-                                        profile.verify_checked(&reference, start as u64, limit),
-                                        expected
+                                        profile.score(
+                                            &reference,
+                                            &mut ContigCursor::new(&reference),
+                                            start as u64,
+                                            limit,
+                                            reverse
+                                        ),
+                                        wanted
                                     );
                                 }
                             }
