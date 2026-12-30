@@ -2,8 +2,8 @@
 use super::*;
 
 pub(super) struct Pricing {
-    pub(super) ends_a: Vec<Option<AlignedSource>>,
-    pub(super) ends_b: Vec<Option<AlignedSource>>,
+    pub(super) guards_a: Vec<bool>,
+    pub(super) guards_b: Vec<bool>,
     pub(super) discordant: i32,
     pub(super) discarded: Option<Discarded>,
 }
@@ -88,17 +88,11 @@ impl Job<'_> {
             choices
                 .hits
                 .iter()
-                .map(|h| {
-                    (guard && inner_clip(h, q, role)).then(|| {
-                        let mut source = h.sources[0].clone();
-                        guard_inner(&mut source, role);
-                        source
-                    })
-                })
+                .map(|h| guard && inner_clip(h, q, role))
                 .collect::<Vec<_>>()
         };
-        let ends_a = guarded(a, q1, ReadRole::R1, guard_a);
-        let ends_b = guarded(b, q2, ReadRole::R2, guard_b);
+        let guards_a = guarded(a, q1, ReadRole::R1, guard_a);
+        let guards_b = guarded(b, q2, ReadRole::R2, guard_b);
         let evidence = FragmentEvidenceView::new(self.raw, &self.interpretation);
         let global = residual::global_split(ctx.mode, ctx.reference.base_count());
         let copies = a.copies.saturating_add(b.copies);
@@ -119,26 +113,30 @@ impl Job<'_> {
                     && let Some((_, sources)) = self.merge(left, right)
                 {
                     let score = fragment::score(ctx, evidence, &sources);
-                    pairs.push((Reverse(score), i, j, true));
+                    pairs.push((Reverse(score), i, j, PairKind::Shared));
                 } else {
                     let compatible = !coextensive
-                        && agreement(
-                            ends_a[i]
-                                .as_ref()
-                                .unwrap_or_else(|| left.sources.last().unwrap()),
-                            ends_b[j].as_ref().unwrap_or(&right.sources[0]),
+                        && guarded_agreement(
+                            left.sources.last().unwrap(),
+                            &right.sources[0],
                             gap,
+                            [guards_a[i], guards_b[j]],
                         );
                     let score = fragment::disjoint(left.score, right.score, compatible, discordant);
-                    pairs.push((Reverse(score), i, j, compatible));
+                    let kind = if compatible {
+                        PairKind::Adjacent
+                    } else {
+                        PairKind::Discordant
+                    };
+                    pairs.push((Reverse(score), i, j, kind));
                 }
             }
         }
         combine(&mut discarded, retain_pairs(pairs, keep));
 
         Pricing {
-            ends_a,
-            ends_b,
+            guards_a,
+            guards_b,
             discordant,
             discarded,
         }
@@ -153,7 +151,8 @@ fn folding_product_tails_preserves_every_mate_exclusion() {
     let mut all = Vec::new();
     for i in 0..39 {
         for j in 0..35 {
-            let p = (Reverse(((i * 19 + j * 37) % 67) as i32), i, j, i == j);
+            let kind = [PairKind::Discordant, PairKind::Adjacent, PairKind::Shared][(i + j) % 3];
+            let p = (Reverse(((i * 19 + j * 37) % 67) as i32), i, j, kind);
             all.push(p);
             retained.push(p);
             if retained.len() == 64 {

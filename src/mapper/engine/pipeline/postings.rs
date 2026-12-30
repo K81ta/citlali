@@ -237,7 +237,7 @@ impl Search {
         plan: &RepeatPlan,
         floor: i32,
         quota: &mut usize,
-    ) -> SearchResult<usize> {
+    ) -> SearchResult<(usize, Refinement)> {
         let index = search_index(ctx, self.read.arm);
         let reference = ctx.reference;
         let query = &self.read;
@@ -360,8 +360,12 @@ impl Search {
                 Status::ExaminedComplete
             };
         }
+        let mut change = Refinement::BoundsChanged;
         if !extra.is_empty() {
             compact(&mut extra);
+            if !extra.is_empty() {
+                change = Refinement::AddedCandidates;
+            }
             self.candidates.retain(|c| {
                 c.state != State::Pruned
                     || extra
@@ -398,7 +402,7 @@ impl Search {
         if !self.decision.capped {
             self.decision.rescue = Default::default();
         }
-        Ok(spent)
+        Ok((spent, change))
     }
 
     fn update_representative_loss(&mut self, ctx: MapperRunContext<'_>) {
@@ -412,6 +416,13 @@ impl Search {
         )
         .disruption(&self.keys, 0..query.bases().len(), 0);
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Refinement {
+    Unchanged,
+    BoundsChanged,
+    AddedCandidates,
 }
 
 impl Query {
@@ -481,7 +492,7 @@ impl Query {
             arm.fit(&s.runs, *budget);
             if arm.selected != 0 {
                 let mut quota = arm.cost;
-                *budget -= s.consume(ctx, &arm, 24, &mut quota)?;
+                *budget -= s.consume(ctx, &arm, 24, &mut quota)?.0;
                 if s.decision.capped {
                     s.update_representative_loss(ctx);
                 }
@@ -517,8 +528,8 @@ impl Query {
         flanks: bool,
         budget: &mut usize,
         quota: &mut usize,
-    ) -> SearchResult<bool> {
-        let mut changed = false;
+    ) -> SearchResult<Refinement> {
+        let mut change = Refinement::Unchanged;
         let keyless = self.keyless_orientation();
         for i in 0..self.arms.len() {
             let a = &self.arms[i];
@@ -542,7 +553,9 @@ impl Query {
             if joint {
                 a.physical = Some(loss);
             } else {
-                changed |= a.decision.exhausted_cost != loss;
+                if a.decision.exhausted_cost != loss {
+                    change = change.max(Refinement::BoundsChanged);
+                }
                 a.decision.exhausted_cost = loss;
             }
             // Both the incumbent deficit and the path loss already
@@ -572,7 +585,7 @@ impl Query {
                 let reserve = if joint { 0 } else { STABLE - MARGIN };
                 (2 * self.bases.len() as i32 - required - reserve).max(24)
             };
-            let spent = a.consume(ctx, &plan, floor, quota)?;
+            let (spent, update) = a.consume(ctx, &plan, floor, quota)?;
             *budget -= spent;
             if floor > 24 && spent != 0 {
                 self.screened = self.screened.max(Some(floor - 1));
@@ -586,9 +599,9 @@ impl Query {
                     a.decision.exhausted_cost = updated;
                 }
             }
-            changed = true;
+            change = change.max(update);
         }
-        Ok(changed)
+        Ok(change)
     }
 }
 

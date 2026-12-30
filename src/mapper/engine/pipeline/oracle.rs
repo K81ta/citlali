@@ -205,7 +205,7 @@ fn marginal_limits_cover_randomized_shared_paths_and_junctions() {
         let open = geometry.without_direct_overlap().unwrap_or(geometry);
         let evidence = FragmentEvidenceView::new(raw, &open);
         let queries = [0, 1].map(|m| {
-            let mut q = Query::default();
+            let mut q = Query::single(64);
             for i in 0..64 {
                 let mut offsets = [None; 2];
                 offsets[m] = Some(if m == 0 { i } else { 63 - i });
