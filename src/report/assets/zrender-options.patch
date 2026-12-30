@@ -1,0 +1,24 @@
+--- a/node_modules/zrender/lib/core/util.js
++++ b/node_modules/zrender/lib/core/util.js
+@@ -83,7 +83,8 @@
+     else if (!BUILTIN_OBJECT[typeStr] && !isPrimitive(source) && !isDom(source)) {
+         result = {};
+         for (var key in source) {
+-            if (source.hasOwnProperty(key) && key !== protoKey) {
++            if (Object.prototype.hasOwnProperty.call(source, key)
++                && key !== '__proto__' && key !== 'constructor') {
+                 result[key] = clone(source[key]);
+             }
+         }
+@@ -95,8 +96,9 @@
+         return overwrite ? clone(source) : target;
+     }
+     for (var key in source) {
+-        if (source.hasOwnProperty(key) && key !== protoKey) {
+-            var targetProp = target[key];
++        if (Object.prototype.hasOwnProperty.call(source, key)
++            && key !== '__proto__' && key !== 'constructor') {
++            var targetProp = Object.prototype.hasOwnProperty.call(target, key) ? target[key] : undefined;
+             var sourceProp = source[key];
+             if (isObject(sourceProp)
+                 && isObject(targetProp)
