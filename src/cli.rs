@@ -83,7 +83,6 @@ fn long_version() -> &'static str {
     about = env!("CARGO_PKG_DESCRIPTION"),
     disable_help_subcommand = true,
     propagate_version = true,
-    color = clap::ColorChoice::Never,
     after_help = "Results are written to --out. Status and errors go to stderr."
 )]
 pub struct Cli {
@@ -665,8 +664,65 @@ pub fn command() -> clap::Command {
     Cli::command()
 }
 
+// Without clap's color feature, errors echo terminal controls in invalid arguments.
+// Keep ordinary text and whitespace, stripping escape sequences before printing.
+fn plain_diagnostic(mut error: clap::Error) -> String {
+    use clap::error::{ContextKind, ContextValue};
+
+    // Limit unterminated escapes to the offending argument, so the rest of
+    // the diagnostic (including the usage hint) is still printed.
+    for kind in [
+        ContextKind::InvalidArg,
+        ContextKind::InvalidSubcommand,
+        ContextKind::InvalidValue,
+    ] {
+        if let Some(ContextValue::String(value)) = error.get(kind) {
+            error.insert(kind, ContextValue::String(strip_controls(value)));
+        }
+    }
+    strip_controls(&error.to_string())
+}
+
+fn strip_controls(message: &str) -> String {
+    let mut chars = message.chars();
+    let mut plain = String::with_capacity(message.len());
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.next() {
+                Some('[') => {
+                    chars.find(|c| ('@'..='~').contains(c));
+                }
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' || (c == '\x1b' && chars.next() == Some('\\')) {
+                            break;
+                        }
+                    }
+                }
+                Some(' '..='/') => {
+                    chars.find(|c| !(' '..='/').contains(c));
+                }
+                _ => {}
+            },
+            '\n' | '\t' | '\r' => plain.push(c),
+            _ if !c.is_control() => plain.push(c),
+            _ => {}
+        }
+    }
+    plain
+}
+
 pub fn run() -> ExitCode {
-    match run_command(Cli::parse()) {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) if error.use_stderr() => {
+            let code = error.exit_code();
+            let _ = write!(io::stderr().lock(), "{}", plain_diagnostic(error));
+            return ExitCode::from(code as u8);
+        }
+        Err(help) => help.exit(),
+    };
+    match run_command(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             let _ = writeln!(io::stderr().lock(), "citlali: error: {message}");
@@ -679,7 +735,7 @@ pub fn run() -> ExitCode {
 
 #[cfg(feature = "diagnostics")]
 pub(crate) fn run_arguments(arguments: &[String]) -> Result<(), String> {
-    dispatch(Cli::try_parse_from(arguments).map_err(|error| error.to_string())?)
+    dispatch(Cli::try_parse_from(arguments).map_err(plain_diagnostic)?)
 }
 
 fn run_command(cli: Cli) -> Result<(), String> {
@@ -874,6 +930,21 @@ fn list_outputs(output: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_arguments_cannot_style_diagnostics() {
+        let error = Cli::try_parse_from([
+            "citlali",
+            "export",
+            "file",
+            "--platform",
+            "a\x1b[31mb\x1b[0m\x1b]0;title\x07c",
+        ])
+        .unwrap_err();
+        let message = plain_diagnostic(error);
+        assert!(message.starts_with("error: invalid value 'abc'"));
+        assert!(!message.contains('\x1b'));
+    }
 
     #[test]
     fn mate_gap_accepts_the_inclusive_limit() {
