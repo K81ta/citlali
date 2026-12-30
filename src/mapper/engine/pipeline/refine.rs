@@ -44,26 +44,23 @@ impl Pipeline {
         placements: &mut [Choices; 2],
         ctx: MapperRunContext<'_>,
         events: &mut Events,
-        previous: Option<(&Job<'_>, &Choices)>,
-        budget: &mut usize,
+        paths: &Choices,
+        [budget, quota]: [&mut usize; 2],
     ) -> SearchResult<bool> {
         // Compare physical products, including shared refunds and the
         // same global opening as final capture. Do not spend a proof
         // allowance once an explicit rival already blocks this margin.
         let best = self.pairs[0].0 .0;
-        let prior = previous.and_then(|(_, p)| p.hits.first()).map(|h| h.score);
+        let prior = paths.hits.first().map(|h| h.score);
         let score = prior.map_or(best, |s| s.max(best));
         let capped = self.pairs.get(1).is_some_and(|p| score - p.0 .0 < MARGIN)
-            || previous
-                .is_some_and(|(_, p)| p.hits.get(1).is_some_and(|h| score - h.score < MARGIN));
+            || paths.hits.get(1).is_some_and(|h| score - h.score < MARGIN);
         let required = job.parts[0].perfect() + job.parts[1].perfect() - score + MARGIN;
         let anchors = placements.each_ref().map(|c| c.clear_lead());
         let deficits: [i32; 2] = std::array::from_fn(|m| {
             let c = &placements[m];
             job.parts[m].perfect() - c.hits[0].score.max(c.unseen.unwrap_or(i32::MIN))
         });
-        let mut quota = 2 * arm_budget();
-        let mut changed = false;
         for (m, (q, c)) in job.parts.iter_mut().zip(placements).enumerate() {
             if c.unseen.is_none_or(|u| u <= q.perfect() - required) {
                 continue;
@@ -81,14 +78,14 @@ impl Pipeline {
                 continue;
             }
             let target = (required - deficits[1 - m]).max(9);
-            match q.refine(ctx, [target; 2], required, flank, budget, &mut quota)? {
+            match q.refine(ctx, [target; 2], required, flank, budget, quota)? {
                 Refinement::Unchanged => continue,
                 Refinement::BoundsChanged => c.refresh(q),
                 Refinement::AddedCandidates => c.augment(self.place(q, ctx, events)?, q),
             }
-            changed = true;
+            return Ok(true);
         }
-        Ok(changed)
+        Ok(false)
     }
 }
 

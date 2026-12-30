@@ -73,6 +73,7 @@ impl Job<'_> {
         gap: u64,
         coextensive: bool,
         [a, b]: [&Choices; 2],
+        paths: &mut Paths,
         pairs: &mut Vec<Pair>,
     ) -> Pricing {
         let (q1, q2) = (&self.parts[0], &self.parts[1]);
@@ -111,7 +112,7 @@ impl Job<'_> {
                 if overlap::possible(left, right)
                     && let Some((_, sources)) = self.merge(left, right)
                 {
-                    let score = fragment::score(ctx, evidence, &sources);
+                    let score = paths.shared_score(ctx, evidence, sources);
                     pairs.push((Reverse(score), i, j, PairKind::Shared));
                 } else {
                     let compatible = !coextensive
