@@ -75,7 +75,9 @@ impl Indicator {
             return;
         }
         let m = calls.methylated;
-        let bin = ((u128::from(m) * 20) / u128::from(n)).min(19) as usize;
+        // The reducer bounds calls per representative: m <= n <= u32::MAX.
+        debug_assert!(m <= u64::MAX / 20);
+        let bin = ((m * 20) / n).min(19) as usize;
         self.retention_histogram[bin] += 1;
         self.meeting_rule += u64::from(fixed.matches(m, n));
     }

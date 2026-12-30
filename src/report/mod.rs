@@ -390,14 +390,15 @@ mod tests {
         let html = html::render(&report);
         assert!(html.contains("<h3>Bisulfite strands</h3>"));
         assert!(!html.contains("<h2>M-bias</h2>"));
-        assert!(!html.contains("<h3>Molecule non-conversion</h3>"));
+        assert!(!html.contains("<h3>Molecule non-conversion"));
         let mut details = MethylationDetails {
             non_conversion: Some(crate::methylation::aggregation::NonConversion::new(None)),
             ..Default::default()
         };
         report.execution_summary.methylation_details = Some(details.clone());
         let html = html::render(&report);
-        assert!(html.contains("Filtering: off"));
+        assert!(html.contains("<h3>Molecule non-conversion (≥50%, ≥5 retained)</h3>"));
+        assert!(!html.contains("<h3>Applied filter</h3>"));
         assert!(html.contains("Non-conversion filter</th><td>Off"));
         assert!(!html.contains(">Removed M<"));
         details.non_conversion = Some(crate::methylation::aggregation::NonConversion::new(Some(
@@ -411,7 +412,17 @@ mod tests {
         report.execution_summary.mbias = Some(Default::default());
         let html = html::render(&report);
         assert!(html.contains("<h2>M-bias</h2>"));
-        assert!(html.contains("Evaluated: 0 representatives"));
+        assert!(html.contains(r#"<th scope="col">&lt;5 sites</th><th scope="col">Evaluated</th>"#));
+        let summary = html
+            .split_once("<h3>Applied filter</h3>")
+            .unwrap()
+            .1
+            .split_once("<figure")
+            .unwrap()
+            .0;
+        assert!(summary.contains("<h3>Molecule non-conversion (≥50%, ≥5 retained)</h3>"));
+        assert!(!summary.contains(r#"<p class="note">"#));
+        assert!(html.contains(r#"data-rate="70%""#));
         assert!(html.contains("CpY, ≥70%, ≥5 retained"));
         assert!(html.contains(">Removed M<"));
         assert_eq!(html, html::render(&report));

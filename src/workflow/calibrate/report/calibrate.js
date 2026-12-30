@@ -276,7 +276,7 @@ function trimming() {
           option: plot({
             small: true,
             zoom: false,
-            labels: rows.map((r) => r.to),
+            labels: rows.map((r) => count(r.to)),
             x: "Trim (bp)",
             y,
             series,

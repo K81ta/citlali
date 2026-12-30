@@ -3,8 +3,6 @@ const repaints = [];
 const resize = new ResizeObserver((entries) => {
   for (const { target } of entries) if (target.clientWidth) target.chart?.resize();
 });
-const compact = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
-const tick = (n) => (Math.abs(n) < 10000 ? count(n) : compact.format(n).replace("-", "−"));
 const text = (tone = "ink-muted") => ({
   color: color(tone),
   fontFamily: color("sans"),
@@ -68,7 +66,7 @@ function axis(name, max, integer = false) {
     name,
     nameLocation: "end",
     nameGap: 10,
-    nameTextStyle: { ...text("ink-secondary"), align: "left", padding: [0, 0, 0, -44] },
+    nameTextStyle: { ...text("ink-secondary"), align: "left" },
     type: "value",
     min: 0,
     max,
@@ -77,12 +75,41 @@ function axis(name, max, integer = false) {
     splitNumber: 4,
     axisLine: { show: false },
     axisTick: { show: false },
-    axisLabel: labelsFor(tick),
+    axisLabel: labelsFor(count),
     splitLine: { lineStyle: { color: color("grid"), width: 1 } },
   };
 }
 function percentAxis(top) {
   return { ...axis("", top), axisLabel: labelsFor((v) => +v.toFixed(4) + "%") };
+}
+// Keep the plot rectangle independent of ECharts' automatic label layout.
+let tickContext;
+function gridLeft(labels, small = false) {
+  tickContext ??= document.createElement?.("canvas").getContext("2d");
+  if (tickContext) tickContext.font = "12px " + color("sans");
+  const widths = labels.map((s) => (tickContext ? tickContext.measureText(s).width : s.length * 8));
+  return Math.max(small ? 34 : 44, Math.ceil(maximum(widths)) + 14);
+}
+function tickLabels(y, series) {
+  const format = y.axisLabel.formatter;
+  if (y.axisLabel.customValues) return y.axisLabel.customValues.map(format);
+  let top = y.max;
+  if (top === undefined) {
+    let peak = 1;
+    for (const { data } of series) {
+      for (const point of data) {
+        const value = Array.isArray(point) ? point[1] : (point?.value ?? point);
+        if (typeof value === "number") peak = Math.max(peak, value);
+      }
+    }
+    top = y.type === "log" ? 10 ** Math.ceil(Math.log10(peak)) : niceStep(peak * 1.1);
+  }
+  const labels = [format(y.min), format(top)];
+  // Decimal positions between the bounds can have more digits than either end.
+  if (y.interval) {
+    for (let i = 1; y.min + i * y.interval < top; i++) labels.push(format(y.min + i * y.interval));
+  }
+  return labels;
 }
 function plot({
   x,
@@ -95,12 +122,14 @@ function plot({
   min = 0,
   max,
   small = false,
+  left = gridLeft(tickLabels(y, series), small),
 }) {
+  if (!Array.isArray(y)) y.nameTextStyle.padding = [0, 0, 0, -left];
   const baseline = { color: color("rule-strong"), width: 1 };
   return {
     grid: {
       top: small ? 14 : legend ? 34 : 30,
-      left: small ? 34 : 44,
+      left,
       right: small ? 4 : 12,
       bottom: 44,
       outerBoundsMode: "none",
@@ -129,7 +158,7 @@ function plot({
       nameTextStyle: text("ink-secondary"),
       minInterval: 1,
       splitNumber: 6,
-      axisLabel: labelsFor((v) => (labels ? v : Number.isInteger(v) && v >= 0 ? tick(v) : "")),
+      axisLabel: labelsFor((v) => (labels ? v : Number.isInteger(v) ? count(v) : "")),
       axisLine: { show: true, onZero: false, lineStyle: baseline },
       axisTick: { show: !labels, length: 4, lineStyle: baseline },
       splitLine: { show: false },

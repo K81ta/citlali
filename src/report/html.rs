@@ -485,32 +485,39 @@ fn coverage_section(html: &mut String, details: &MethylationDetails) {
                     percent(excluded, n, 2),
                 ]],
             );
-            html.push_str(r#"<p class="note">BAM and M-bias remain pre-filter.</p>"#);
         }
-        html.push_str("</div><div><h3>Molecule non-conversion</h3>");
         let fixed = &qc.pre_filter;
+        put!(
+            html,
+            "</div><div><h3>Molecule non-conversion (≥{}, ≥{} retained)</h3>",
+            fixed.min_rate,
+            count(fixed.min_retained)
+        );
         let rows = [("CH", &fixed.ch), ("CpY", &fixed.cpy)].map(|(label, indicator)| {
             vec![
                 label.to_owned(),
                 count(indicator.meeting_rule),
                 percent(indicator.meeting_rule, n, 2),
                 count(indicator.insufficient_callable_sites),
+                count(n),
             ]
         });
-        number_table(html, &["Context", "Flagged", "Share", "&lt;5 sites"], &rows);
-        let status = if applied.is_some() { "on" } else { "off" };
-        put!(
+        number_table(
             html,
-            r#"<p class="note">Evaluated: {} representatives · Fixed rule: ≥{} retained, ≥{} · Filtering: {status}</p>"#,
-            count(n),
-            fixed.min_retained,
-            fixed.min_rate
+            &["Context", "Flagged", "Share", "&lt;5 sites", "Evaluated"],
+            &rows,
         );
-        html.push_str(r#"<p class="note">Both rows use all representatives before filtering. CpY includes CC and CT. Retention can reflect genuine methylation.</p>"#);
     }
     html.push_str(r#"</div></div><div class="pair interactive"><figure id="depth"><div class="head"><h3>CpG depth</h3></div><div id="depth-tabs" class="controls"></div></figure>"#);
     if qc.is_some() {
-        html.push_str(r#"<figure id="retention"><div class="head"><h3>Non-CpG retention per molecule</h3></div><div id="retention-tabs" class="controls"></div></figure>"#);
+        // Preserve the exact label even when the rational exceeds JavaScript integer precision.
+        let rate = applied
+            .map(|f| f.rule.min_rate.to_string())
+            .unwrap_or_default();
+        put!(
+            html,
+            r#"<figure id="retention" data-rate="{rate}"><div class="head"><h3>Non-CpG retention per molecule</h3></div><div id="retention-tabs" class="controls"></div></figure>"#
+        );
     }
     html.push_str("</div></section>");
 }

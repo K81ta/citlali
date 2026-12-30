@@ -1693,5 +1693,9 @@ fn non_conversion_gates_every_product_and_replay_starts_unfiltered() {
     assert!(qc["applied_filter"]["fraction"].is_null());
     assert!(qc["pre_filter"]["ch"]["fraction"].is_null());
     let html = fs::read_to_string(at("empty/citlali.html")).unwrap();
-    assert!(html.contains("Evaluated: 0 representatives"));
+    for label in ["CH", "CpY"] {
+        assert!(html.contains(&format!(
+            r#"<th scope="row">{label}</th><td>0</td><td>–</td><td>0</td><td>0</td>"#
+        )));
+    }
 }

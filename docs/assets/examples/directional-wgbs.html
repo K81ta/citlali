@@ -141,8 +141,6 @@ main, .pair > *, .quad > *, .plot, .controls > * { min-width: 0; }
 #files code { overflow-wrap: anywhere; }
 #effect .plots { margin-top: 16px; }
 #coverage > h3 { margin-top: 24px; }
-#coverage .scroll + .note { text-wrap: balance; }
-#coverage .note + .note { margin-top: 10px; }
 #coverage .num tbody th { overflow-wrap: anywhere; }
 :is(#depth, #retention) .controls { margin: 2px 0; justify-content: space-between; column-gap: 12px; }
 :is(#depth, #retention) .note { font-size: 13px; align-self: center; }
@@ -240,7 +238,7 @@ pre code { font-size: inherit; }
 <div id="theme"></div>
 </nav>
 <main>
-<header id="overview" data-nav="Overview"><h1>Mapping report</h1><p class="meta">Methylation, directional · Paired-end · TruSeq adapters · CITLALI 0.4.0</p><dl class="stats"><div><dt>Input</dt><dd class="n">8,000</dd><dd class="of">pairs</dd></div><div><dt>Mapped</dt><dd class="n">99.9%</dd><dd class="of">7,995 pairs</dd></div><div><dt>Duplicates</dt><dd class="n">14.4%</dd><dd class="of">1,139 of 7,934 pairs</dd></div><div><dt>CpG methylation</dt><dd class="n">67.9%</dd><dd class="of">8,553 calls</dd></div><div><dt>CHH methylation</dt><dd class="n">0.55%</dd><dd class="of">134,248 calls</dd></div></dl></header><section class="interactive" id="mbias" data-nav="M-bias"><div class="head"><h2>M-bias</h2></div></section><section id="coverage" data-nav="Methylation"><h2>Methylation and CpG coverage</h2><div class="pair"><div><h3>Methylation by context</h3><div class="scroll"><table class="num"><thead><tr><th scope="col">Context</th><th scope="col">Level</th><th scope="col"></th><th scope="col">Methylated</th><th scope="col">Unmethylated</th></tr></thead><tbody><tr><th scope="row">CpG</th><td>67.91%</td><td><span class="meter" aria-hidden="true"><i style="width:67.9060%;background:var(--blue)"></i></span></td><td>5,808</td><td>2,745</td></tr><tr><th scope="row">CHG</th><td>0.48%</td><td><span class="meter" aria-hidden="true"><i style="width:0.4842%;background:var(--blue)"></i></span></td><td>204</td><td>41,924</td></tr><tr><th scope="row">CHH</th><td>0.55%</td><td><span class="meter" aria-hidden="true"><i style="width:0.5505%;background:var(--blue)"></i></span></td><td>739</td><td>133,509</td></tr></tbody></table></div><h3>Reference CpGs covered</h3><div class="scroll"><table class="num"><thead><tr><th scope="col">Strand</th><th scope="col">Covered CpGs</th><th scope="col">Share</th></tr></thead><tbody><tr><th scope="row">Forward</th><td>1,004</td><td>98.33%</td></tr><tr><th scope="row">Reverse</th><td>1,003</td><td>98.24%</td></tr></tbody></table></div></div><div><h3>Molecule non-conversion</h3><div class="scroll"><table class="num"><thead><tr><th scope="col">Context</th><th scope="col">Flagged</th><th scope="col">Share</th><th scope="col">&lt;5 sites</th></tr></thead><tbody><tr><th scope="row">CH</th><td>0</td><td>0.00%</td><td>47</td></tr><tr><th scope="row">CpY</th><td>0</td><td>0.00%</td><td>321</td></tr></tbody></table></div><p class="note">Evaluated: 6,795 representatives · Fixed rule: ≥5 retained, ≥50% · Filtering: off</p><p class="note">Both rows use all representatives before filtering. CpY includes CC and CT. Retention can reflect genuine methylation.</p></div></div><div class="pair interactive"><figure id="depth"><div class="head"><h3>CpG depth</h3></div><div id="depth-tabs" class="controls"></div></figure><figure id="retention"><div class="head"><h3>Non-CpG retention per molecule</h3></div><div id="retention-tabs" class="controls"></div></figure></div></section><section class="interactive" id="length" data-nav="Fragment length"><div class="head"><h2>Fragment length</h2></div></section><section id="mapping" data-nav="Mapping"><h2>Mapping and duplicates</h2><div class="pair"><div><h3>Placement</h3><div class="share" aria-hidden="true"><i style="flex:7934;background:var(--blue)"></i><i style="flex:61;background:var(--blue-2)"></i><i style="flex:5;background:var(--gray)"></i></div><div class="scroll"><table class="num"><thead><tr><th scope="col">Outcome</th><th scope="col">Pairs</th><th scope="col">Share</th></tr></thead><tbody><tr><th scope="row"><i class="swatch" aria-hidden="true" style="background:var(--blue)"></i>Mapped without tie</th><td>7,934</td><td>99.2%</td></tr><tr><th scope="row"><i class="swatch" aria-hidden="true" style="background:var(--blue-2)"></i>Tied for best</th><td>61</td><td>0.8%</td></tr><tr><th scope="row"><i class="swatch" aria-hidden="true" style="background:var(--gray)"></i>Unmapped</th><td>5</td><td>0.1%</td></tr></tbody></table></div></div><div><h3>Bisulfite strands</h3><div class="scroll"><table class="num"><thead><tr><th scope="col">Strand</th><th scope="col"></th><th scope="col">Pairs</th><th scope="col">Share</th></tr></thead><tbody><tr><th scope="row">OT</th><td><span class="meter" aria-hidden="true"><i style="width:49.5021%;background:var(--blue)"></i></span></td><td>3,927</td><td>49.5%</td></tr><tr><th scope="row">CTOT</th><td><span class="meter" aria-hidden="true"><i style="width:0.0000%;background:var(--blue-2)"></i></span></td><td>0</td><td>0.0%</td></tr><tr><th scope="row">CTOB</th><td><span class="meter" aria-hidden="true"><i style="width:0.0000%;background:var(--rust-2)"></i></span></td><td>0</td><td>0.0%</td></tr><tr><th scope="row">OB</th><td><span class="meter" aria-hidden="true"><i style="width:50.4979%;background:var(--rust)"></i></span></td><td>4,006</td><td>50.5%</td></tr></tbody></table></div><p class="note">Share of 7,933 classified pairs. 62 are unclassified.</p></div></div><div class="pair interactive" id="mapping-plots"></div></section>
+<header id="overview" data-nav="Overview"><h1>Mapping report</h1><p class="meta">Methylation, directional · Paired-end · TruSeq adapters · CITLALI 0.4.0</p><dl class="stats"><div><dt>Input</dt><dd class="n">8,000</dd><dd class="of">pairs</dd></div><div><dt>Mapped</dt><dd class="n">99.9%</dd><dd class="of">7,995 pairs</dd></div><div><dt>Duplicates</dt><dd class="n">14.4%</dd><dd class="of">1,139 of 7,934 pairs</dd></div><div><dt>CpG methylation</dt><dd class="n">67.9%</dd><dd class="of">8,553 calls</dd></div><div><dt>CHH methylation</dt><dd class="n">0.55%</dd><dd class="of">134,248 calls</dd></div></dl></header><section class="interactive" id="mbias" data-nav="M-bias"><div class="head"><h2>M-bias</h2></div></section><section id="coverage" data-nav="Methylation"><h2>Methylation and CpG coverage</h2><div class="pair"><div><h3>Methylation by context</h3><div class="scroll"><table class="num"><thead><tr><th scope="col">Context</th><th scope="col">Level</th><th scope="col"></th><th scope="col">Methylated</th><th scope="col">Unmethylated</th></tr></thead><tbody><tr><th scope="row">CpG</th><td>67.91%</td><td><span class="meter" aria-hidden="true"><i style="width:67.9060%;background:var(--blue)"></i></span></td><td>5,808</td><td>2,745</td></tr><tr><th scope="row">CHG</th><td>0.48%</td><td><span class="meter" aria-hidden="true"><i style="width:0.4842%;background:var(--blue)"></i></span></td><td>204</td><td>41,924</td></tr><tr><th scope="row">CHH</th><td>0.55%</td><td><span class="meter" aria-hidden="true"><i style="width:0.5505%;background:var(--blue)"></i></span></td><td>739</td><td>133,509</td></tr></tbody></table></div><h3>Reference CpGs covered</h3><div class="scroll"><table class="num"><thead><tr><th scope="col">Strand</th><th scope="col">Covered CpGs</th><th scope="col">Share</th></tr></thead><tbody><tr><th scope="row">Forward</th><td>1,004</td><td>98.33%</td></tr><tr><th scope="row">Reverse</th><td>1,003</td><td>98.24%</td></tr></tbody></table></div></div><div><h3>Molecule non-conversion (≥50%, ≥5 retained)</h3><div class="scroll"><table class="num"><thead><tr><th scope="col">Context</th><th scope="col">Flagged</th><th scope="col">Share</th><th scope="col">&lt;5 sites</th><th scope="col">Evaluated</th></tr></thead><tbody><tr><th scope="row">CH</th><td>0</td><td>0.00%</td><td>47</td><td>6,795</td></tr><tr><th scope="row">CpY</th><td>0</td><td>0.00%</td><td>321</td><td>6,795</td></tr></tbody></table></div></div></div><div class="pair interactive"><figure id="depth"><div class="head"><h3>CpG depth</h3></div><div id="depth-tabs" class="controls"></div></figure><figure id="retention" data-rate=""><div class="head"><h3>Non-CpG retention per molecule</h3></div><div id="retention-tabs" class="controls"></div></figure></div></section><section class="interactive" id="length" data-nav="Fragment length"><div class="head"><h2>Fragment length</h2></div></section><section id="mapping" data-nav="Mapping"><h2>Mapping and duplicates</h2><div class="pair"><div><h3>Placement</h3><div class="share" aria-hidden="true"><i style="flex:7934;background:var(--blue)"></i><i style="flex:61;background:var(--blue-2)"></i><i style="flex:5;background:var(--gray)"></i></div><div class="scroll"><table class="num"><thead><tr><th scope="col">Outcome</th><th scope="col">Pairs</th><th scope="col">Share</th></tr></thead><tbody><tr><th scope="row"><i class="swatch" aria-hidden="true" style="background:var(--blue)"></i>Mapped without tie</th><td>7,934</td><td>99.2%</td></tr><tr><th scope="row"><i class="swatch" aria-hidden="true" style="background:var(--blue-2)"></i>Tied for best</th><td>61</td><td>0.8%</td></tr><tr><th scope="row"><i class="swatch" aria-hidden="true" style="background:var(--gray)"></i>Unmapped</th><td>5</td><td>0.1%</td></tr></tbody></table></div></div><div><h3>Bisulfite strands</h3><div class="scroll"><table class="num"><thead><tr><th scope="col">Strand</th><th scope="col"></th><th scope="col">Pairs</th><th scope="col">Share</th></tr></thead><tbody><tr><th scope="row">OT</th><td><span class="meter" aria-hidden="true"><i style="width:49.5021%;background:var(--blue)"></i></span></td><td>3,927</td><td>49.5%</td></tr><tr><th scope="row">CTOT</th><td><span class="meter" aria-hidden="true"><i style="width:0.0000%;background:var(--blue-2)"></i></span></td><td>0</td><td>0.0%</td></tr><tr><th scope="row">CTOB</th><td><span class="meter" aria-hidden="true"><i style="width:0.0000%;background:var(--rust-2)"></i></span></td><td>0</td><td>0.0%</td></tr><tr><th scope="row">OB</th><td><span class="meter" aria-hidden="true"><i style="width:50.4979%;background:var(--rust)"></i></span></td><td>4,006</td><td>50.5%</td></tr></tbody></table></div><p class="note">Share of 7,933 classified pairs. 62 are unclassified.</p></div></div><div class="pair interactive" id="mapping-plots"></div></section>
 <section class="interactive" id="reads" data-nav="Read quality"><h2>Read quality</h2></section>
 <section id="files" data-nav="Files and settings"><h2>Files and settings</h2><div class="pair"><div><h3>Files</h3><div class="scroll"><table><tbody><tr><th scope="row">Alignments</th><td><a href="alignments.bam"><code>alignments.bam</code></a></td></tr><tr><th scope="row">Alignment index</th><td><a href="alignments.bam.bai"><code>alignments.bam.bai</code></a></td></tr><tr><th scope="row">CpG coverage</th><td><a href="methylation.cov.gz"><code>methylation.cov.gz</code></a></td></tr><tr><th scope="row">Fragments, for <code>citlali export</code></th><td><a href="mapping.citlali-fragments"><code>mapping.citlali-fragments</code></a></td></tr><tr><th scope="row">All counts of this report</th><td><a href="citlali.json"><code>citlali.json</code></a></td></tr></tbody></table></div></div><div><h3>Read ends</h3><div class="scroll"><table class="num"><thead><tr><th scope="col">Setting</th><th scope="col">R1 (bp)</th><th scope="col">R2 (bp)</th></tr></thead><tbody><tr><th scope="row">Trim 5′</th><td>0</td><td>0</td></tr><tr><th scope="row">Trim 3′</th><td>0</td><td>0</td></tr><tr><th scope="row">Ignore 5′</th><td>0</td><td>0</td></tr><tr><th scope="row">Ignore 3′</th><td>0</td><td>0</td></tr></tbody></table></div></div></div><h3>Settings</h3><div class="scroll"><table><tbody><tr><th scope="row">Command</th><td><code>citlali run meth</code></td></tr><tr><th scope="row">Reference</th><td><code>sha256:eac095869d817d750d41b3213e0cd25a65ed5ac5c2b07cf96a0ee7a4ec97af83</code></td></tr><tr><th scope="row">Maximum unsequenced mate gap</th><td>1000 bp</td></tr><tr><th scope="row">Adapter kit</th><td>TruSeq</td></tr><tr><th scope="row">Non-conversion filter</th><td>Off</td></tr><tr><th scope="row">Version</th><td>CITLALI 0.4.0</td></tr><tr><th scope="row">3′ lengths count from</th><td>the end of every read</td></tr><tr><th scope="row">Duplicate grouping</th><td>By fragment coordinates</td></tr></tbody></table></div><p class="note">Pairs not checked for duplicates: 61 with placements tied for best, 5 not mapped.</p></section>
 <noscript><p class="note">Enable JavaScript to explore the figures and export plots.</p></noscript>
@@ -701,8 +699,6 @@ const repaints = [];
 const resize = new ResizeObserver((entries) => {
   for (const { target } of entries) if (target.clientWidth) target.chart?.resize();
 });
-const compact = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
-const tick = (n) => (Math.abs(n) < 10000 ? count(n) : compact.format(n).replace("-", "−"));
 const text = (tone = "ink-muted") => ({
   color: color(tone),
   fontFamily: color("sans"),
@@ -766,7 +762,7 @@ function axis(name, max, integer = false) {
     name,
     nameLocation: "end",
     nameGap: 10,
-    nameTextStyle: { ...text("ink-secondary"), align: "left", padding: [0, 0, 0, -44] },
+    nameTextStyle: { ...text("ink-secondary"), align: "left" },
     type: "value",
     min: 0,
     max,
@@ -775,12 +771,41 @@ function axis(name, max, integer = false) {
     splitNumber: 4,
     axisLine: { show: false },
     axisTick: { show: false },
-    axisLabel: labelsFor(tick),
+    axisLabel: labelsFor(count),
     splitLine: { lineStyle: { color: color("grid"), width: 1 } },
   };
 }
 function percentAxis(top) {
   return { ...axis("", top), axisLabel: labelsFor((v) => +v.toFixed(4) + "%") };
+}
+// Keep the plot rectangle independent of ECharts' automatic label layout.
+let tickContext;
+function gridLeft(labels, small = false) {
+  tickContext ??= document.createElement?.("canvas").getContext("2d");
+  if (tickContext) tickContext.font = "12px " + color("sans");
+  const widths = labels.map((s) => (tickContext ? tickContext.measureText(s).width : s.length * 8));
+  return Math.max(small ? 34 : 44, Math.ceil(maximum(widths)) + 14);
+}
+function tickLabels(y, series) {
+  const format = y.axisLabel.formatter;
+  if (y.axisLabel.customValues) return y.axisLabel.customValues.map(format);
+  let top = y.max;
+  if (top === undefined) {
+    let peak = 1;
+    for (const { data } of series) {
+      for (const point of data) {
+        const value = Array.isArray(point) ? point[1] : (point?.value ?? point);
+        if (typeof value === "number") peak = Math.max(peak, value);
+      }
+    }
+    top = y.type === "log" ? 10 ** Math.ceil(Math.log10(peak)) : niceStep(peak * 1.1);
+  }
+  const labels = [format(y.min), format(top)];
+  // Decimal positions between the bounds can have more digits than either end.
+  if (y.interval) {
+    for (let i = 1; y.min + i * y.interval < top; i++) labels.push(format(y.min + i * y.interval));
+  }
+  return labels;
 }
 function plot({
   x,
@@ -793,12 +818,14 @@ function plot({
   min = 0,
   max,
   small = false,
+  left = gridLeft(tickLabels(y, series), small),
 }) {
+  if (!Array.isArray(y)) y.nameTextStyle.padding = [0, 0, 0, -left];
   const baseline = { color: color("rule-strong"), width: 1 };
   return {
     grid: {
       top: small ? 14 : legend ? 34 : 30,
-      left: small ? 34 : 44,
+      left,
       right: small ? 4 : 12,
       bottom: 44,
       outerBoundsMode: "none",
@@ -827,7 +854,7 @@ function plot({
       nameTextStyle: text("ink-secondary"),
       minInterval: 1,
       splitNumber: 6,
-      axisLabel: labelsFor((v) => (labels ? v : Number.isInteger(v) && v >= 0 ? tick(v) : "")),
+      axisLabel: labelsFor((v) => (labels ? v : Number.isInteger(v) ? count(v) : "")),
       axisLine: { show: true, onZero: false, lineStyle: baseline },
       axisTick: { show: !labels, length: 4, lineStyle: baseline },
       splitLine: { show: false },
@@ -1180,6 +1207,9 @@ function profiles(panels, x, y, denominator, methylation, full = false) {
       cycles.map((n, i) => [n, rows[i] ? ratio(rows[i].n, rows[i].total) : null]),
     ),
   );
+  // Reserve both full-range support and fractional percentage ticks across every zoom.
+  const depthMax = maximum(panels.map((p) => maximum(p.rows.map((r) => r.total))));
+  const left = gridLeft(["100%", "0.0001%", count(niceStep(Math.max(1, depthMax), true))]);
   function scales(first, last, panel) {
     const start = Math.max(0, Math.ceil(first) - 1),
       stop = Math.floor(last);
@@ -1235,6 +1265,7 @@ function profiles(panels, x, y, denominator, methylation, full = false) {
       max: length + 0.5,
       x,
       y: scale(0.5, length + 0.5).axes,
+      left,
       legend: series.length > 1,
       series,
       tip: (i) =>
@@ -1257,7 +1288,7 @@ function profiles(panels, x, y, denominator, methylation, full = false) {
           })
           .join("\n"),
     });
-    const grid = { left: 44, right: 8, outerBoundsMode: "none" };
+    const grid = { left, right: 8, outerBoundsMode: "none" };
     option.grid = [
       { ...grid, top: series.length > 1 ? 34 : 24, bottom: 128 },
       { ...grid, bottom: 46, height: 44 },
@@ -1430,29 +1461,41 @@ function mbiasPlot(mapping, execution) {
 }
 function renderAssay(mapping, execution) {
   if (execution.methylation_details) coveragePlot(execution.methylation_details);
-  if (execution.methylation_details?.non_conversion) retentionPlot(execution.methylation_details.non_conversion);
+  if (execution.methylation_details?.non_conversion)
+    retentionPlot(execution.methylation_details.non_conversion);
   if (execution.mbias) mbiasPlot(mapping, execution);
 }
 
-function retentionOption(histogram, rate) {
+function retentionOption(histogram, rate, log = true, rateLabel) {
   const total = sum(histogram);
-  const series = bars("Molecules", histogram.map((n, i) => [5 * i + 2.5, n]));
+  const y = axis("Molecules", undefined, true);
+  if (log) {
+    const exponent = Math.max(1, Math.ceil(Math.log10(maximum(histogram) || 1)));
+    const ticks = Array.from({ length: exponent + 1 }, (_, i) => 10 ** i);
+    // ECharts otherwise starts log bars at 1, hiding all singleton bins.
+    Object.assign(y, { type: "log", logBase: 10, min: 0.5, startValue: 0.5, max: 10 ** exponent });
+    y.axisLabel.customValues = y.splitLine.customValues = ticks;
+  }
+  // Empty bins stay on the baseline so axis hover can still find their raw counts.
+  const series = bars(
+    "Molecules",
+    histogram.map((n, i) => [5 * i + 2.5, n || y.min]),
+  );
   series.markLine = marker(50, "50%");
   if (rate) {
     const cutoff = ratio(rate.numerator, rate.denominator);
+    const formatted = rateLabel ?? cutoff + "%";
     series.markArea = {
       silent: true,
       itemStyle: { color: color("exclude") },
       data: [[{ xAxis: cutoff }, { xAxis: 100 }]],
     };
-    if (cutoff !== 50) {
-      const { label, lineStyle } = marker(cutoff, +cutoff.toPrecision(5) + "%", true);
-      if (cutoff > 80 || (cutoff >= 25 && cutoff < 50)) {
-        label.align = "right";
-        label.padding = [0, 6, 0, 0];
-      } else if (cutoff > 50) {
-        series.markLine.label.align = "right";
-        series.markLine.label.padding = [0, 6, 0, 0];
+    if (formatted !== "50%") {
+      const { label, lineStyle } = marker(cutoff, formatted, true);
+      if (Math.abs(cutoff - 50) < 12 || cutoff > 80) {
+        const left = cutoff < 50 || cutoff > 80 ? label : series.markLine.label;
+        left.align = "right";
+        left.padding = [0, 6, 0, 0];
       }
       series.markLine.data.push({ xAxis: cutoff, label, lineStyle });
     }
@@ -1461,12 +1504,17 @@ function retentionOption(histogram, rate) {
     x: "Retention",
     max: 100,
     zoom: false,
-    y: axis("Molecules", undefined, true),
+    y,
     series: [series],
     tip: (i) =>
-      "Retention  " + 5 * i + "% to " + (i === 19 ? "100%" : "<" + 5 * (i + 1) + "%") +
-      "\nMolecules  " + count(histogram[i]) +
-      "\nShare of N ≥ 5  " + percent(histogram[i], total),
+      "Retention  " +
+      5 * i +
+      "% to " +
+      (i === 19 ? "100%" : "<" + 5 * (i + 1) + "%") +
+      "\nMolecules  " +
+      count(histogram[i]) +
+      "\nShare  " +
+      (histogram[i] ? percent(histogram[i], total, 4) : "0%"),
   });
   option.xAxis.interval = 20;
   option.xAxis.axisLabel = labelsFor((v) => v + "%");
@@ -1477,24 +1525,57 @@ function retentionOption(histogram, rate) {
 function retentionPlot(qc) {
   const box = byId("retention");
   const filter = qc.applied_filter;
-  const initial = filter?.context === "cpy" ? 1 : 0;
   const show = workspace(box, "non-cpg-retention", false);
   const note = el(box, "p", "note");
   const labels = ["CH", "CpY"];
-  const draw = (i) => show(() => {
-    const context = labels[i].toLowerCase();
-    const { retention_histogram: hist, insufficient_callable_sites: low } = qc.pre_filter[context];
-    const rate = filter?.context === context ? filter.min_rate : null;
-    const total = sum(hist);
-    note.textContent = "N ≥ 5 sites: " + count(total) + " plotted · <5 sites: " + count(low) +
-      (rate ? " · Shading shows the rate threshold only." : "");
-    return total ? [{
-      caption: ["Non-CpG retention per molecule · " + labels[i] + " · N ≥ 5 sites"],
-      option: retentionOption(hist, rate),
-    }] : [];
-  });
-  tabs(byId("retention-tabs"), "Context", labels, draw, initial, true);
-  draw(initial);
+  let i = filter?.context === "cpy" ? 1 : 0;
+  let log = true;
+  const draw = () =>
+    show(() => {
+      const context = labels[i].toLowerCase();
+      const { retention_histogram: hist, insufficient_callable_sites: low } =
+        qc.pre_filter[context];
+      const rate = filter?.context === context ? filter.min_rate : null;
+      const total = sum(hist);
+      note.textContent =
+        count(total) + " molecules with ≥5 callable sites · " + count(low) + " with <5";
+      if (!total) return [];
+      return [
+        {
+          caption: [
+            "Non-CpG retention per molecule · " +
+              labels[i] +
+              " · ≥5 callable sites · " +
+              (log ? "Log" : "Linear"),
+          ],
+          option: retentionOption(hist, rate, log, box.dataset.rate),
+        },
+      ];
+    });
+  const controls = byId("retention-tabs");
+  tabs(
+    controls,
+    "Context",
+    labels,
+    (index) => {
+      i = index;
+      draw();
+    },
+    i,
+    true,
+  );
+  tabs(
+    controls,
+    "Scale",
+    ["Log", "Linear"],
+    (index) => {
+      log = index === 0;
+      draw();
+    },
+    0,
+    true,
+  );
+  draw();
 }
 // Keep ordinary integer histograms dense for exact zero-bin tooltips. A single
 // distant outlier must never allocate an array proportional to its coordinate.
