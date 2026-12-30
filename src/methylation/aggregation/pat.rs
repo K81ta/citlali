@@ -171,7 +171,8 @@ impl<'a> PatOutput<'a> {
             .map_err(|e| format!("create PAT BGZF: {e}"))?;
             let mut index = Indexer::<BinnedIndex>::new(INDEX_MIN_SHIFT, depth)
                 .ok_or("invalid PAT CSI geometry")?;
-            let mut pending_index = PendingIndexQueue::<(usize, Position)>::new();
+            let mut pending_index = PendingIndexQueue::<(usize, Position)>::new(worker_count)
+                .map_err(|e| format!("reserve PAT index queue: {e}"))?;
             let mut names = ReferenceSequenceNames::new();
             let mut current_contig = None;
             let mut pending: Option<(PatternRow, u64)> = None;
@@ -220,6 +221,7 @@ impl<'a> PatOutput<'a> {
                                 .add_record(Some((ref_id, pos, pos, true)), chunk)
                                 .map_err(|e| format!("update PAT CSI: {e}"))
                         },
+                        || "PAT index queue full".to_owned(),
                     )?;
                     patterns += 1;
                     Ok(())

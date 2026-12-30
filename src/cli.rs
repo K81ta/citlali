@@ -680,31 +680,42 @@ fn plain_diagnostic(mut error: clap::Error) -> String {
             error.insert(kind, ContextValue::String(strip_controls(value)));
         }
     }
+    if let Some(ContextValue::StyledStrs(suggestions)) = error.get(ContextKind::Suggested) {
+        let clean = suggestions
+            .iter()
+            .map(|suggestion| strip_controls(&suggestion.to_string()).into())
+            .collect();
+        error.insert(ContextKind::Suggested, ContextValue::StyledStrs(clean));
+    }
     strip_controls(&error.to_string())
 }
 
 fn strip_controls(message: &str) -> String {
-    let mut chars = message.chars();
+    let mut chars = message.chars().peekable();
     let mut plain = String::with_capacity(message.len());
     while let Some(c) = chars.next() {
         match c {
-            '\x1b' => match chars.next() {
+            '\x1b' => match chars.peek().copied() {
                 Some('[') => {
-                    chars.find(|c| ('@'..='~').contains(c));
+                    chars.next();
+                    while chars.next_if(|c| ('0'..='?').contains(c)).is_some() {}
+                    while chars.next_if(|c| (' '..='/').contains(c)).is_some() {}
+                    chars.next_if(|c| ('@'..='~').contains(c));
                 }
                 Some(']' | 'P' | 'X' | '^' | '_') => {
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' || (c == '\x1b' && chars.next() == Some('\\')) {
+                    chars.next();
+                    while let Some(c) = chars.next_if(|c| *c != '\n') {
+                        if c == '\x07' || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
                             break;
                         }
                     }
                 }
-                Some(' '..='/') => {
-                    chars.find(|c| !(' '..='/').contains(c));
+                _ => {
+                    while chars.next_if(|c| (' '..='/').contains(c)).is_some() {}
+                    chars.next_if(|c| ('0'..='~').contains(c));
                 }
-                _ => {}
             },
-            '\n' | '\t' | '\r' => plain.push(c),
+            '\n' | '\t' => plain.push(c),
             _ if !c.is_control() => plain.push(c),
             _ => {}
         }
@@ -944,6 +955,28 @@ mod tests {
         let message = plain_diagnostic(error);
         assert!(message.starts_with("error: invalid value 'abc'"));
         assert!(!message.contains('\x1b'));
+    }
+
+    #[test]
+    fn malformed_controls_preserve_text_and_usage() {
+        for (input, expected) in [
+            ("\x1b]title", ""),
+            ("\x1b[31文", "文"),
+            ("\x1b]title\x1b\x1b\\ok", "ok"),
+            ("\x1b文字", "文字"),
+            ("a\rb", "ab"),
+        ] {
+            assert_eq!(strip_controls(input), expected);
+            let option = format!("--unknown{input}");
+            let error = Cli::try_parse_from(["citlali", "export", "file", &option]).unwrap_err();
+            let message = plain_diagnostic(error);
+            assert!(!message.contains(['\x1b', '\r']));
+            assert!(message.contains("Usage: citlali export"), "{message}");
+            assert!(
+                message.contains("For more information, try '--help'."),
+                "{message}"
+            );
+        }
     }
 
     #[test]

@@ -27,8 +27,25 @@ const BUFFER_PAIR_BYTES: usize = (64 + 2 * 73) * 1024;
 /// zlib-rs 0.6 uses 368 KiB of tables and buffers plus state and alignment.
 /// noodles keeps the original encoder alive during a level-0 retry.
 const DEFLATE_STATE_BYTES: usize = 448 * 1024;
-/// Bounded pending index queue allowance per worker for indexed streams (BAM/PAT).
-const INDEXED_QUEUE_PER_WORKER_BYTES: usize = 256 * 1024;
+type PendingEntry<Ctx> = (
+    Ctx,
+    LogicalPosition,
+    LogicalPosition,
+    Option<VirtualPosition>,
+);
+
+// noodles-bgzf 0.55 publishes each block size before recycling its buffer.
+// Of 2w submitted blocks plus staging, the oldest block's start is known.
+// Unresolved ends thus span at most 2w blocks, plus one crossing record.
+// PAT always has three tabs, a newline and two numbers (at least six bytes),
+// and BAM records are longer. Allow another drain interval per stream.
+// Reserve once to avoid geometric growth and transient reallocation peaks.
+const INDEX_SLOTS_PER_WORKER: usize =
+    2 * (64_usize * 1024).div_ceil(6) + 1 + PENDING_DRAIN_INTERVAL;
+// BAM has the larger context. Check the actual layout at queue construction.
+const INDEXED_QUEUE_PER_WORKER_BYTES: usize = INDEX_SLOTS_PER_WORKER
+    * size_of::<PendingEntry<Option<(usize, noodles_core::Position, noodles_core::Position, bool)>>>(
+    );
 
 /// Position returned by [`BgzfWriter::position`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,27 +175,25 @@ const PENDING_DRAIN_INTERVAL: usize = 256;
 /// always resolves `start` before `end` on the front entry, caches `start` if
 /// `end` is not yet written, and pops only once both resolve.
 pub(crate) struct PendingIndexQueue<Ctx> {
-    entries: VecDeque<(
-        Ctx,
-        LogicalPosition,
-        LogicalPosition,
-        Option<VirtualPosition>,
-    )>,
+    entries: VecDeque<PendingEntry<Ctx>>,
     pushes_since_drain: usize,
 }
 
-impl<Ctx> Default for PendingIndexQueue<Ctx> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl<Ctx> PendingIndexQueue<Ctx> {
-    pub(crate) fn new() -> Self {
-        Self {
-            entries: VecDeque::new(),
-            pushes_since_drain: 0,
+    pub(crate) fn new(workers: usize) -> io::Result<Self> {
+        let mut entries = VecDeque::new();
+        entries
+            .try_reserve_exact(workers * INDEX_SLOTS_PER_WORKER)
+            .map_err(io::Error::other)?;
+        if entries.capacity() * size_of::<PendingEntry<Ctx>>()
+            > workers * INDEXED_QUEUE_PER_WORKER_BYTES
+        {
+            return Err(io::Error::other("index queue exceeds BGZF reservation"));
         }
+        Ok(Self {
+            entries,
+            pushes_since_drain: 0,
+        })
     }
 
     pub(crate) fn push<W, E>(
@@ -188,6 +203,7 @@ impl<Ctx> PendingIndexQueue<Ctx> {
         start: BgzfPosition,
         end: BgzfPosition,
         mut on_resolved: impl FnMut(Ctx, Chunk) -> Result<(), E>,
+        on_full: impl FnOnce() -> E,
     ) -> Result<(), E>
     where
         W: Write + Send + 'static,
@@ -197,6 +213,12 @@ impl<Ctx> PendingIndexQueue<Ctx> {
                 on_resolved(ctx, Chunk::new(start_vp, end_vp))
             }
             (BgzfPosition::Logical(start_lp), BgzfPosition::Logical(end_lp)) => {
+                if self.entries.len() == self.entries.capacity() {
+                    self.drain_ready(writer, &mut on_resolved)?;
+                    if self.entries.len() == self.entries.capacity() {
+                        return Err(on_full());
+                    }
+                }
                 self.entries.push_back((ctx, start_lp, end_lp, None));
                 self.pushes_since_drain += 1;
                 if self.pushes_since_drain >= PENDING_DRAIN_INTERVAL {
@@ -512,6 +534,67 @@ mod tests {
     }
 
     #[test]
+    fn dense_pat_queue_stays_within_credit_while_first_block_is_delayed() {
+        use noodles_core::Position;
+        use std::sync::mpsc;
+
+        struct DelayedSink(Option<mpsc::Receiver<()>>);
+        impl Write for DelayedSink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if let Some(start) = self.0.take() {
+                    start
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .map_err(io::Error::other)?;
+                }
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let budget = MemoryBudget::new(multithreaded_worker_memory_bytes(1, true)).unwrap();
+        let (workers, credit) = acquire_worker_memory(&budget, 1, true, 0);
+        assert_eq!(workers, 1);
+        let credit = credit.unwrap();
+        let (release, wait) = mpsc::channel();
+        let mut writer = BgzfWriter::new(DelayedSink(Some(wait)), 1, workers, true).unwrap();
+        let mut queue = PendingIndexQueue::<(usize, Position)>::new(workers).unwrap();
+        let mut resolved = 0;
+        let mut record = |_, _| {
+            resolved += 1;
+            Ok::<_, ()>(())
+        };
+        // Fill both in-flight buffers and most of staging without a recycle.
+        for _ in 0..24_000 {
+            let start = writer.position();
+            writer.write_all(b"1\t1\tC\t1\n").unwrap();
+            let end = writer.position();
+            queue
+                .push(
+                    &mut writer,
+                    (0, Position::MIN),
+                    start,
+                    end,
+                    &mut record,
+                    || (),
+                )
+                .unwrap();
+        }
+        let pending = queue.entries.len();
+        let entry_bytes = size_of::<PendingEntry<(usize, Position)>>();
+        let allocated = queue.entries.capacity() * entry_bytes;
+        release.send(()).unwrap();
+        assert!(pending * entry_bytes > 256 * 1024);
+        assert!(allocated + multithreaded_worker_memory_bytes(workers, false) <= credit.bytes());
+        assert!(credit.bytes() <= budget.limit_bytes());
+        writer.try_finish().unwrap();
+        queue.drain_all(&mut writer, record, || ()).unwrap();
+        assert_eq!(resolved, 24_000);
+    }
+
+    #[test]
     fn pending_index_queue_matches_single_threaded_across_block_boundaries() {
         // Write enough records to cross multiple 64 KiB BGZF blocks, including records
         // that straddle block boundaries so `start` resolves before `end`.
@@ -521,17 +604,24 @@ mod tests {
 
         let run = |workers: usize| -> (Vec<u8>, Vec<(usize, Chunk)>) {
             let mut writer = BgzfWriter::new(Vec::new(), 6, workers, true).unwrap();
-            let mut queue = PendingIndexQueue::new();
+            let mut queue = PendingIndexQueue::new(workers).unwrap();
             let mut chunks = Vec::new();
             for (idx, payload) in records.iter().enumerate() {
                 let start = writer.position();
                 writer.write_all(payload).unwrap();
                 let end = writer.position();
                 queue
-                    .push(&mut writer, idx, start, end, |id, chunk| {
-                        chunks.push((id, chunk));
-                        Ok::<(), ()>(())
-                    })
+                    .push(
+                        &mut writer,
+                        idx,
+                        start,
+                        end,
+                        |id, chunk| {
+                            chunks.push((id, chunk));
+                            Ok::<(), ()>(())
+                        },
+                        || (),
+                    )
                     .unwrap();
             }
             writer.try_finish().unwrap();

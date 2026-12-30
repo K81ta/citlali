@@ -95,6 +95,8 @@ def load_runtime_packages(target: str, manifest_path: Path | None) -> list[dict[
         packages.setdefault((pkg["name"], "v" + pkg["version"]), []).append(pkg)
     linked = {}
     for line in tree.splitlines():
+        if not line.strip():
+            continue
         name, version, *_ = line.split()
         matches = packages.get((name, version), [])
         if len(matches) != 1:
