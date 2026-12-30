@@ -80,7 +80,11 @@ impl Query {
             let floor = if flanks {
                 24
             } else {
-                (2 * self.bases.len() as i32 - required - STABLE).max(24)
+                // A full representative diagonal cannot lose more than
+                // the physical path. A single-query target already
+                // includes the complete reporting margin.
+                let reserve = if joint { 0 } else { STABLE - MARGIN };
+                (2 * self.bases.len() as i32 - required - reserve).max(24)
             };
             let spent = a.consume(ctx, &self.bases, &query, &plan, floor, quota)?;
             *budget -= spent;
