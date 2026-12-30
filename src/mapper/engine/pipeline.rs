@@ -182,7 +182,7 @@ struct Query {
     injected: Vec<TruthAnchor>,
 }
 struct Search {
-    arm: Arm,
+    read: Prepared,
     decision: Decision,
     candidates: Vec<Candidate>,
     keys: Vec<Key>,
@@ -315,7 +315,7 @@ impl Search {
             let index = ctx
                 .index
                 .iter()
-                .find(|s| s.space() == self.arm.space())
+                .find(|s| s.space() == self.read.arm.space())
                 .unwrap();
             self.runs.reserve_exact(
                 self.keys
@@ -395,7 +395,7 @@ impl Search {
         if plan.selected != 0
             && let Some(p) = profile
         {
-            let mut prove = p.planner(self.arm, &self.keys);
+            let mut prove = p.planner(self.read.arm, &self.keys);
             let possible = prove(plan.selected);
             for target in targets {
                 if possible >= target {
@@ -428,7 +428,6 @@ impl Search {
         &mut self,
         ctx: MapperRunContext<'_>,
         bases: &[u8],
-        query: &Prepared,
         plan: &RepeatPlan,
         floor: i32,
         quota: &mut usize,
@@ -436,13 +435,19 @@ impl Search {
         let index = ctx
             .index
             .iter()
-            .find(|s| s.space() == self.arm.space())
+            .find(|s| s.space() == self.read.arm.space())
             .unwrap();
+        let query = &self.read;
         let costs = CostProfile::new(query);
         let neutral = ctx.mode == AnalysisMode::Meth;
         let strict = floor > 24;
         let mut both = (strict && neutral).then(|| {
-            super::verify::NeutralProfile::new(self.arm, bases, query.penalties(), ctx.reference)
+            super::verify::NeutralProfile::new(
+                self.read.arm,
+                bases,
+                query.penalties(),
+                ctx.reference,
+            )
         });
         let n = bases.len() as u64;
         let limit = (2 * n as i32 - floor).max(0) as u32;
@@ -544,7 +549,7 @@ impl Search {
                     }
                     extra.push(Candidate {
                         projected_start: x,
-                        arm: self.arm,
+                        arm: self.read.arm,
                         score,
                         state,
                         trim: 0,
@@ -617,8 +622,7 @@ impl Query {
             s.price(ctx, false);
             let plan = s.discover(i, loss, arm_budget(), self.joint.is_some());
             if plan.selected != 0 {
-                let query = prepare_query(s.arm, &self.bases, &self.phred, &COSTS);
-                s.consume(ctx, &self.bases, &query, &plan, 24, &mut arm_budget())?;
+                s.consume(ctx, &self.bases, &plan, 24, &mut arm_budget())?;
             }
         }
         Ok(())
@@ -671,9 +675,8 @@ impl Query {
             let s = &mut self.arms[arm.arm];
             arm.fit(&s.runs, *budget);
             if arm.selected != 0 {
-                let query = prepare_query(s.arm, &self.bases, &self.phred, &COSTS);
                 let mut quota = arm.cost;
-                *budget -= s.consume(ctx, &self.bases, &query, &arm, 24, &mut quota)?;
+                *budget -= s.consume(ctx, &self.bases, &arm, 24, &mut quota)?;
                 changed = true;
             }
         }
@@ -721,7 +724,7 @@ impl Query {
             .filter(|a| a.has_split_rivals())
             .filter_map(|a| {
                 let orient = |r: &Range<usize>| {
-                    if a.arm.orientation == GenomicOrientation::Reverse {
+                    if a.read.arm.orientation == GenomicOrientation::Reverse {
                         self.raw.len() - r.end..self.raw.len() - r.start
                     } else {
                         r.clone()
@@ -735,12 +738,13 @@ impl Query {
                 }) {
                     return None;
                 }
-                let mut costs = self.penalties(a.arm);
+                let mut costs = [0; MAX_BASES];
+                costs[..self.bases.len()].copy_from_slice(a.read.penalties());
                 if self.joint.is_some() {
                     let mut scratch = [fragment::Column::default(); MAX_BASES];
-                    let profile = self.profile(ctx, a.arm, &mut scratch);
+                    let profile = self.profile(ctx, a.read.arm, &mut scratch);
                     for (i, col) in profile.columns.iter().enumerate() {
-                        let j = if a.arm.orientation == GenomicOrientation::Reverse {
+                        let j = if a.read.arm.orientation == GenomicOrientation::Reverse {
                             self.raw.len() - 1 - i
                         } else {
                             i
@@ -797,24 +801,6 @@ impl Query {
         self.bases.push(b);
         self.phred.push(q);
     }
-    fn penalties(&self, arm: Arm) -> [u8; MAX_BASES] {
-        let mut out = [0; MAX_BASES];
-        for (i, (&b, &q)) in self.bases.iter().zip(&self.phred).enumerate() {
-            let j = if arm.orientation == GenomicOrientation::Forward {
-                i
-            } else {
-                self.bases.len() - 1 - i
-            };
-            let quality = if arm.chemistry == ChemistryComparison::Dna && b == b'N' {
-                0
-            } else {
-                q
-            };
-            out[j] = COSTS[usize::from(quality)];
-        }
-        out
-    }
-
     fn weights(&self, arm: Arm, neutral: bool) -> [u8; MAX_BASES] {
         let mut costs = [0; MAX_BASES];
         for (extra, &q) in costs.iter_mut().zip(&self.phred) {
@@ -868,7 +854,8 @@ impl Query {
         self.arms.iter().any(|search| {
             search.decision.keyless
                 && !self.arms.iter().any(|other| {
-                    other.arm.orientation == search.arm.orientation && !other.decision.keyless
+                    other.read.arm.orientation == search.read.arm.orientation
+                        && !other.decision.keyless
                 })
         })
     }
@@ -1155,9 +1142,9 @@ impl Pipeline {
                             part.arms.reserve_exact(if config.neutral { 4 } else { 2 });
                         }
                         part.arms.push(Search {
+                            read: reads[k].clone(),
                             runs: keys.deferred.clone(),
                             physical: Default::default(),
-                            arm,
                             decision,
                             candidates,
                             split_pruned: 0,
@@ -1294,8 +1281,9 @@ impl Choices {
                 // Exhausting an arm leaves no more starts to nominate.
                 // A free disagreement across all keys can nevertheless
                 // hide a second copy even in that finite search.
-                let alias =
-                    baseline > 0 && loss <= baseline && joint.aliases(search.arm, &search.keys);
+                let alias = baseline > 0
+                    && loss <= baseline
+                    && joint.aliases(search.read.arm, &search.keys);
                 if d.capped || pending || alias {
                     bound = bound.max(Some(joint.perfect() - loss));
                 }
@@ -1777,11 +1765,11 @@ impl Pipeline {
             return out;
         }
         for search in &q.arms {
-            let query = q.prepare(search.arm);
+            let query = &search.read;
             let mut limit = (q.perfect() - floor) as u32;
             for start in 0..reference.base_count() {
                 if let Outcome::Complete(ev) = query.verify(reference, start as i64, limit)
-                    && let Some(source) = q.source(reference, search.arm, start, 0..n, &[])
+                    && let Some(source) = q.source(reference, search.read.arm, start, 0..n, &[])
                 {
                     let score = q.perfect() - ev.cost as i32;
                     out.store(
@@ -1815,7 +1803,7 @@ impl Pipeline {
                 let exact = |range: Range<usize>| {
                     let mut found = vec![];
                     for search in &q.arms {
-                        let arm = search.arm;
+                        let arm = search.read.arm;
                         let tile = prepare_query(
                             arm,
                             &q.bases[range.clone()],
@@ -1910,8 +1898,7 @@ impl Pipeline {
         projections.reserve_exact(if neutral { 2 * count } else { count });
         // At most two orientations per conversion alphabet. Share the
         // scalar fallback with flank ranking and traceback.
-        let prepared = [const { std::cell::OnceCell::new() }; 4];
-        let prepare = |idx: usize| prepared[idx].get_or_init(|| q.prepare(q.arms[idx].arm));
+        let prepare = |idx: usize| &q.arms[idx].read;
         let mut strongest = None;
         let mut any_proof = false;
         let mut min_loss = i32::MAX;
@@ -1927,9 +1914,9 @@ impl Pipeline {
                 .then(|| super::verify::FlankProfile::new(prepare(index)));
             let mut profile = (neutral && search.candidates.len() > 1).then(|| {
                 super::verify::NeutralProfile::new(
-                    search.arm,
+                    search.read.arm,
                     &q.bases,
-                    &q.penalties(search.arm),
+                    search.read.penalties(),
                     reference,
                 )
             });
@@ -1949,8 +1936,8 @@ impl Pipeline {
                     // A converted CpG may destroy every key of the other
                     // chemistry. Rank both at the observed diagonal.
                     let other_arm = Arm {
-                        orientation: search.arm.orientation,
-                        chemistry: opposite(search.arm.chemistry),
+                        orientation: search.read.arm.orientation,
+                        chemistry: opposite(search.read.arm.chemistry),
                     };
                     let ranked = profile
                         .as_mut()
@@ -1972,8 +1959,9 @@ impl Pipeline {
                             ) else {
                                 return None;
                             };
-                            let other =
-                                prepare(q.arms.iter().position(|a| a.arm == other_arm).unwrap());
+                            let other = prepare(
+                                q.arms.iter().position(|a| a.read.arm == other_arm).unwrap(),
+                            );
                             let Outcome::Complete(o) = other.verify_with_cursor(
                                 reference,
                                 c.projected_start,
@@ -2005,7 +1993,7 @@ impl Pipeline {
                 if score >= 24 {
                     projections.push(Projection::new(
                         score,
-                        search.arm,
+                        search.read.arm,
                         c.projected_start,
                         c.trim,
                     ));
@@ -2021,7 +2009,7 @@ impl Pipeline {
                 order += 1;
                 if compare_flanks {
                     let reverse =
-                        usize::from(search.arm.orientation == GenomicOrientation::Reverse);
+                        usize::from(search.read.arm.orientation == GenomicOrientation::Reverse);
                     let costs = raw.or_else(|| {
                         flank.as_ref()?.score(
                             reference,
@@ -2380,11 +2368,7 @@ impl Pipeline {
         if hits.is_empty() {
             return false;
         }
-        let prepared = [const { std::cell::OnceCell::new() }; 4];
-        let prepare = |arm| {
-            let index = q.arms.iter().position(|s| s.arm == arm)?;
-            Some(prepared[index].get_or_init(|| q.prepare(arm)))
-        };
+        let prepare = |arm| q.arms.iter().find(|a| a.read.arm == arm).map(|a| &a.read);
         let Some(query) = prepare(arm) else {
             return false;
         };
@@ -2515,11 +2499,11 @@ impl Pipeline {
         let mut rescued = self.local_split(q, found, ctx, first, anchor, gap);
         let mut local = vec![];
         for a in &q.arms {
-            let arm = a.arm;
+            let arm = a.read.arm;
             if arm != source_arm(anchor) {
                 continue;
             }
-            let query = q.prepare(arm);
+            let query = &a.read;
             let index = ctx.index.iter().find(|s| s.space() == arm.space()).unwrap();
             if found.unseen.is_some() || a.continued > 0 {
                 let floor = found
@@ -2556,7 +2540,7 @@ impl Pipeline {
                     .collect::<Vec<_>>();
                 let (copies, overlap) = Corridor::local_copies(
                     ctx.reference,
-                    &query,
+                    query,
                     c.base_offset + start,
                     gap,
                     ctx.mode == AnalysisMode::Meth,
@@ -2586,13 +2570,13 @@ impl Pipeline {
             let hits = self.corridor.rescue_side(
                 ctx.reference,
                 index,
-                &query,
+                query,
                 c.base_offset + start,
                 gap,
                 Some(before),
             );
             for h in hits {
-                let score = hit_scores(ctx, &query, h).0;
+                let score = hit_scores(ctx, query, h).0;
                 if score < 24 {
                     continue;
                 }
@@ -3496,7 +3480,7 @@ impl Query {
                     }
                     if n <= MAX_BASES {
                         let query = self.prepare(arm);
-                        let search = self.arms.iter_mut().find(|s| s.arm == arm).unwrap();
+                        let search = self.arms.iter_mut().find(|s| s.read.arm == arm).unwrap();
                         if search.candidates.iter().any(|c| c.projected_start == start) {
                             continue;
                         }
@@ -3553,7 +3537,7 @@ fn trace(job: &Job<'_>, result: &Choices, reference: &CanonicalReference, overla
                 if part
                     .injected
                     .iter()
-                    .any(|a| a.arm == search.arm && a.start == c.projected_start)
+                    .any(|a| a.arm == search.read.arm && a.start == c.projected_start)
                 {
                     continue;
                 }
@@ -3667,7 +3651,7 @@ fn trace(job: &Job<'_>, result: &Choices, reference: &CanonicalReference, overla
                         .parts
                         .iter()
                         .flat_map(|q| &q.arms)
-                        .any(|a| a.arm == source_arm(s) && a.decision.rescue.uncertain);
+                        .any(|a| a.read.arm == source_arm(s) && a.decision.rescue.uncertain);
                     if limited || sampled {
                         reasons.push("word_occurrences_unexamined");
                         if (sampled || result.unseen == Some(best.score))
@@ -3680,7 +3664,7 @@ fn trace(job: &Job<'_>, result: &Choices, reference: &CanonicalReference, overla
                         unresolved_competitor: limited || periodic,
                         periodic_competitor: periodic,
                         unmarked_anchor_support: job.parts.iter().flat_map(|q| &q.arms).any(|a| {
-                            a.arm.orientation == s.orientation
+                            a.read.arm.orientation == s.orientation
                                 && !a.decision.rescue.uncertain
                                 && !a.candidates.is_empty()
                         }),
@@ -3762,10 +3746,10 @@ mod tests {
             .unwrap();
         let q = &mut job.parts[0];
         q.arms
-            .retain(|s| s.arm.orientation == GenomicOrientation::Forward);
+            .retain(|s| s.read.arm.orientation == GenomicOrientation::Forward);
         let s = &mut q.arms[0];
         let mut keys = super::super::keys::Keys::default();
-        keys.prepare(s.arm, &q.bases, &q.phred);
+        keys.prepare(s.read.arm, &q.bases, &q.phred);
         s.keys = vec![keys.items()[0]];
         s.keys[0].status = Status::CappedRepeat;
         s.defer_fixture(ctx);
@@ -3787,7 +3771,6 @@ mod tests {
 
         // Simulate a stricter previous cutoff. The first pass can store
         // only one competitor. Do not credit or rescan the other posting.
-        let query = q.prepare(s.arm);
         let s = &mut q.arms[0];
         s.keys[0].status = Status::CappedRepeat;
         s.defer_fixture(ctx);
@@ -3801,11 +3784,7 @@ mod tests {
         };
         for remaining in [1, 0] {
             let mut quota = 1;
-            assert_eq!(
-                s.consume(ctx, &q.bases, &query, &plan, 100, &mut quota)
-                    .unwrap(),
-                1
-            );
+            assert_eq!(s.consume(ctx, &q.bases, &plan, 100, &mut quota).unwrap(), 1);
             assert_eq!(quota, 0);
             assert_eq!(s.decision.capped, remaining != 0);
             assert_eq!(s.runs.iter().map(|r| r.1.len()).sum::<usize>(), remaining);
@@ -3948,7 +3927,7 @@ mod tests {
             let mut choices = [Choices::default(), Choices::default()];
             let mut events = Events::default();
             for (i, q) in job.parts.iter_mut().enumerate() {
-                q.arms.retain(|s| s.arm == arm);
+                q.arms.retain(|s| s.read.arm == arm);
                 let s = &mut q.arms[0];
                 s.keys = vec![runs[i]];
                 s.defer_fixture(ctx);
@@ -4020,16 +3999,16 @@ mod tests {
             assert_eq!(job.parts.len(), 2);
             for (m, q) in job.parts.iter_mut().enumerate() {
                 q.arms
-                    .retain(|s| s.arm.orientation == GenomicOrientation::Forward);
+                    .retain(|s| s.read.arm.orientation == GenomicOrientation::Forward);
                 for s in &mut q.arms {
-                    let opposite = s.arm.chemistry == ChemistryComparison::G2A;
+                    let opposite = s.read.arm.chemistry == ChemistryComparison::G2A;
                     s.candidates.clear();
                     s.decision.capped = !opposite || rival == Some(m);
                     if !s.decision.capped {
                         continue;
                     }
                     let mut keys = super::super::keys::Keys::default();
-                    keys.prepare(s.arm, &q.bases, &q.phred);
+                    keys.prepare(s.read.arm, &q.bases, &q.phred);
                     s.keys = vec![keys.items()[0]];
                     s.keys[0].status = Status::CappedRepeat;
                     s.defer_fixture(ctx);
@@ -4038,7 +4017,7 @@ mod tests {
                     s.decision.exhausted_cost = if opposite { 8 } else { MAX_TARGET as i32 };
                     s.candidates.push(Candidate {
                         projected_start: [0, 85][m],
-                        arm: s.arm,
+                        arm: s.read.arm,
                         score: if opposite { 0 } else { -40 },
                         state: State::Scored,
                         trim: 0,
@@ -4052,7 +4031,7 @@ mod tests {
             for (m, q) in job.parts.iter().enumerate() {
                 for s in &q.arms {
                     assert!(!s.decision.capped);
-                    if s.arm.chemistry == ChemistryComparison::C2T {
+                    if s.read.arm.chemistry == ChemistryComparison::C2T {
                         assert_eq!(s.loss(), Some(40));
                         assert!(s.candidates.len() >= copies);
                         actual.push(s.candidates.clone());
@@ -4095,11 +4074,11 @@ mod tests {
         let search = q
             .arms
             .iter_mut()
-            .find(|s| s.arm.orientation == GenomicOrientation::Forward)
+            .find(|s| s.read.arm.orientation == GenomicOrientation::Forward)
             .unwrap();
         // Defer a real run to simulate a mate held at the single-edit clamp.
         let mut keys = super::super::keys::Keys::default();
-        keys.prepare(search.arm, &q.bases, &q.phred);
+        keys.prepare(search.read.arm, &q.bases, &q.phred);
         let mut key = keys.items()[0];
         key.status = Status::CappedRepeat;
         search.keys = vec![key];
@@ -4316,8 +4295,9 @@ mod tests {
                 job.parts[0]
                     .arms
                     .iter()
-                    .find(|a| a.arm.orientation == GenomicOrientation::Forward)
+                    .find(|a| a.read.arm.orientation == GenomicOrientation::Forward)
                     .unwrap()
+                    .read
                     .arm,
             );
             assert!(
@@ -4467,11 +4447,11 @@ mod tests {
         let mut arms = std::mem::take(&mut q.arms);
         let search = arms
             .iter_mut()
-            .find(|s| s.arm.orientation == GenomicOrientation::Forward)
+            .find(|s| s.read.arm.orientation == GenomicOrientation::Forward)
             .unwrap();
         // Isolate two keys nominating the same set of rival diagonals.
         let mut keys = super::super::keys::Keys::default();
-        keys.prepare(search.arm, &q.bases, &q.phred);
+        keys.prepare(search.read.arm, &q.bases, &q.phred);
         search.keys = keys
             .items()
             .iter()
@@ -4497,7 +4477,7 @@ mod tests {
         let search = q
             .arms
             .iter()
-            .find(|s| s.arm.orientation == GenomicOrientation::Forward)
+            .find(|s| s.read.arm.orientation == GenomicOrientation::Forward)
             .unwrap();
         assert_eq!(search.candidates.capacity(), capacity);
         assert!(search.candidates.is_empty());
@@ -4507,9 +4487,11 @@ mod tests {
             .keys
             .iter()
             .all(|k| k.status == Status::ExaminedComplete));
-        let left = q.source(&reference, search.arm, 0, 0..100, &[]).unwrap();
+        let left = q
+            .source(&reference, search.read.arm, 0, 0..100, &[])
+            .unwrap();
         let right = q
-            .source(&reference, search.arm, 200, 100..160, &[])
+            .source(&reference, search.read.arm, 200, 100..160, &[])
             .unwrap();
         let ceiling = q.perfect() - residual::global_split(ctx.mode, reference.base_count());
         let mut result = Choices::default();

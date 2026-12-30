@@ -166,10 +166,10 @@ impl<'a> End<'a> {
             unknown.fill(i32::MAX);
             for a in q.arms.iter().filter(|a| a.decision.capped) {
                 let mut prefix = [0; MAX_BASES + 1];
-                let left = (a.arm.orientation == GenomicOrientation::Forward) == (m == 0);
+                let left = (a.read.arm.orientation == GenomicOrientation::Forward) == (m == 0);
                 let mut cursor = 0;
                 let mut refundable = [0u16; MAX_BASES + 1];
-                let alphabet = fragment::physical(a.arm);
+                let alphabet = fragment::physical(a.read.arm);
                 if ctx.mode == AnalysisMode::Meth {
                     for (p, &base) in q.bases.iter().enumerate() {
                         let potential = matches!(
@@ -305,7 +305,7 @@ impl Geometry<'_> {
                 .arms
                 .iter()
                 .filter(|a| a.decision.capped)
-                .map(|a| profile.loss(a.arm, &a.keys))
+                .map(|a| profile.loss(a.read.arm, &a.keys))
                 .min()
                 .unwrap_or(0);
             extra = extra.max(loss + wings[1 - m]);
@@ -439,7 +439,7 @@ fn by_orientation(q: &Query, c: &Choices, upper: i32, opening: i32) -> [i32; 2] 
     for a in &q.arms {
         let d = a.decision;
         if d.overflow || d.capped {
-            let i = usize::from(a.arm.orientation == GenomicOrientation::Reverse);
+            let i = usize::from(a.read.arm.orientation == GenomicOrientation::Reverse);
             bounds[i] = bounds[i].max(q.perfect() - if d.overflow { 0 } else { d.exhausted_cost });
         }
     }
@@ -519,7 +519,7 @@ fn omitted_overlap(
             let pos = d.projected_start as u64;
             if anchors.iter().flat_map(|h| &h.sources).any(|s| {
                 let base = ctx.reference.contigs()[s.contig_id as usize].base_offset;
-                source_arm(s) == a.arm
+                source_arm(s) == a.read.arm
                     && pos < base + s.intervals.last().unwrap().reference_end()
                     && base + s.intervals[0].reference_start < pos + q.raw.len() as u64
             }) {

@@ -13,6 +13,7 @@ struct Word {
 
 /// Immutable read-side data, borrowed by a worker while an arm is in flight.
 /// Offsets in the result are in reference-facing order, including on reverse.
+#[derive(Clone)]
 pub(crate) struct Prepared {
     pub(crate) arm: Arm,
     pub(super) priority: Option<[u8; MAX_BASES]>,

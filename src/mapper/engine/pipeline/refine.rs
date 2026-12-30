@@ -7,8 +7,8 @@ impl Query {
             return pair;
         }
         let mut scratch = [fragment::Column::default(); MAX_BASES];
-        let p = self.profile(ctx, a.arm, &mut scratch);
-        let pair = (p.baseline, p.loss(a.arm, &a.keys));
+        let p = self.profile(ctx, a.read.arm, &mut scratch);
+        let pair = (p.baseline, p.loss(a.read.arm, &a.keys));
         a.physical.set(Some(pair));
         pair
     }
@@ -32,7 +32,7 @@ impl Query {
             let mut scratch = [fragment::Column::default(); MAX_BASES];
             let joint = self.joint.is_some();
             let profile = if joint {
-                Some(self.profile(ctx, a.arm, &mut scratch))
+                Some(self.profile(ctx, a.read.arm, &mut scratch))
             } else if ctx.mode != AnalysisMode::Meth {
                 Some(fragment::Profile::marginal(
                     &mut scratch,
@@ -44,13 +44,14 @@ impl Query {
             };
             let baseline = profile.as_ref().map_or(0, |p| p.baseline);
             let loss = if joint {
-                a.physical
-                    .get()
-                    .map_or_else(|| profile.as_ref().unwrap().loss(a.arm, &a.keys), |x| x.1)
+                a.physical.get().map_or_else(
+                    || profile.as_ref().unwrap().loss(a.read.arm, &a.keys),
+                    |x| x.1,
+                )
             } else {
                 profile
                     .as_ref()
-                    .map_or(a.decision.exhausted_cost, |p| p.loss(a.arm, &a.keys))
+                    .map_or(a.decision.exhausted_cost, |p| p.loss(a.read.arm, &a.keys))
             };
             let a = &mut self.arms[i];
             if joint {
@@ -76,7 +77,6 @@ impl Query {
             if plan.selected == 0 {
                 continue;
             }
-            let query = prepare_query(a.arm, &self.bases, &self.phred, &COSTS);
             let floor = if flanks {
                 24
             } else {
@@ -86,7 +86,7 @@ impl Query {
                 let reserve = if joint { 0 } else { STABLE - MARGIN };
                 (2 * self.bases.len() as i32 - required - reserve).max(24)
             };
-            let spent = a.consume(ctx, &self.bases, &query, &plan, floor, quota)?;
+            let spent = a.consume(ctx, &self.bases, &plan, floor, quota)?;
             *budget -= spent;
             if floor > 24 && spent != 0 {
                 self.screened = self.screened.max(Some(floor - 1));
@@ -94,7 +94,7 @@ impl Query {
             if let Some(p) = profile
                 && a.decision.capped
             {
-                let updated = p.loss(a.arm, &a.keys);
+                let updated = p.loss(a.read.arm, &a.keys);
                 if joint {
                     a.physical.set(Some((baseline, updated)));
                 } else {
@@ -236,7 +236,7 @@ impl Job<'_> {
         let mut windows = q
             .arms
             .iter()
-            .filter(|s| s.arm.orientation == arm.orientation)
+            .filter(|s| s.read.arm.orientation == arm.orientation)
             .flat_map(|s| &s.candidates)
             .filter_map(|h| {
                 let p = u64::try_from(h.projected_start).ok()?;

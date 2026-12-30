@@ -200,10 +200,15 @@ fn disrupted_read(
     };
     Query {
         arms: vec![Search {
-            arm: crate::mapper::engine::Arm {
-                orientation,
-                chemistry,
-            },
+            read: super::super::prepare_query(
+                crate::mapper::engine::Arm {
+                    orientation,
+                    chemistry,
+                },
+                &[b'A'; 64],
+                &[30; 64],
+                &super::super::COSTS,
+            ),
             decision,
             keys,
             runs: Vec::new(),
