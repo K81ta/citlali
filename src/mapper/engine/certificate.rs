@@ -13,7 +13,7 @@ struct Interval {
 
 pub(crate) struct Schedule {
     intervals: [Interval; MAX_KEYS],
-    prefix: [[u16; 2]; MAX_KEYS + 1],
+    prefix: [u16; MAX_KEYS + 1],
 }
 const _: () = assert!(MAX_KEYS * u8::MAX as usize <= u16::MAX as usize);
 
@@ -21,7 +21,7 @@ impl Default for Schedule {
     fn default() -> Self {
         Self {
             intervals: [Interval::default(); MAX_KEYS],
-            prefix: [[0; 2]; MAX_KEYS + 1],
+            prefix: [0; MAX_KEYS + 1],
         }
     }
 }
@@ -32,7 +32,7 @@ impl Schedule {
     /// ending at this start. Also handle synthetic keys ordered by end only.
     pub(crate) fn prepare(&mut self, keys: &[Key], penalties: Option<&[u8]>) {
         debug_assert!(keys.is_sorted_by_key(|k| k.dependency_end()));
-        self.prefix[..=keys.len()].fill([0; 2]);
+        self.prefix[..=keys.len()].fill(0);
         let mut previous = 0;
         for (item, key) in self.intervals[..keys.len()].iter_mut().zip(keys) {
             while previous > 0 && keys[previous - 1].dependency_end() > key.start() {
@@ -51,15 +51,14 @@ impl Schedule {
     /// A ring inserts at most one newly completed interval per step.
     /// A capped run proves nothing. A zero-hit key contributes exactly
     /// as much as a fully visited one. Only later prefixes can change.
-    pub(crate) fn update(&mut self, keys: &[Key], index: usize, model: Model) -> (i32, i32) {
+    pub(crate) fn update(&mut self, keys: &[Key], index: usize, model: Model) -> i32 {
         if keys
             .get(index)
             .is_some_and(|k| matches!(k.status, Status::ExaminedComplete | Status::BrokenZeroHits))
         {
             self.recompute(keys, index, model);
         }
-        let [edits, gapped] = self.prefix[keys.len()];
-        (i32::from(edits), i32::from(gapped))
+        i32::from(self.prefix[keys.len()])
     }
 
     fn recompute(&mut self, keys: &[Key], start: usize, model: Model) {
@@ -73,7 +72,6 @@ impl Schedule {
                 let item = self.intervals[i];
                 let prior = self.prefix[usize::from(item.predecessor)];
                 let cost = u16::from(item.min_edit_cost);
-                best[0] = best[0].max(prior[0] + cost);
                 // Touching keys can share one insertion opening. Two
                 // lost matches and an extension cost six more. A third
                 // key would require crossing an entire intervening key.
@@ -81,8 +79,8 @@ impl Schedule {
                 while separated > 0 && keys[separated - 1].dependency_end() == k.start() {
                     separated -= 1;
                 }
-                let paired = self.prefix[separated][1] + cap + 6;
-                best[1] = best[1].max((prior[1] + cost.min(cap)).min(paired));
+                let paired = self.prefix[separated] + cap + 6;
+                best = best.max((prior + cost.min(cap)).min(paired));
             }
             if i == start && start != 0 && self.prefix[i + 1] == best {
                 break;
@@ -94,7 +92,21 @@ impl Schedule {
     #[cfg(test)]
     pub(crate) fn losses(&mut self, keys: &[Key], model: Model) -> (i32, i32) {
         self.recompute(keys, 0, model);
-        let [edits, gapped] = self.prefix[keys.len()];
+        let mut edits = [0u16; MAX_KEYS + 1];
+        for (i, key) in keys.iter().enumerate() {
+            edits[i + 1] = edits[i];
+            if matches!(
+                key.status,
+                Status::ExaminedComplete | Status::BrokenZeroHits
+            ) {
+                let item = self.intervals[i];
+                edits[i + 1] = edits[i]
+                    .max(edits[usize::from(item.predecessor)] + u16::from(item.min_edit_cost));
+            }
+        }
+        let edits = edits[keys.len()];
+        let gapped = self.prefix[keys.len()];
+        assert!(gapped <= edits);
         (i32::from(edits), i32::from(gapped))
     }
 }
@@ -120,7 +132,7 @@ impl Model {
     /// for competitors. No mate evidence is assumed for the winner.
     pub(crate) fn decide(
         self,
-        (disjoint_cost, gapped_cost): (i32, i32),
+        gapped_cost: i32,
         best: Option<i32>,
         runner_up: Option<i32>,
         unexplained_high_q: bool,
@@ -128,15 +140,11 @@ impl Model {
     ) -> Certificate {
         let bonus = i64::from(self.max_mate_bonus);
         let maximum = i64::from(self.perfect_score) + bonus;
-        let ungapped = maximum
-            - if overflow {
-                0
-            } else {
-                i64::from(disjoint_cost)
-            };
+        // Capping each weight and allowing shared openings can only
+        // lower the loss relative to substitutions alone.
         let gapped_or_split = maximum - if overflow { 0 } else { i64::from(gapped_cost) };
         let second = runner_up.map_or(i64::MIN, |s| i64::from(s) + bonus);
-        let competitor = second.max(ungapped).max(gapped_or_split);
+        let competitor = second.max(gapped_or_split);
         let certified = !unexplained_high_q
             && !overflow
             && best.is_some_and(|score| i64::from(score) - competitor >= i64::from(self.threshold));

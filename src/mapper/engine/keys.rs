@@ -182,11 +182,7 @@ impl Keys {
             }
             self.covered |= (u128::MAX << left) & (u128::MAX >> (128 - right));
         }
-        if self.len > INLINE {
-            self.long[i].status = status;
-        } else {
-            self.inline[i].status = status;
-        }
+        self.items_mut()[i].status = status;
     }
 
     /// Prefer independent evidence among equally reliable keys. Distance

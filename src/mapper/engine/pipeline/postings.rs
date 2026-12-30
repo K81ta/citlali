@@ -395,19 +395,22 @@ impl Search {
             .map(|(_, run)| run.len())
             .min()
             .unwrap_or(0);
-        if self.decision.capped {
-            self.decision.exhausted_cost = fragment::Profile::single(
-                &mut [fragment::Column::default(); MAX_BASES],
-                query.bases(),
-                query.penalties().iter().copied(),
-                neutral.then_some(query.arm.chemistry),
-                residual::global_split(ctx.mode, reference.base_count()),
-            )
-            .disruption(&self.keys, 0..query.bases().len(), 0);
-        } else {
+        if !self.decision.capped {
             self.decision.rescue = Default::default();
         }
         Ok(spent)
+    }
+
+    fn update_representative_loss(&mut self, ctx: MapperRunContext<'_>) {
+        let query = &self.read;
+        self.decision.exhausted_cost = fragment::Profile::single(
+            &mut [fragment::Column::default(); MAX_BASES],
+            query.bases(),
+            query.penalties().iter().copied(),
+            (ctx.mode == AnalysisMode::Meth).then_some(query.arm.chemistry),
+            residual::global_split(ctx.mode, ctx.reference.base_count()),
+        )
+        .disruption(&self.keys, 0..query.bases().len(), 0);
     }
 }
 
@@ -479,10 +482,31 @@ impl Query {
             if arm.selected != 0 {
                 let mut quota = arm.cost;
                 *budget -= s.consume(ctx, &arm, 24, &mut quota)?;
+                if s.decision.capped {
+                    s.update_representative_loss(ctx);
+                }
                 changed = true;
             }
         }
         Ok(changed)
+    }
+
+    // Use original qualities throughout refinement. DNA verification
+    // lowers the penalty for N on the prepared representative.
+    fn single_profile<'a>(
+        &self,
+        scratch: &'a mut [fragment::Column; MAX_BASES],
+        arm: Arm,
+        neutral: bool,
+        split: i32,
+    ) -> fragment::Profile<'a> {
+        fragment::Profile::single(
+            scratch,
+            &self.bases,
+            self.phred.iter().map(|&q| COSTS[usize::from(q)]),
+            neutral.then(|| fragment::physical(arm)),
+            split,
+        )
     }
 
     pub(super) fn refine(
@@ -506,11 +530,10 @@ impl Query {
             let profile = if joint {
                 self.profile(ctx, &a.read, &mut scratch)
             } else {
-                fragment::Profile::single(
+                self.single_profile(
                     &mut scratch,
-                    &self.bases,
-                    self.phred.iter().map(|&q| COSTS[usize::from(q)]),
-                    (ctx.mode == AnalysisMode::Meth).then(|| fragment::physical(a.read.arm)),
+                    a.read.arm,
+                    ctx.mode == AnalysisMode::Meth,
                     residual::global_split(ctx.mode, ctx.reference.base_count()),
                 )
             };
@@ -557,6 +580,7 @@ impl Query {
             if a.decision.capped {
                 let updated = profile.loss(a.read.arm, &a.keys);
                 if joint {
+                    a.update_representative_loss(ctx);
                     a.physical = Some(updated);
                 } else {
                     a.decision.exhausted_cost = updated;
@@ -565,5 +589,31 @@ impl Query {
             changed = true;
         }
         Ok(changed)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dna_refinement_keeps_raw_quality_for_unknown_bases() {
+    let mut q = Query {
+        bases: vec![b'A'; 51],
+        phred: vec![40; 51],
+        ..Query::default()
+    };
+    q.bases[25] = b'N';
+    // A synthetic dependency spanning N makes the penalty difference observable.
+    let keys = [Key::interval(17, 34, Status::ExaminedComplete)];
+    for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
+        let arm = Arm {
+            orientation,
+            chemistry: ChemistryComparison::Dna,
+        };
+        assert_eq!(q.prepare(arm).penalties()[25], 2);
+        let mut scratch = [fragment::Column::default(); MAX_BASES];
+        assert_eq!(
+            q.single_profile(&mut scratch, arm, false, 32)
+                .loss(arm, &keys),
+            8
+        );
     }
 }

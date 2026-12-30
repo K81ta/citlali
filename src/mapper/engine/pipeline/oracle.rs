@@ -262,7 +262,6 @@ fn marginal_limits_cover_randomized_shared_paths_and_junctions() {
                     }
                 }
                 let [left, right] = paths.map(|sources| Hypothesis {
-                    discovery: Default::default(),
                     score: fragment::score(ctx, evidence, &sources),
                     sources,
                     unseen: None,

@@ -193,7 +193,7 @@ fn priority_masks_and_incremental_certificates_match_full_rescans() {
                 full.prepare(keys.items(), Some(&costs[..n]));
                 assert_eq!(
                     schedule.update(keys.items(), i, model),
-                    full.losses(keys.items(), model),
+                    full.losses(keys.items(), model).1,
                 );
             }
         }
@@ -278,7 +278,7 @@ fn split_terminal_overlap_and_model_ceilings_are_conservative() {
     schedule.prepare(&keys, Some(&penalties));
     let mut decide = |model: Model, second, residual, overflow| {
         model.decide(
-            schedule.losses(&keys, model),
+            schedule.losses(&keys, model).1,
             Some(100),
             second,
             residual,
@@ -544,7 +544,7 @@ fn sequential(
         let mut schedule = Schedule::default();
         schedule.prepare(keys.items(), Some(query.penalties()));
         let certificate = MODEL.decide(
-            schedule.losses(keys.items(), MODEL),
+            schedule.losses(keys.items(), MODEL).1,
             scores.first().copied(),
             scores.get(1).copied(),
             high,

@@ -4,7 +4,7 @@ use super::banded_sw;
 use super::candidates::{Candidate, State};
 use super::certificate::{Model, MAX_KEYS};
 use super::corridor::{CopyScope, Corridor, Hit};
-use super::emit::{self, Discovery, Hypothesis};
+use super::emit::{self, Hypothesis};
 use super::keys::{Key, Status};
 use super::residual::{self, Diagonal};
 use super::ring::{Config, Decision, Ring, DNA_PAIR_SLACK};
@@ -707,14 +707,6 @@ struct Choices {
 }
 
 impl Choices {
-    // Four global shortlists (initial, continuation, refinement and
-    // retry) plus two independent local searches can coexist. If an
-    // exceptional number of tied traces fills the pool, fail closed.
-    fn union(&mut self, mut h: Hypothesis, route: Discovery, limit: usize) {
-        h.discovery = h.discovery.union(route);
-        self.store(h, limit, true);
-    }
-
     // Also bound the variable-size tracebacks inside a shortlist. A
     // single complex path may borrow space from simpler neighbours.
     fn path_limit(n: usize) -> usize {
@@ -751,14 +743,14 @@ impl Choices {
 
     // A refreshed search may close seed bounds, never retract a trace.
     // Previous rank omissions still matter for split and affine joins.
-    fn augment(&mut self, newer: Self, route: Discovery, q: &Query) {
+    fn augment(&mut self, newer: Self, q: &Query) {
         self.blocked |= newer.blocked;
         self.uncertain_tail |= newer.uncertain_tail;
         self.omitted = self.omitted.max(newer.omitted);
         self.unlocated = self.unlocated.max(newer.unlocated);
         self.best_overlap = self.best_overlap.max(newer.best_overlap);
         for h in newer.hits {
-            self.union(h, route, mate_limit());
+            self.store(h, mate_limit(), true);
         }
         self.hits.sort_by(emit::compare);
         self.certified = newer.certified && !self.blocked;
@@ -779,7 +771,6 @@ impl Choices {
         let joint = q.joint.as_ref().unwrap();
         for h in &mut self.hits {
             h.score = joint.score(ctx, evidence, h);
-            h.discovery = h.discovery.union(Discovery::CONSENSUS);
         }
         self.hits.sort_by(emit::compare);
     }
@@ -869,7 +860,7 @@ impl Choices {
         self.unseen = self.unseen.max(other.unseen);
         self.blocked |= other.blocked;
         for rival in other.hits {
-            self.union(rival, Discovery::default(), fragment_limit());
+            self.store(rival, fragment_limit(), true);
         }
         self.hits.sort_by(emit::compare);
         wins
@@ -908,34 +899,25 @@ impl Choices {
         if score < 24 || sources.is_empty() {
             return;
         }
-        let route = if sources.len() > 1 {
-            Discovery::SPLIT
-        } else if sources[0].intervals.iter().any(|i| !i.is_match()) {
-            Discovery::AFFINE
-        } else {
-            Discovery::PROJECTION
-        };
         let h = Hypothesis {
-            discovery: route,
             score,
             sources,
             unseen: None,
             split_bounds: Vec::new(),
         };
-        self.union(h, Discovery::default(), mate_limit());
+        self.store(h, mate_limit(), true);
     }
     fn offer_rescue(&mut self, score: i32, source: AlignedSource, first: bool) -> bool {
         let old = self.hits.len();
-        self.union(
+        self.store(
             Hypothesis {
-                discovery: Discovery::CORRIDOR,
                 score,
                 sources: vec![source],
                 unseen: None,
                 split_bounds: vec![],
             },
-            Discovery::default(),
             mate_limit(),
+            true,
         );
         let added = self.hits.len() > old;
         #[cfg(feature = "diagnostics")]
@@ -1301,7 +1283,6 @@ impl Pipeline {
                     let score = q.perfect() - ev.cost as i32;
                     out.store(
                         Hypothesis {
-                            discovery: Default::default(),
                             score,
                             sources: vec![source],
                             unseen: None,
@@ -1588,7 +1569,6 @@ impl Pipeline {
                 if result.hits.len() > witnesses() {
                     result.path_bytes -= result.hits.pop().unwrap().path_bytes();
                     result.omitted = result.omitted.max(Some(i32::from(rank)));
-                    result.unseen = result.unseen.max(result.omitted);
                     break;
                 }
             }
@@ -1975,7 +1955,7 @@ impl Pipeline {
                     agreement(anchor, &h.sources[0], gap)
                 }
             {
-                found.union(h, Discovery::CORRIDOR, mate_limit());
+                found.store(h, mate_limit(), true);
                 rescued = true;
             }
         }
@@ -1991,9 +1971,6 @@ impl Pipeline {
         ctx: MapperRunContext<'_>,
         gap: u64,
     ) -> bool {
-        if q.raw.len() > MAX_BASES {
-            return false;
-        }
         let Some(anchor) = mate.hits.first().map(|p| {
             if first {
                 &p.sources[0]
@@ -2261,7 +2238,7 @@ impl Pipeline {
                 } else {
                     let mut fresh = self.place(q, ctx, events)?;
                     fresh.score_consensus(q, ctx, evidence);
-                    choices.augment(fresh, Discovery::REFINEMENT, q);
+                    choices.augment(fresh, q);
                 }
             }
         }
@@ -2285,11 +2262,7 @@ impl Pipeline {
         let first = usize::from(plans[1].priority() < plans[0].priority());
         for i in [first, 1 - first] {
             if parts[i].extend(ctx, std::mem::take(&mut plans[i]), budget)? {
-                choices[i].augment(
-                    self.place(&parts[i], ctx, events)?,
-                    Discovery::CONTINUATION,
-                    &parts[i],
-                );
+                choices[i].augment(self.place(&parts[i], ctx, events)?, &parts[i]);
                 // A local search beside a clear anchor can recover a copy
                 // without replaying the other mate's global posting lists.
                 if choices[i].clear_lead() {
@@ -2425,7 +2398,7 @@ impl Pipeline {
         if let Some(nominated) = nominated {
             for (p, extra) in placements.iter_mut().zip(nominated) {
                 for h in extra.hits {
-                    p.union(h, Discovery::RANGE, mate_limit());
+                    p.store(h, mate_limit(), true);
                 }
                 p.blocked |= extra.blocked;
                 p.hits.sort_by(emit::compare);
@@ -2552,18 +2525,10 @@ impl Pipeline {
                 }
                 if changed[0] || changed[1] {
                     if changed[0] {
-                        a.augment(
-                            self.place(&job.parts[0], ctx, events)?,
-                            Discovery::RETRY,
-                            &job.parts[0],
-                        );
+                        a.augment(self.place(&job.parts[0], ctx, events)?, &job.parts[0]);
                     }
                     if changed[1] {
-                        b.augment(
-                            self.place(&job.parts[1], ctx, events)?,
-                            Discovery::RETRY,
-                            &job.parts[1],
-                        );
+                        b.augment(self.place(&job.parts[1], ctx, events)?, &job.parts[1]);
                     }
                     priced = None;
                     retried = true;
@@ -2758,7 +2723,6 @@ impl Pipeline {
             }
             result.store(
                 Hypothesis {
-                    discovery: left.discovery.union(right.discovery),
                     score,
                     sources,
                     // Keep these per mate even if a split source spans both.

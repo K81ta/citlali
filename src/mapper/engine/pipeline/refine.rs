@@ -91,7 +91,7 @@ impl Pipeline {
                 if before == quota {
                     c.refresh(q);
                 } else {
-                    c.augment(self.place(q, ctx, events)?, Discovery::REFINEMENT, q);
+                    c.augment(self.place(q, ctx, events)?, q);
                 }
             }
         }
@@ -208,7 +208,6 @@ impl Job<'_> {
                     let p = &job.parts[m];
                     let s = p.source(ctx.reference, arm, starts[m], 0..p.raw.len(), &[])?;
                     Some(Hypothesis {
-                        discovery: Discovery::PROJECTION,
                         score: p.perfect() - loss[m],
                         sources: vec![s],
                         unseen: None,
