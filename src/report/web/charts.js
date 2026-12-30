@@ -70,7 +70,7 @@ function axis(name, max, integer = false) {
     type: "value",
     min: 0,
     max,
-    interval: max ? max / 5 : undefined,
+    interval: max && (!integer || Number.isInteger(max / 5)) ? max / 5 : undefined,
     minInterval: integer ? 1 : undefined,
     splitNumber: 4,
     axisLine: { show: false },
@@ -84,11 +84,16 @@ function percentAxis(top) {
 }
 // Keep the plot rectangle independent of ECharts' automatic label layout.
 let tickContext;
-function gridLeft(labels, small = false) {
+function textWidth(label) {
   tickContext ??= document.createElement?.("canvas").getContext("2d");
   if (tickContext) tickContext.font = "12px " + color("sans");
-  const widths = labels.map((s) => (tickContext ? tickContext.measureText(s).width : s.length * 8));
-  return Math.max(small ? 34 : 44, Math.ceil(maximum(widths)) + 14);
+  return tickContext ? tickContext.measureText(label).width : label.length * 8;
+}
+function gridLeft(labels, small = false) {
+  return Math.max(small ? 34 : 44, Math.ceil(maximum(labels.map(textWidth))) + 14);
+}
+function paddedAxis(y, left) {
+  return { ...y, nameTextStyle: { ...y.nameTextStyle, padding: [0, 0, 0, -left] } };
 }
 function tickLabels(y, series) {
   const format = y.axisLabel.formatter;
@@ -115,6 +120,7 @@ function plot({
   x,
   y,
   labels,
+  formatX = count,
   series,
   tip,
   legend = false,
@@ -124,13 +130,17 @@ function plot({
   small = false,
   left = gridLeft(tickLabels(y, series), small),
 }) {
-  if (!Array.isArray(y)) y.nameTextStyle.padding = [0, 0, 0, -left];
+  let right = small ? 4 : 12;
+  if (!labels && max !== undefined) {
+    // Histograms end half a bin beyond the last integer tick.
+    right = Math.max(right, Math.ceil(textWidth(formatX(Math.floor(max))) / 2) + 6);
+  }
   const baseline = { color: color("rule-strong"), width: 1 };
   return {
     grid: {
       top: small ? 14 : legend ? 34 : 30,
       left,
-      right: small ? 4 : 12,
+      right,
       bottom: 44,
       outerBoundsMode: "none",
     },
@@ -158,12 +168,12 @@ function plot({
       nameTextStyle: text("ink-secondary"),
       minInterval: 1,
       splitNumber: 6,
-      axisLabel: labelsFor((v) => (labels ? v : Number.isInteger(v) ? count(v) : "")),
+      axisLabel: labelsFor((v) => (labels ? v : Number.isInteger(v) ? formatX(v) : "")),
       axisLine: { show: true, onZero: false, lineStyle: baseline },
       axisTick: { show: !labels, length: 4, lineStyle: baseline },
       splitLine: { show: false },
     },
-    yAxis: y,
+    yAxis: Array.isArray(y) ? y : paddedAxis(y, left),
     tooltip: {
       trigger: "axis",
       confine: true,
@@ -476,8 +486,12 @@ function rawPanels(mates, quality, x, label) {
   const options = mates.map((rows) => rawCycles(rows, quality, x));
   const y = options.reduce((a, b) => (a.yAxis.max >= b.yAxis.max ? a : b)).yAxis;
   const max = maximum(options.map((o) => o.xAxis.max));
+  const left = maximum(options.map((o) => o.grid.left));
+  const right = maximum(options.map((o) => o.grid.right));
   return options.map((option, i) => {
-    option.yAxis = y;
+    option.grid.left = left;
+    option.grid.right = right;
+    option.yAxis = paddedAxis(y, left);
     option.xAxis.max = max;
     const title = "R" + (i + 1);
     return { title, caption: [label + " · " + title], option };

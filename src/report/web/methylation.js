@@ -170,16 +170,28 @@ function retentionOption(histogram, rate, log = true, rateLabel) {
     };
     if (formatted !== "50%") {
       const { label, lineStyle } = marker(cutoff, formatted, true);
-      if (Math.abs(cutoff - 50) < 12 || cutoff > 80) {
-        const left = cutoff < 50 || cutoff > 80 ? label : series.markLine.label;
-        left.align = "right";
-        left.padding = [0, 6, 0, 0];
+      // Allow for a 240 px inner plot at print width and the marker padding.
+      const px = 240 / 100;
+      const gap = Math.abs(cutoff - 50) * px;
+      const width = textWidth(formatted);
+      const fixed = series.markLine.label;
+      const placeLeft = (target) => Object.assign(target, { align: "right", padding: [0, 6, 0, 0] });
+      if (cutoff < 50) {
+        if (gap < width + 14) {
+          if (cutoff * px >= width + 8) placeLeft(label);
+          else fixed.padding = [0, 0, 0, 6 + width + 14 - gap];
+        }
+      } else {
+        const left = (100 - cutoff) * px < width + 12;
+        if (left) placeLeft(label);
+        if (gap < textWidth("50%") + 14 + (left ? width : 0)) placeLeft(fixed);
       }
       series.markLine.data.push({ xAxis: cutoff, label, lineStyle });
     }
   }
   const option = plot({
     x: "Retention",
+    formatX: (v) => v + "%",
     max: 100,
     zoom: false,
     y,
@@ -195,8 +207,6 @@ function retentionOption(histogram, rate, log = true, rateLabel) {
       (histogram[i] ? percent(histogram[i], total, 4) : "0%"),
   });
   option.xAxis.interval = 20;
-  option.xAxis.axisLabel = labelsFor((v) => v + "%");
-  option.grid.right = 22;
   return option;
 }
 

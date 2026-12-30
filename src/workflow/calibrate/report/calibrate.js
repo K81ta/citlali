@@ -153,6 +153,17 @@ function lengthSummary(id) {
     .find((k) => (seen += known[k]) * 2 >= total);
   return { total, median: median ?? null };
 }
+function trimAxis(values, metric) {
+  const peak = niceStep(maximum(values.map(Math.abs)) || 1);
+  const bound = metric === 2 ? peak : Math.ceil(peak);
+  const y = axis("", bound, metric !== 2);
+  if (values.some((v) => v < 0)) {
+    y.min = -bound;
+    if (!values.some((v) => v > 0)) y.max = 0;
+    else if (metric === 2 || Number.isInteger(bound / 2)) y.interval = bound / 2;
+  }
+  return y;
+}
 function trimming() {
   const box = byId("effect");
   const controls = div(box, "controls");
@@ -238,17 +249,10 @@ function trimming() {
         metric ? [r.values[metric]] : names.map((n) => r.placement[n.toLowerCase()]),
       )
       .filter((v) => v !== null);
-    const bound = niceStep(maximum(values.map(Math.abs)) || 1);
+    const y = trimAxis(values, metric);
     show(() => {
       if (!values.length) return [];
       return groups.map((rows, j) => {
-        const y = axis("", bound);
-        if (values.some((v) => v < 0)) {
-          y.min = -bound;
-          if (!values.some((v) => v > 0)) y.max = 0;
-          else y.interval = bound / 2;
-        }
-        if (metric !== 2 && bound < 5) y.interval = 1;
         const series = metric
           ? [
               bars(

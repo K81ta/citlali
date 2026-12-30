@@ -32,19 +32,34 @@ try {
   chart.dispose();
 }
 
-const source = ["common", "charts", "report", "strands", "methylation"]
-  .map((name) => readFileSync(join(__dirname, name + ".js"), "utf8"))
-  .join("\n");
-const { axis, bars, plot, rawCycles, gcCurve, profiles, histogramStats, retentionOption, sum } =
-  runInNewContext(
-    source +
-      "\n({axis, bars, plot, rawCycles, gcCurve, profiles, histogramStats, retentionOption, sum})",
-    {
-      ResizeObserver: class {},
-      document: { getElementById: () => ({ textContent: "{}" }) },
-      getComputedStyle: () => ({ getPropertyValue: () => "" }),
-    },
-  );
+function factories(scripts, names) {
+  const source = ["common", "charts", ...scripts]
+    .map((name) => readFileSync(join(__dirname, name + ".js"), "utf8"))
+    .join("\n");
+  return runInNewContext(source + "\n({" + names + "})", {
+    ResizeObserver: class {},
+    document: { getElementById: () => ({ textContent: "{}" }) },
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+  });
+}
+const {
+  axis, bars, plot, rawCycles, rawPanels, gcCurve, profiles, histogramStats, retentionOption, sum,
+} = factories(
+  ["report", "strands", "methylation"],
+  "axis, bars, plot, rawCycles, rawPanels, gcCurve, profiles, histogramStats, retentionOption, sum",
+);
+const { trimAxis } = factories(["../../workflow/calibrate/report/calibrate"], "trimAxis");
+for (const metric of [0, 1, 3]) {
+  for (const values of [[8], [-8], [-5, 5], [11]]) {
+    const y = trimAxis(values, metric);
+    assert.equal(y.minInterval, 1);
+    assert.ok(Number.isInteger(y.min) && Number.isInteger(y.max));
+    assert.ok(y.interval === undefined || Number.isInteger(y.interval));
+  }
+}
+assert.equal(trimAxis([8], 2).interval, 1.6);
+assert.equal(trimAxis([-5, 5], 2).interval, 2.5);
+
 for (const q of [0, 42, 50, 53, 93]) {
   const option = rawCycles([{ raw_bases: 2, phred_sum: 2 * q }], true);
   assert.equal(option.series[0].data[0][1], q);
@@ -129,6 +144,26 @@ for (const labels of [large.yAxis.axisLabel, large.xAxis.axisLabel]) {
 }
 assert.ok(large.grid.left > counts(100).grid.left);
 assert.equal(large.yAxis.nameTextStyle.padding[3], -large.grid.left);
+const shared = axis("Count", undefined, true);
+const withScale = (n) => plot({ y: shared, series: [bars("Count", [[1, n]])] });
+const first = withScale(10);
+const second = withScale(10000000);
+assert.ok(first.grid.left < second.grid.left);
+assert.equal(shared.nameTextStyle.padding, undefined);
+assert.equal(first.yAxis.nameTextStyle.padding[3], -first.grid.left);
+assert.equal(second.yAxis.nameTextStyle.padding[3], -second.grid.left);
+
+const raw = [
+  [{ raw_bases: 4, bases: [1, 1, 1, 1, 0] }],
+  [{ raw_bases: 4, bases: [4, 0, 0, 0, 0] }],
+];
+const rawLeft = raw.map((rows) => rawCycles(rows, false).grid.left);
+assert.ok(rawLeft[0] < rawLeft[1]);
+for (const { option } of rawPanels(raw, false, "Cycle", "Bases")) {
+  assert.equal(option.grid.left, rawLeft[1]);
+  assert.equal(option.yAxis.nameTextStyle.padding[3], -rawLeft[1]);
+}
+
 const negative = plot({ y: { ...axis("", 0), min: -12000 }, small: true, series: [] });
 assert.equal(negative.yAxis.axisLabel.formatter(-12000), "−12,000");
 assert.ok(negative.grid.left > counts(100).grid.left);
@@ -170,6 +205,32 @@ for (const numerator of [499999, 500001]) {
   assert.equal(markLine.data[1].label.align, numerator < 500000 ? "right" : "left");
 }
 
+// Use the SVG renderer's transformed text bounds, including anchor and padding.
+function printLabels(chart, option) {
+  chart.setOption({ ...option, animation: false }, { notMerge: true });
+  const svg = chart.renderToSVGString();
+  const spans = chart.getZr().storage.getDisplayList().filter((item) => item.type === "tspan");
+  const labels = [...svg.matchAll(/<text [^>]*>([^<]*)<\/text>/g)].map((m) => m[1]);
+  assert.deepEqual(Array.from(spans, (span) => span.style.text), labels);
+  const boxes = [];
+  for (const span of spans) {
+    const box = span.getBoundingRect().clone();
+    box.applyTransform(span.transform);
+    const label = span.style.text;
+    const { x, y, width, height } = box;
+    assert.ok(x >= 0 && x + width <= chart.getWidth(), label + " clipped horizontally");
+    assert.ok(y >= 0 && y + height <= chart.getHeight(), label + " clipped vertically");
+    for (const other of boxes) {
+      assert.ok(
+        x >= other.right || x + width <= other.x || y >= other.bottom || y + height <= other.y,
+        label + " overlaps " + other.label,
+      );
+    }
+    boxes.push({ label, x, y, right: x + width, bottom: y + height });
+  }
+  return boxes;
+}
+
 // Check the bundled renderer's actual bar origin and tick selection at print height.
 const rendered = engine.init(null, null, { renderer: "svg", ssr: true, width: 340, height: 230 });
 try {
@@ -182,6 +243,29 @@ try {
   assert.equal(height(15), 0);
   assert.ok(height(11) >= 8);
   assert.ok(height(19) > height(11));
+
+  for (const cutoff of [37.125, 80.001, 50.0001, 15, 70, 95, 100, 24.1234567]) {
+    const rate = { numerator: Math.round(cutoff * 1e7), denominator: 1e9 };
+    const label = cutoff + "%";
+    for (const logarithmic of [true, false]) {
+      const option = retentionOption(hist, rate, logarithmic, label);
+      const boxes = printLabels(rendered, option);
+      const markers = boxes.filter((b) => b.y < option.grid.top && b.label.endsWith("%"));
+      assert.deepEqual(markers.map((b) => b.label).sort(), ["50%", label].sort());
+    }
+  }
+  for (const max of [10000, 1000000]) {
+    const option = plot({
+      x: "Depth (×)",
+      max,
+      y: axis("CpG cytosines", undefined, true),
+      series: [bars("CpG cytosines", [[1, 30], [2, 5], [max, 2]])],
+    });
+    // Keep the endpoint visible even when automatic tick thinning would hide it.
+    option.xAxis.interval = max / 4;
+    const boxes = printLabels(rendered, option);
+    assert.ok(boxes.some((b) => b.label === max.toLocaleString("en-US")));
+  }
 } finally {
   rendered.dispose();
 }
