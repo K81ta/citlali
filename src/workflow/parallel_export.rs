@@ -39,7 +39,8 @@ struct Context<'a> {
     worker_memory: MemoryBudget,
 }
 
-type Prepared<'a> = Box<(Part, Option<EvidenceBuilder<'a>>)>;
+type WorkerWork<'a> = (Part, Option<EvidenceBuilder<'a>>);
+type Prepared<'a> = Box<WorkerWork<'a>>;
 
 enum WorkerOutcome<'a> {
     Prepared(Prepared<'a>),
@@ -50,6 +51,22 @@ enum WorkerOutcome<'a> {
 enum Destination<'b, 'a> {
     Worker(Option<&'b mut EvidenceBuilder<'a>>),
     Caller(&'b mut ArtifactReader, &'b mut DownstreamConsumers<'a>),
+}
+
+impl Destination<'_, '_> {
+    fn credit(
+        &self,
+        memory: &MemoryBudget,
+    ) -> Result<(MemoryAccount, usize, usize), ArtifactError> {
+        // A queued box owns space for the optional builder even for BAM alone.
+        let (fixed, reserve) = match self {
+            Self::Worker(_) => (size_of::<WorkerWork>(), 0),
+            Self::Caller(..) => (0, memory.limit_bytes() / 2),
+        };
+        let mut credit = MemoryAccount::new(memory, reserve);
+        credit.ensure(fixed).map_err(ArtifactError::Resource)?;
+        Ok((credit, fixed, reserve))
+    }
 }
 
 struct Job<'a> {
@@ -77,19 +94,8 @@ impl<'a> Context<'a> {
         mut destination: Destination<'_, 'a>,
         memory: &MemoryBudget,
     ) -> Result<Part, ArtifactError> {
-        let reserve = match destination {
-            Destination::Worker(_) => 0,
-            Destination::Caller(..) => memory.limit_bytes() / 2,
-        };
-        let mut credit = MemoryAccount::new(memory, reserve);
+        let (mut credit, fixed, reserve) = destination.credit(memory)?;
         let mut read_qc = crate::report::ReadQc::default();
-        // Only worker parts move into a queued box. The caller uses its stack.
-        let fixed = if matches!(destination, Destination::Worker(_)) {
-            size_of::<Part>()
-        } else {
-            0
-        };
-        credit.ensure(fixed).map_err(ArtifactError::Resource)?;
         let mut scratch = crate::output::bam::BamProjectionScratch::default();
         let (mut states, mut held) = ([0; 2], None);
         let (mut records, mut rows_bytes) = (Vec::new(), 0);
@@ -339,6 +345,50 @@ pub(super) fn blocks<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_credit_includes_the_optional_builder_and_is_released_on_retry() {
+        use super::super::{
+            BismarkCoverageConfig, CanonicalReference, MolecularMethylationConsumer,
+        };
+        use crate::fragment_record::End3p;
+        use crate::runtime::external_sort::{ExternalSortConfig, SpillDiskTracker};
+
+        let temp = tempfile::tempdir().unwrap();
+        let fasta = temp.path().join("ref.fa");
+        let root = temp.path().join("ref");
+        std::fs::write(&fasta, ">c\nACGT\n").unwrap();
+        crate::reference::test_support::prepare_reference_base(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let memory = MemoryBudget::new(64 << 20).unwrap();
+        let spill = SpillDiskTracker::new();
+        let sort = ExternalSortConfig {
+            temp_root: temp.path().join("sort"),
+            run_budget_divisor: 8,
+            merge_fan_in: 8,
+        };
+        let mut consumer = MolecularMethylationConsumer::new(
+            &reference,
+            BismarkCoverageConfig::cpg(None),
+            Default::default(),
+            End3p::Read,
+            &sort,
+            &memory,
+            &spill,
+        )
+        .unwrap();
+        let bytes = size_of::<WorkerWork>();
+        let worker = MemoryBudget::new(bytes).unwrap();
+        for builder in [None, Some(consumer.builder())] {
+            let destination = Destination::Worker(builder);
+            let (credit, fixed, reserve) = destination.credit(&worker).unwrap();
+            assert_eq!((fixed, reserve), (bytes, 0));
+            assert_eq!(worker.snapshot().current_bytes, bytes);
+            assert!(destination.credit(&worker).is_err());
+            drop(credit);
+            assert_eq!(worker.snapshot().current_bytes, 0);
+        }
+    }
 
     #[test]
     fn one_thread_or_little_memory_starts_no_workers() {

@@ -618,7 +618,7 @@ pub(crate) struct EvidenceBuilder<'a> {
     all_sites: bool,
     pat: bool,
     length_bins: bool,
-    metrics: MolecularMethylationMetrics,
+    confidence_rejected_fragments: u64,
     mbias: Option<MbiasAccumulator>,
     weights: Vec<WeightedSite>,
     weights_credit: MemoryAccount,
@@ -718,7 +718,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
                 all_sites,
                 pat: pat.is_some(),
                 length_bins: length_cpg.is_some(),
-                metrics: MolecularMethylationMetrics::default(),
+                confidence_rejected_fragments: 0,
                 mbias,
                 weights: Vec::new(),
                 weights_credit: MemoryAccount::new(memory, 0),
@@ -770,7 +770,7 @@ impl EvidenceBuilder<'_> {
     pub(crate) fn fork_with_reserve(&self, memory: &MemoryBudget, reserve: usize) -> Self {
         let mbias = self.mbias.as_ref();
         Self {
-            metrics: MolecularMethylationMetrics::default(),
+            confidence_rejected_fragments: 0,
             mbias: mbias.map(|_| MbiasAccumulator::new(memory, reserve)),
             weights: Vec::new(),
             weights_credit: MemoryAccount::new(memory, reserve),
@@ -780,8 +780,7 @@ impl EvidenceBuilder<'_> {
 
     /// Adds the counts of a fork.
     pub(crate) fn join(&mut self, fork: Self) -> Result<(), String> {
-        let (total, counts) = (&mut self.metrics, fork.metrics);
-        total.confidence_rejected_fragments += counts.confidence_rejected_fragments;
+        self.confidence_rejected_fragments += fork.confidence_rejected_fragments;
         match (&mut self.mbias, fork.mbias) {
             (Some(total), Some(counts)) => total.append(counts).map_err(|e| e.to_string()),
             _ => Ok(()),
@@ -936,7 +935,7 @@ impl EvidenceBuilder<'_> {
         #[cfg(feature = "diagnostics")]
         acceptance.finish(record.ordinal);
         if !confidence_eligible {
-            self.metrics.confidence_rejected_fragments += 1;
+            self.confidence_rejected_fragments += 1;
         }
         // Reduction can only decrease the number of calls in any u32 counter.
         u32::try_from(weights.len()).map_err(|_| {
@@ -1145,7 +1144,10 @@ impl<'a> MolecularMethylationConsumer<'a> {
             CpgCoverage::new(reference_cpgs, covered_cpgs)
         };
         let coverage_stats = writer.finish().map_err(|error| error.to_string())?;
-        let mut metrics = self.builder.metrics;
+        let mut metrics = MolecularMethylationMetrics {
+            confidence_rejected_fragments: self.builder.confidence_rejected_fragments,
+            ..Default::default()
+        };
         if let Some(report) = self.length_cpg {
             let path = coverage
                 .fragment_length_methylation_path
