@@ -1,0 +1,544 @@
+//! Complete cheap posting runs, then query the unresolved mate at a
+//! fixed batch of physical anchor positions. Window lookups never advance
+//! the cursors that certify exhaustive coverage.
+use super::*;
+use crate::search::meth::TagRun;
+use std::collections::BTreeMap;
+
+// Inverse of the worst-case midpoint recurrence. Entry p is the shortest
+// posting list on which the tree can reserve at least p comparisons.
+// Split p between children by min-plus convolution, then merge the jumps
+// of the parent's bit length. Only costs through the first excess matter.
+struct Reservation {
+    rows: BTreeMap<usize, Vec<usize>>,
+    budget: usize,
+    longest: usize,
+}
+
+impl Reservation {
+    fn new(budget: usize, longest: usize) -> Self {
+        Self {
+            rows: BTreeMap::from([(0, vec![0])]),
+            budget,
+            longest,
+        }
+    }
+    fn reserve(&mut self, a: usize, m: usize) -> usize {
+        if !self.rows.contains_key(&a) {
+            let (left, right) = (a / 2, (a - 1) / 2);
+            self.reserve(left, m);
+            self.reserve(right, m);
+            let (l, r) = (&self.rows[&left], &self.rows[&right]);
+            let mut children = vec![usize::MAX; (l.len() + r.len() - 1).min(self.budget + 2)];
+            for (i, &x) in l.iter().take(children.len()).enumerate() {
+                for (v, &y) in children[i..].iter_mut().zip(r) {
+                    *v = (*v).min(x.saturating_add(y));
+                }
+            }
+            children.retain(|&n| n <= self.longest);
+            children.extend(
+                (0..usize::BITS)
+                    .map(|shift| 1usize << shift)
+                    .take_while(|&n| n <= self.longest),
+            );
+            children.sort_unstable();
+            children.truncate(self.budget + 2);
+            self.rows.insert(a, children);
+        }
+        self.rows[&a].partition_point(|&x| x <= m) - 1
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Anchor {
+    id: usize,
+    start: i64,
+    len: i64,
+    score: i32,
+    arm: Arm,
+}
+
+impl Anchor {
+    fn window(self, right: bool, n: i64, gap: u64, displacement: i64) -> Range<i128> {
+        let begin = i128::from(self.start);
+        let end = begin + i128::from(self.len);
+        let mut lo = begin - i128::from(n) + 1;
+        let mut hi = end;
+        if right {
+            hi += i128::from(gap) + 1;
+        } else {
+            lo -= i128::from(gap) + 1;
+        }
+        lo - i128::from(displacement)..hi + i128::from(displacement)
+    }
+
+    fn postings(
+        self,
+        ctx: MapperRunContext<'_>,
+        right: bool,
+        n: i64,
+        gap: u64,
+        k: usize,
+    ) -> Range<u64> {
+        let c = &ctx.reference.contigs()[self.id];
+        let shift = (2 * banded_sw::W + 4) as i64 + n + self.len;
+        let w = self.window(right, n, gap, shift);
+        let raw =
+            |x: i128| c.base_offset + (x + k as i128).clamp(0, i128::from(c.base_length)) as u64;
+        raw(w.start)..raw(w.end)
+    }
+}
+
+fn anchors(q: &Query, ctx: MapperRunContext<'_>) -> Vec<Anchor> {
+    let contigs = ctx.reference.contigs();
+    let mut out = Vec::new();
+    for a in &q.arms {
+        for c in &a.candidates {
+            let x = c.projected_start;
+            let Some(id) = contigs
+                .partition_point(|c| c.base_offset as i64 <= x)
+                .checked_sub(1)
+            else {
+                continue;
+            };
+            let score = if ctx.mode == AnalysisMode::Meth {
+                let Outcome::Complete(ev) = a.read.verify(ctx.reference, x, u32::MAX) else {
+                    continue;
+                };
+                residual::neutral_score(&a.read, x, &ev, ctx.reference)
+            } else if c.state == State::Scored {
+                q.perfect() + c.score
+            } else {
+                continue;
+            };
+            if score >= 24 {
+                out.push(Anchor {
+                    id,
+                    start: x - contigs[id].base_offset as i64,
+                    len: q.raw.len() as i64,
+                    score,
+                    arm: a.read.arm,
+                });
+            }
+        }
+    }
+    out.sort_unstable_by_key(|h| {
+        let c = &contigs[h.id];
+        (
+            Reverse(h.score),
+            c.m5,
+            h.start,
+            h.arm.orientation as u8,
+            h.arm.chemistry as u8,
+            &c.name,
+            c.base_length,
+        )
+    });
+    out
+}
+
+fn selected(s: &Search) -> Vec<Run> {
+    let disjoint = |i: usize, j: usize| {
+        let (a, b) = (s.keys[i], s.keys[j]);
+        a.start() > b.dependency_end() || b.start() > a.dependency_end()
+    };
+    for (i, first) in s.runs.iter().enumerate() {
+        if let Some(next) = s.runs[i + 1..].iter().find(|k| disjoint(first.0, k.0)) {
+            return vec![first.clone(), next.clone()];
+        }
+    }
+    s.runs.iter().take(2).cloned().collect()
+}
+
+fn batch_size(runs: &[Run], budget: usize, count: usize) -> (usize, usize) {
+    if count == 0 {
+        return (0, 0);
+    }
+    let mut table = Reservation::new(budget, runs.iter().map(|(_, r)| r.len()).max().unwrap());
+    let mut cost = |a| {
+        runs.iter()
+            .map(|(_, r)| table.reserve(a, r.len()) + a)
+            .sum::<usize>()
+    };
+    let mut lo = 0;
+    let mut hi = count.min(budget / runs.len()) + 1;
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if cost(mid) <= budget {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (lo, cost(lo))
+}
+
+fn collect(s: &mut Search, ctx: MapperRunContext<'_>, mut starts: Vec<i64>) {
+    starts.sort_unstable();
+    starts.dedup();
+    let mut known: Vec<_> = s
+        .candidates
+        .iter()
+        .filter(|c| c.state != State::Pruned)
+        .map(|c| c.projected_start)
+        .collect();
+    known.sort_unstable();
+    s.candidates
+        .retain(|c| c.state != State::Pruned || starts.binary_search(&c.projected_start).is_err());
+    let mut best = s.loss();
+    for start in starts {
+        if known.binary_search(&start).is_ok() {
+            continue;
+        }
+        let (score, state) = match s.read.verify(ctx.reference, start, u32::MAX) {
+            Outcome::Complete(_) if ctx.mode == AnalysisMode::Meth => (0, State::Pending),
+            Outcome::Complete(ev) => {
+                let loss = ev.cost as i32;
+                if best.is_none_or(|b| b > loss) {
+                    s.decision.residual = loss != 0;
+                    s.decision.winner = Some((start, ev));
+                    best = Some(loss);
+                }
+                (-loss, State::Scored)
+            }
+            Outcome::OutsideContig => (0, State::OutsideContig),
+            Outcome::OverLimit => unreachable!(),
+        };
+        s.candidates.push(Candidate {
+            projected_start: start,
+            arm: s.read.arm,
+            score,
+            trim: 0,
+            state,
+        });
+    }
+}
+
+fn full(s: &mut Search, ctx: MapperRunContext<'_>, share: usize) -> SearchResult<()> {
+    s.price(ctx, true);
+    let index = search_index(ctx, s.read.arm);
+    let mut starts = Vec::new();
+    for (i, run) in &s.runs {
+        if run.len() > share.saturating_sub(s.continued) {
+            break;
+        }
+        let k = s.keys[*i].start();
+        // A whole diagonal, even when fully examined, does not certify
+        // the short arm of an independently placed junction.
+        if !run.is_empty() {
+            s.split_pruned |= 1 << *i;
+        }
+        for pos in run.clone() {
+            starts.push(index.projected_at(pos, k)?);
+        }
+        s.continued += run.len();
+        s.keys[*i].status = if run.is_empty() {
+            Status::BrokenZeroHits
+        } else {
+            Status::ExaminedComplete
+        };
+    }
+    s.runs
+        .retain(|(i, _)| s.keys[*i].status == Status::CappedRepeat);
+    collect(s, ctx, starts);
+    s.decision.certificate.certified = false;
+    s.decision.capped = !s.runs.is_empty();
+    s.decision.repeat_count = s.runs.first().map_or(0, |(_, r)| r.len());
+    s.decision.rescue.uncertain = s.decision.capped;
+    s.decision.rescue.exhausted = s.decision.capped;
+    s.update_representative_loss(ctx);
+    Ok(())
+}
+
+fn query_mate(
+    s: &mut Search,
+    ctx: MapperRunContext<'_>,
+    gap: u64,
+    first: bool,
+    anchors: &[Anchor],
+    share: usize,
+) -> SearchResult<()> {
+    let index = search_index(ctx, s.read.arm);
+    let arm = s.read.arm;
+    let right = first == (arm.orientation == GenomicOrientation::Reverse);
+    let runs = selected(s);
+    let probes = config().probe_budget;
+    let budget = probes + share.saturating_sub(s.continued);
+    let mut starts = Vec::new();
+    let n = s.read.bases().len() as i64;
+    let mut own = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for &a in anchors {
+        if a.arm.orientation == arm.orientation
+            && (ctx.mode == AnalysisMode::Meth || arm == a.arm)
+            && seen.insert((a.id, a.start))
+        {
+            own.push(a);
+        }
+    }
+    let (count, reserved) = batch_size(&runs, budget, own.len());
+    let mut remaining = budget - reserved;
+    if count != 0 {
+        let mut windows = Vec::new();
+        for (j, (i, r)) in runs.iter().enumerate() {
+            let k = s.keys[*i].start();
+            let mut lower = Vec::new();
+            for (rank, a) in own[..count].iter().enumerate() {
+                let w = a.postings(ctx, right, n, gap, k);
+                lower.push((w.start, rank, 0));
+                windows.push((rank, j, w.end, k, r.end));
+            }
+            lower.sort_unstable();
+            index.batch_lower_bounds(r.clone(), &mut lower);
+            for (_, rank, at) in lower {
+                windows[j * count + rank].4 = at;
+            }
+        }
+        windows.sort_unstable();
+        for (_, j, end, k, mut pos) in windows {
+            // The initial read is already reserved, including at the sentinel.
+            loop {
+                if pos == runs[j].1.end {
+                    break;
+                }
+                let x = index.coord_at(pos);
+                if x >= end {
+                    break;
+                }
+                starts.push(x as i64 - k as i64);
+                if remaining == 0 {
+                    break;
+                }
+                remaining -= 1;
+                pos += 1;
+            }
+        }
+    } else if s.candidates.is_empty() && remaining != 0 {
+        // Both ends can lack an anchor. Bound the old intersection and
+        // reserve a single representative even if it comes back empty.
+        let run = |i: usize| TagRun {
+            range: runs[i].1.clone(),
+            read_offset: s.keys[runs[i].0].start(),
+        };
+        if runs.len() > 1 {
+            index.intersect_tag_runs(
+                run(0),
+                run(1),
+                remaining - 1,
+                config().candidate_cap,
+                |x| starts.push(x),
+            )?;
+            s.decision.intersected = true;
+        }
+        if starts.is_empty() {
+            starts.push(index.projected_at(runs[0].1.start, s.keys[runs[0].0].start())?);
+        }
+        remaining = 0;
+    }
+    let charged = budget - remaining;
+    s.continued += charged.saturating_sub(probes);
+    debug_assert!(s.continued <= share);
+    #[cfg(feature = "diagnostics")]
+    {
+        s.decision.words[2] += s.continued + charged.min(probes);
+    }
+    collect(s, ctx, starts);
+    Ok(())
+}
+
+pub(in super::super) fn coordinate(
+    [a, b]: [&mut Query; 2],
+    ctx: MapperRunContext<'_>,
+    gap: u64,
+) -> SearchResult<()> {
+    if a.coordinated || b.coordinated {
+        return Ok(());
+    }
+    let active = |s: &Search| s.decision.capped && !s.decision.overflow && !s.runs.is_empty();
+    let arms = a.arms.iter().chain(&b.arms).filter(|s| active(s)).count();
+    if arms == 0 {
+        return Ok(());
+    }
+    let share = if ctx.mode == AnalysisMode::Meth {
+        arm_budget()
+    } else {
+        continuation_budget() / arms
+    };
+    for s in a.arms.iter_mut().chain(&mut b.arms) {
+        if active(s) {
+            full(s, ctx, share)?;
+        }
+    }
+    // Freeze both sets before spending either direction's private credit.
+    let [left, right] = [&*a, &*b].map(|q| anchors(q, ctx));
+    for (side, first, other) in [(a, true, right), (b, false, left)] {
+        for s in &mut side.arms {
+            if active(s) {
+                query_mate(s, ctx, gap, first, &other, share)?;
+            }
+        }
+        side.coordinated = true;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reservation_matches_full_split_recurrence() {
+        let mut table = Reservation::new(4096, 2135);
+        let mut rows = vec![vec![0; 61]; 20];
+        for a in 1..20 {
+            for m in 1..=60usize {
+                rows[a][m] = m.ilog2() as usize
+                    + 1
+                    + (0..=m)
+                        .map(|i| rows[a / 2][i] + rows[(a - 1) / 2][m - i])
+                        .max()
+                        .unwrap();
+                assert_eq!(table.reserve(a, m), rows[a][m]);
+            }
+        }
+        assert_eq!([2103, 2135].map(|m| table.reserve(56, m)), [456, 457]);
+        assert_eq!([2103, 2135].map(|m| table.reserve(285, m)), [1678, 1682]);
+    }
+
+    #[test]
+    fn both_directions_include_overlap_and_allow_signed_starts() {
+        let a = Anchor {
+            id: 1,
+            start: 4,
+            len: 100,
+            score: 200,
+            arm: Arm {
+                orientation: GenomicOrientation::Forward,
+                chemistry: ChemistryComparison::C2T,
+            },
+        };
+        assert_eq!(a.window(true, 90, 500, 0), -85..605);
+        assert_eq!(a.window(false, 90, 500, 0), -586..104);
+        for x in -700..700i64 {
+            let b = Anchor {
+                start: x,
+                len: 90,
+                ..a
+            };
+            assert_eq!(
+                a.window(true, 90, 500, 0).contains(&i128::from(x)),
+                b.window(false, 100, 500, 0).contains(&4)
+            );
+        }
+    }
+
+    #[test]
+    fn mate_windows_recover_late_copies_without_certifying_unread_runs() {
+        use super::super::super::tests::{pair, TEMPLATE};
+        use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
+        use crate::search::{SearchIndex, SearchSpace};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("index");
+        let fasta = dir.path().join("ref.fa");
+        let mut genome = b">repeat\n".to_vec();
+        genome.extend(TEMPLATE[..75].repeat(1600));
+        genome.extend(b"\n>origin\n");
+        genome.extend(TEMPLATE);
+        genome.push(b'\n');
+        std::fs::write(&fasta, genome).unwrap();
+        crate::reference::prepare_reference(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let indexes = SearchSpace::ALL.map(|s| SearchIndex::open(&root, s, &reference).unwrap());
+        let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+        let ctx = MapperRunContext {
+            reference: &reference,
+            index: &indexes,
+            mode: AnalysisMode::Meth,
+            interpreter,
+        };
+        let mut expected = None;
+        let offset = reference.contigs()[1].base_offset;
+        for converted in [false, true] {
+            let mut read = TEMPLATE.to_vec();
+            if converted {
+                for b in &mut read {
+                    if *b == b'C' {
+                        *b = b'T';
+                    }
+                }
+            }
+            let batch = pair(&read, 75, &[]);
+            let raw = batch.fragment(0).unwrap();
+            let mut job = Job::new(raw, interpreter.interpret_meth(raw));
+            let mut pipeline = Pipeline::default();
+            pipeline
+                .search(std::slice::from_mut(&mut job), ctx)
+                .unwrap();
+            let [left, right] = job.parts.as_mut_slice() else {
+                panic!()
+            };
+            let arm = Arm {
+                orientation: GenomicOrientation::Forward,
+                chemistry: ChemistryComparison::C2T,
+            };
+            let search = left.arms.iter().find(|s| s.read.arm == arm).unwrap();
+            assert!(search.candidates.is_empty());
+            let a = Anchor {
+                id: 1,
+                start: 85,
+                len: 75,
+                score: 150,
+                arm,
+            };
+            assert!(a.postings(ctx, false, 75, 500, 17).contains(&(offset + 14)));
+            coordinate([left, right], ctx, 500).unwrap();
+            let s = left.arms.iter().find(|s| s.read.arm == arm).unwrap();
+            assert!(
+                s.decision.capped && s.decision.rescue.uncertain && s.decision.rescue.exhausted
+            );
+            assert_eq!(selected(s).len(), 2);
+            assert!(s
+                .candidates
+                .iter()
+                .any(|c| c.projected_start == offset as i64));
+            assert!(s.continued <= arm_budget());
+            let actual = (s.continued, s.candidates.clone());
+            assert_eq!(expected.get_or_insert_with(|| actual.clone()), &actual);
+            assert!(pipeline
+                .place(left, ctx, &mut Events::default())
+                .unwrap()
+                .unseen
+                .is_some());
+        }
+    }
+
+    #[test]
+    fn a_batch_reserves_the_first_probe_on_both_strands() {
+        let runs = [(0, 0..2103), (1, 0..2135)];
+        assert_eq!(batch_size(&runs, 1025, 56), (56, 1025));
+        assert!(batch_size(&runs, 1024, 56).0 < 56);
+        for (first, orientation) in [
+            (true, GenomicOrientation::Forward),
+            (false, GenomicOrientation::Reverse),
+        ] {
+            let a = Anchor {
+                id: 1,
+                start: 85,
+                len: 75,
+                score: 150,
+                arm: Arm {
+                    orientation,
+                    chemistry: ChemistryComparison::C2T,
+                },
+            };
+            assert_eq!(
+                a.window(
+                    first == (orientation == GenomicOrientation::Reverse),
+                    75,
+                    500,
+                    0
+                ),
+                -490..160
+            );
+        }
+    }
+}

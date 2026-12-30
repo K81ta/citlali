@@ -193,6 +193,7 @@ struct Query {
     screened: Option<i32>,
     alternate: Option<Candidate>,
     separated: bool,
+    coordinated: bool,
     // Spend the display allowance once per query, even after continuation.
     affine: std::cell::RefCell<Vec<(usize, i64, Option<Hit>)>>,
     #[cfg(feature = "diagnostics")]
@@ -331,6 +332,7 @@ impl Query {
     }
     fn ordered_read(&self, arm: Arm, neutral: bool) -> Prepared {
         let mut read = self.prepare(arm);
+        read.defer_repeats = self.separated;
         if let Some(joint) = &self.joint {
             let mut costs = [0; MAX_BASES];
             for (extra, &q) in costs.iter_mut().zip(&self.phred) {
@@ -2596,6 +2598,7 @@ impl Pipeline {
             }
             return Ok(paths.finish(a));
         };
+        postings::coordinate([q1, q2], ctx, gap)?;
         // When both reads span the entire insert, pairing different copies
         // cannot explain a conflicting base as two independent observations.
         // Keep such pairs as discordant alternatives to the shared path.

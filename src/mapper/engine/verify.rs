@@ -16,6 +16,7 @@ struct Word {
 #[derive(Clone)]
 pub(crate) struct Prepared {
     pub(crate) arm: Arm,
+    pub(super) defer_repeats: bool,
     pub(super) priority: Option<[u8; MAX_BASES]>,
     len: usize,
     bases: [u8; MAX_BASES],
@@ -166,6 +167,7 @@ impl Prepared {
         assert!((1..=MAX_BASES).contains(&len) && len == phred.len());
         let mut prepared = Self {
             arm,
+            defer_repeats: false,
             priority: None,
             len,
             bases: [0; MAX_BASES],

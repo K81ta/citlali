@@ -1304,6 +1304,34 @@ impl MethIndex {
         project_start(self.coord_at(index), offset)
     }
 
+    /// Resolve sorted window starts by recursively partitioning the posting
+    /// list. Each insertion point belongs to the original, uncut run.
+    pub(crate) fn batch_lower_bounds(
+        &self,
+        range: Range<usize>,
+        starts: &mut [(u64, usize, usize)],
+    ) {
+        let Some((mid, left, right)) = starts
+            .split_at_mut_checked(starts.len() / 2)
+            .and_then(|(left, rest)| rest.split_first_mut().map(|(m, r)| (m, left, r)))
+        else {
+            return;
+        };
+        let mut lo = range.start;
+        let mut hi = range.end;
+        while lo < hi {
+            let i = lo + (hi - lo) / 2;
+            if self.coord_at(i) < mid.0 {
+                lo = i + 1;
+            } else {
+                hi = i;
+            }
+        }
+        mid.2 = lo;
+        self.batch_lower_bounds(range.start..lo, left);
+        self.batch_lower_bounds(lo..range.end, right);
+    }
+
     pub(crate) fn iter_coords(&self, range: Range<usize>) -> impl Iterator<Item = u64> + '_ {
         range.map(|i| self.coord_at(i))
     }

@@ -424,7 +424,7 @@ pub(super) enum Refinement {
 impl Query {
     pub(super) fn continuation(&mut self, ctx: MapperRunContext<'_>) -> Continuation {
         let mut plan = Continuation::default();
-        if !self.arms.iter().any(Search::needs_work) {
+        if self.coordinated || !self.arms.iter().any(Search::needs_work) {
             return plan;
         }
         // Non-directional arms have separate budgets and incumbents.
@@ -527,6 +527,9 @@ impl Query {
     ) -> SearchResult<Refinement> {
         let mut change = Refinement::Unchanged;
         let keyless = self.keyless_orientation();
+        if self.coordinated {
+            return Ok(change);
+        }
         for i in 0..self.arms.len() {
             let a = &self.arms[i];
             if !a.decision.capped || a.decision.overflow {
@@ -626,3 +629,6 @@ fn dna_refinement_keeps_raw_quality_for_unknown_bases() {
         );
     }
 }
+
+mod windows;
+pub(super) use windows::coordinate;

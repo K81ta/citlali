@@ -202,12 +202,16 @@ impl Slot {
                     h.finished_keys = true;
                     // Decide already finishes a complete arm at its last key.
                     debug_assert!(!h.complete);
-                    h.rescue = self.repeats.rescue(
-                        index,
-                        config.probe_budget,
-                        config.candidate_cap,
-                        add,
-                    )?;
+                    // A separated mate can bound these runs once both
+                    // searches are visible. Preserve its entire probe budget.
+                    if !query.defer_repeats {
+                        h.rescue = self.repeats.rescue(
+                            index,
+                            config.probe_budget,
+                            config.candidate_cap,
+                            add,
+                        )?;
+                    }
                     Stage::Verify
                 }
             }
