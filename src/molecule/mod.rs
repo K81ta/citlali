@@ -299,6 +299,12 @@ impl<'a> MoleculeConsumer<'a> {
         if let Some(meth) = meth.as_deref_mut() {
             meth.set_eligible_fragments(self.eligible_fragments)?;
         }
+        // Methylation accumulates counts and sorted output while we drain.
+        let headroom = if meth.is_some() {
+            sorter.run_share_bytes()
+        } else {
+            0
+        };
         let mut group_ordinal = 0_u64;
         let mut pending = None::<PendingGroup>;
         // Only the current group's key must survive past a merge callback.
@@ -373,7 +379,9 @@ impl<'a> MoleculeConsumer<'a> {
             Ok::<(), String>(())
         };
         sorter
-            .finish_borrowed(|key, tie, payload| consume(Some((key, tie, payload))))
+            .finish_borrowed_with_headroom(headroom, |key, tie, payload| {
+                consume(Some((key, tie, payload)))
+            })
             .map_err(|error| error.to_string())?;
         consume(None)?;
         // Every group contains at least one eligible fragment.
