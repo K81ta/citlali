@@ -72,6 +72,7 @@ pub struct OutputRequest {
     pub ignore_3p: Option<crate::fragment_record::EndLengthArg>,
     pub end_3p: Option<crate::fragment_record::End3p>,
     pub mbias_report: bool,
+    pub non_conversion_filter: Option<super::NonConversionFilter>,
     pub grouping_override: Option<MoleculeGroupingPolicy>,
 }
 
@@ -88,16 +89,19 @@ impl OutputRequest {
                     .to_owned(),
             );
         }
-        if let Some(outputs) = self.emit {
-            if dna && outputs.has_methylation() {
-                return Err("only bam can be written for a DNA library".to_owned());
+        let outputs = self.emit.unwrap_or_else(|| {
+            let mut outputs = Outputs::default();
+            outputs.insert(OutputKind::Bam);
+            if !dna {
+                outputs.insert(OutputKind::Coverage);
             }
-            return Ok(outputs);
+            outputs
+        });
+        if self.non_conversion_filter.is_some() && (dna || !outputs.has_methylation()) {
+            return Err("--filter-non-conversion requires a methylation library and at least one methylation output".into());
         }
-        let mut outputs = Outputs::default();
-        outputs.insert(OutputKind::Bam);
-        if !dna {
-            outputs.insert(OutputKind::Coverage);
+        if dna && outputs.has_methylation() {
+            return Err("only bam can be written for a DNA library".to_owned());
         }
         Ok(outputs)
     }
@@ -635,6 +639,16 @@ pub fn execute_export(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filtering_requires_a_methylation_product_even_for_empty_library_requests() {
+        let outputs = OutputRequest {
+            emit: Some(Outputs::default()),
+            non_conversion_filter: Some(Default::default()),
+            ..Default::default()
+        };
+        assert!(outputs.resolve(AnalysisMode::Meth).is_err());
+    }
 
     #[test]
     fn concurrent_index_open_preserves_conversion_order_and_errors() {
