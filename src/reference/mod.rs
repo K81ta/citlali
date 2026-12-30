@@ -9,7 +9,7 @@ mod resource;
 mod runtime;
 
 pub(crate) use cpg_rank::RANK_BLOCK;
-pub(crate) use packing::{base_code, occupied, packed_base_at};
+pub(crate) use packing::{base_code, occupied, packed_base_at, BASE_PAIRS};
 
 pub use contigs::ContigRecord;
 pub use contract::{load_manifest, Manifest, ARTIFACT_FORMAT_VERSION};

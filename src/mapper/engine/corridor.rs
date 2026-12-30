@@ -136,6 +136,20 @@ impl Corridor {
         window: Range<u64>,
         chemistry: ChemistryComparison,
     ) -> bool {
+        // Translate packed pairs directly into the alignment alphabet.
+        const fn table(chemistry: ChemistryComparison) -> [[u8; 2]; 256] {
+            let mut pairs = crate::reference::BASE_PAIRS;
+            let mut i = 0;
+            while i < 512 {
+                let base = &mut pairs[i / 2][i % 2];
+                if *base != 0 {
+                    *base = convert(*base, chemistry);
+                }
+                i += 1;
+            }
+            pairs
+        }
+        use ChemistryComparison::*;
         self.converted.clear();
         let start = window.start - reference.contigs()[id].base_offset;
         reference
@@ -144,7 +158,11 @@ impl Corridor {
                 start,
                 window.end - window.start,
                 &mut self.converted,
-                |b| convert(b, chemistry),
+                match chemistry {
+                    Dna => &const { table(Dna) },
+                    G2A => &const { table(G2A) },
+                    C2T => &const { table(C2T) },
+                },
             )
             .is_ok()
     }

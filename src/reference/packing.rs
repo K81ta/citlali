@@ -130,7 +130,7 @@ pub(super) fn reserved_base_code() -> ReferenceError {
 }
 
 /// The two bases of every packed byte. The reserved code decodes to zero.
-pub(super) static BASE_PAIRS: [[u8; 2]; 256] = {
+pub(crate) const BASE_PAIRS: [[u8; 2]; 256] = {
     let bases = b"\0ACMGRSVTWYHKDBN";
     let mut pairs = [[0; 2]; 256];
     let mut pair = 0;

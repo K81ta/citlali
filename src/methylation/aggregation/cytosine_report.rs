@@ -76,7 +76,7 @@ impl<'a> Trinucleotides<'a> {
                 self.start,
                 end.saturating_sub(self.start),
                 &mut self.bases,
-                std::convert::identity,
+                &crate::reference::BASE_PAIRS,
             )
             .map_err(|error| error.to_string())?;
         self.contig = Some(contig);
@@ -276,7 +276,7 @@ impl<'a> CpgReportWriter<'a> {
                         self.start,
                         stop - self.start,
                         &mut self.bases,
-                        |base| base,
+                        &crate::reference::BASE_PAIRS,
                     )
                     .map_err(|error| error.to_string())?;
             }

@@ -26,8 +26,8 @@ const _: () = assert!(MAX_BASES * MATCH as usize <= i16::MAX as usize);
 /// One-based alphabet digits. Zero denotes padding. Ambiguous query and
 /// reference bases must mismatch even when both are ambiguous.
 #[inline]
-pub(super) fn convert(b: u8, chemistry: ChemistryComparison) -> u8 {
-    if chemistry == ChemistryComparison::Dna {
+pub(super) const fn convert(b: u8, chemistry: ChemistryComparison) -> u8 {
+    if matches!(chemistry, ChemistryComparison::Dna) {
         return match b {
             b'A' => 1,
             b'C' => 2,
