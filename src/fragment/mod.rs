@@ -145,14 +145,6 @@ impl FragmentInterpretation {
         self
     }
 
-    pub(crate) fn without_provisional_length(self) -> Self {
-        debug_assert!(matches!(self.extent, FragmentExtent::Reference(_)));
-        Self {
-            extent: FragmentExtent::Open,
-            ..self
-        }
-    }
-
     pub(crate) fn length(self) -> Option<usize> {
         self.extent.length()
     }
