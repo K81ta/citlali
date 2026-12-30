@@ -50,6 +50,16 @@ pub(crate) struct Hypothesis {
 }
 
 impl Hypothesis {
+    pub(super) fn path_bytes(&self) -> usize {
+        use crate::runtime::memory::vec_bytes;
+        vec_bytes(&self.sources)
+            + self
+                .sources
+                .iter()
+                .map(|s| vec_bytes(&s.intervals))
+                .sum::<usize>()
+    }
+
     // The interval partition can depend on a breakpoint guard. Walk both
     // partitions together so a less cautious nomination never restores a
     // column withheld by another one.
@@ -633,7 +643,7 @@ impl Origin {
         let mut end = start;
         let mut insert = None;
         let mut intercepts = [None; 2];
-        let mut spans = [u64::MAX..0, u64::MAX..0];
+        let mut spans = [0..0, 0..0];
         let mut counts = [0; 2];
         for r in &s.intervals {
             if !r.is_certain() || r.reference_start != end || r.read_start == [None; 2] {
@@ -662,7 +672,11 @@ impl Origin {
                     return None;
                 }
                 let cycles = r.read_range(role, reverse)?;
-                spans[m].start = spans[m].start.min(cycles.start);
+                spans[m].start = if counts[m] == 0 {
+                    cycles.start
+                } else {
+                    spans[m].start.min(cycles.start)
+                };
                 spans[m].end = spans[m].end.max(cycles.end);
                 counts[m] += u64::from(r.length);
             }
@@ -996,7 +1010,7 @@ mod tests {
             assert!(!record.sources[0].accepts(179));
             assert_eq!(
                 record.sources[0].acceptance,
-                Some(BaseAcceptance::Shared(vec![104..179]))
+                Some(BaseAcceptance::Shared(std::iter::once(104..179).collect()))
             );
             if let Some(earlier) = &expected {
                 assert_eq!(earlier, &record.sources);

@@ -330,11 +330,27 @@ fn split_possible(end: usize, penalty: i32, top: i32) -> bool {
     2 * end as i32 - penalty >= top.saturating_sub(MARGIN)
 }
 
+fn limit() -> usize {
+    crate::mapper::policy::scaled(256, 4)
+}
+
+pub(super) fn workspace_bytes(diagonals: usize, length: usize) -> usize {
+    // A split partitions one query into at most three disjoint pieces.
+    // A single affine trace has at most two operations per cycle plus
+    // the band width. Its clone holds exactly the operation count.
+    diagonals * size_of::<Profile>()
+        + limit()
+            * (2 * size_of::<Resolution>()
+                + 3 * size_of::<(Arm, Hit)>()
+                + (2 * length + 2 * super::banded_sw::W) * size_of::<AlignedOp>())
+}
+
 pub(crate) fn resolve(
     reference: &CanonicalReference,
     mode: AnalysisMode,
     arms: &[Diagonal<'_>],
     discordant: bool,
+    blocked: &mut bool,
 ) -> Vec<Resolution> {
     let Some(lead) = arms.iter().min_by_key(|d| d.evidence.cost) else {
         return Vec::new();
@@ -355,7 +371,7 @@ pub(crate) fn resolve(
         .iter()
         .map(|d| Profile::new(d, mode, reference))
         .collect();
-    resolve_profiles(reference, mode, arms, &profiles, n)
+    resolve_profiles(reference, mode, arms, &profiles, n, blocked)
 }
 
 fn resolve_profiles(
@@ -364,8 +380,11 @@ fn resolve_profiles(
     arms: &[Diagonal<'_>],
     profiles: &[Profile],
     n: usize,
+    blocked: &mut bool,
 ) -> Vec<Resolution> {
-    let mut choices = Vec::new();
+    let mut choices: Vec<Resolution> = Vec::new();
+    let mut omitted = i32::MIN;
+    let limit = limit();
     let mut top = i32::MIN;
     let mut offer =
         |top: &mut i32, score: i32, class: Class, make: &dyn Fn() -> Vec<(Arm, Hit)>| {
@@ -373,6 +392,13 @@ fn resolve_profiles(
                 return;
             }
             *top = (*top).max(score);
+            if choices.len() == limit {
+                choices.retain(|r| r.score >= top.saturating_sub(MARGIN));
+                if choices.len() == limit {
+                    omitted = omitted.max(score);
+                    return;
+                }
+            }
             choices.push(Resolution {
                 score,
                 class,
@@ -481,6 +507,7 @@ fn resolve_profiles(
         }
     }
     choices.retain(|r| r.score >= top.saturating_sub(MARGIN));
+    *blocked |= omitted != i32::MIN && omitted >= top.saturating_sub(MARGIN);
     // Prefer the simpler explanation for display only. The other tied
     // origins stay in competition when determining accepted coordinates.
     if let Some((index, _)) = choices
@@ -500,6 +527,17 @@ fn resolve_profiles(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn resolve(
+        reference: &CanonicalReference,
+        mode: AnalysisMode,
+        arms: &[Diagonal<'_>],
+        discordant: bool,
+    ) -> Vec<Resolution> {
+        let mut blocked = false;
+        let hits = super::resolve(reference, mode, arms, discordant, &mut blocked);
+        assert!(!blocked);
+        hits
+    }
     use crate::mapper::engine::{corridor::Corridor, verify::Outcome};
 
     const OT: Arm = Arm {
@@ -650,7 +688,7 @@ mod tests {
             }
             assert_eq!(
                 resolve(&reference, mode, &arms, true),
-                resolve_profiles(&reference, mode, &arms, &profiles, n),
+                resolve_profiles(&reference, mode, &arms, &profiles, n, &mut false),
                 "trial {trial}",
             );
         }
@@ -673,6 +711,26 @@ mod tests {
             assert_eq!(clip.pieces[0].1.read, 0..32);
             assert_eq!(clip_cost(&clip.pieces[0].1, 64), 6);
         }
+    }
+
+    #[test]
+    fn residual_saturation_preserves_a_blocking_witness() {
+        let reference = reference(&[b'A'; 64]);
+        let query = query(OT, &[[b'A'; 32], [b'G'; 32]].concat());
+        let diagonals = (0..=limit())
+            .map(|_| verify(&reference, &query, 0))
+            .collect::<Vec<_>>();
+        let mut blocked = false;
+        let hits = super::resolve(
+            &reference,
+            AnalysisMode::MethDirectional,
+            &diagonals,
+            false,
+            &mut blocked,
+        );
+        assert!(blocked);
+        assert_eq!(hits.len(), limit());
+        assert!(hits.iter().all(|h| h.score == 58));
     }
 
     #[test]

@@ -25,6 +25,7 @@ use crate::search::Result as SearchResult;
 use std::cmp::Reverse;
 use std::ops::Range;
 
+mod capacity;
 mod geometry;
 #[cfg(test)]
 mod oracle;
@@ -1072,87 +1073,6 @@ impl Pipeline {
             + vec_bytes(&self.pairs)
     }
 
-    /// Live job storage and the workspace shared by successive finish calls.
-    /// A retry and its re-merged consensus may coexist with the initial job.
-    pub(crate) fn workspace_bytes(
-        mode: AnalysisMode,
-        bases: usize,
-        mates: usize,
-        gap: u64,
-    ) -> (usize, usize) {
-        let arms = if mode == AnalysisMode::Meth { 4 } else { 2 };
-        let limits = config();
-        let candidates = limits.candidate_cap;
-        let search = size_of::<Search>()
-            + candidates * size_of::<Candidate>()
-            + (MAX_BASES / 4) * size_of::<Key>();
-        let observations = bases.saturating_mul(size_of::<Raw>() + 2);
-        let profiles = if mates == 2 {
-            fragment::Joint::workspace_bytes(bases)
-        } else {
-            0
-        };
-        let slot = observations.saturating_add(profiles).saturating_add(
-            size_of::<Job>()
-                + mates
-                    * (size_of::<Query>()
-                        + arms * search
-                        + size_of::<Prepared>()
-                        + size_of::<(usize, usize)>()
-                        + size_of::<Option<i32>>()),
-        );
-        // Three generations can retain candidates. Only one arm at a
-        // time needs projected starts and a growing vector of survivors.
-        let independent = mode == AnalysisMode::Meth;
-        let per_query = if independent {
-            arms * arm_budget()
-        } else {
-            continuation_budget()
-        };
-        let per_job = if independent {
-            mates * per_query
-        } else {
-            per_query
-        };
-        let scratch = if independent { arm_budget() } else { per_query };
-        // Score-directed refinement can retain one additional allowance
-        // per generation, shared across the two mates.
-        let extra = if independent { 0 } else { arm_budget() };
-        let continuation = 3 * (per_job + extra) * size_of::<Candidate>()
-            + scratch * (2 * size_of::<Candidate>() + size_of::<(i64, usize)>())
-            + (candidates + scratch) * size_of::<i64>()
-            + arms * mates * MAX_KEYS * size_of::<(usize, Range<usize>)>();
-        // Seeds, the two chemistry projections, flank costs and rank scratch.
-        let ranking = (arms * candidates + per_query + extra)
-            * (size_of::<(usize, i64, i32, usize)>()
-                + 2 * size_of::<Projection>()
-                + size_of::<([u32; 2], usize)>());
-        // Long reads use bounded tiles and ungapped intervals. Only a
-        // short query can need per-column residual traceback and CIGARs.
-        let residual = bases.min(MAX_BASES)
-            * witnesses()
-            * (2 * size_of::<AlignedInterval>() + 2 * size_of::<AlignedOp>());
-        let retry = if mates == 2 {
-            slot.saturating_mul(2)
-                .saturating_add(geometry::workspace_bytes(bases))
-        } else {
-            0
-        };
-        let distant = if mates == 2 && gap > crate::mapper::policy::MAX_LOCAL_GAP {
-            Corridor::distant_bytes(bases.min(MAX_BASES))
-        } else {
-            0
-        };
-        (
-            slot,
-            retry
-                .saturating_add(continuation)
-                .saturating_add(ranking)
-                .saturating_add(residual)
-                .saturating_add(distant),
-        )
-    }
-
     pub(crate) fn search(
         &mut self,
         jobs: &mut [Job<'_>],
@@ -1229,6 +1149,9 @@ impl Pipeline {
                             candidates.push(c);
                             decision.certificate.certified = false;
                         }
+                        if part.arms.is_empty() {
+                            part.arms.reserve_exact(if config.neutral { 4 } else { 2 });
+                        }
                         part.arms.push(Search {
                             runs: keys.deferred.clone(),
                             physical: Default::default(),
@@ -1264,6 +1187,7 @@ impl Pipeline {
 #[derive(Default)]
 struct Choices {
     hits: Vec<Hypothesis>,
+    path_bytes: usize,
     unseen: Option<i32>,
     // A discarded verified alignment need not disrupt the seed keys.
     omitted: Option<i32>,
@@ -1284,15 +1208,41 @@ impl Choices {
     // exceptional number of tied traces fills the pool, fail closed.
     fn union(&mut self, mut h: Hypothesis, route: Discovery, limit: usize) {
         h.discovery = h.discovery.union(route);
-        if let Some(same) = self.hits.iter_mut().find(|p| emit::same_identity(p, &h)) {
-            same.absorb(h);
-        } else if self.hits.len() < limit {
-            self.hits.push(h);
+        self.store(h, limit, true);
+    }
+
+    // Also bound the variable-size tracebacks inside a shortlist. A
+    // single complex path may borrow space from simpler neighbours.
+    fn path_limit(n: usize) -> usize {
+        n * 16 * size_of::<AlignedInterval>()
+    }
+
+    fn store(&mut self, h: Hypothesis, limit: usize, dedup: bool) {
+        let bytes = h.path_bytes();
+        let same = if dedup {
+            self.hits.iter_mut().find(|p| emit::same_identity(p, &h))
         } else {
-            self.blocked = true;
-            self.omitted = self.omitted.max(Some(h.score));
-            self.unlocated = self.unlocated.max(Some(h.score));
+            None
+        };
+        if self.path_bytes + bytes <= Self::path_limit(limit) {
+            if let Some(old) = same {
+                // Merging certainty can introduce at most the incoming
+                // partition's boundaries. The old vector remains live until
+                // the new partition is complete.
+                self.path_bytes -= old.path_bytes();
+                old.absorb(h);
+                self.path_bytes += old.path_bytes();
+                debug_assert!(self.path_bytes <= Self::path_limit(limit));
+                return;
+            } else if self.hits.len() < limit {
+                self.path_bytes += bytes;
+                self.hits.push(h);
+                return;
+            }
         }
+        self.blocked = true;
+        self.omitted = self.omitted.max(Some(h.score));
+        self.unlocated = self.unlocated.max(Some(h.score));
     }
 
     // A refreshed search may close seed bounds, never retract a trace.
@@ -1495,6 +1445,7 @@ impl Choices {
             self.omitted = self.omitted.max(self.unlocated);
             self.unseen = self.unseen.max(self.omitted);
             self.hits.truncate(witnesses());
+            self.path_bytes = self.hits.iter().map(Hypothesis::path_bytes).sum();
         }
     }
     fn missing_flank(&self, q: &Query) -> bool {
@@ -1673,14 +1624,19 @@ impl Pipeline {
                     chemistry: crate::mapper::record::chemistry_comparison(comparison),
                 };
                 let index = ctx.index.iter().find(|s| s.space() == arm.space()).unwrap();
-                let mut starts = std::collections::BTreeSet::new();
+                let mut starts = Vec::with_capacity(config().candidate_cap);
                 #[cfg(feature = "diagnostics")]
-                starts.extend(
-                    q.injected
-                        .iter()
-                        .filter(|a| a.arm == arm && a.start >= 0)
-                        .map(|a| a.start),
-                );
+                {
+                    starts.reserve_exact(q.injected.len());
+                    starts.extend(
+                        q.injected
+                            .iter()
+                            .filter(|a| a.arm == arm && a.start >= 0)
+                            .map(|a| a.start),
+                    );
+                    starts.sort_unstable();
+                    starts.dedup();
+                }
                 let mut loss = 0;
                 let mut limited = false;
                 let mut dropped = false;
@@ -1714,10 +1670,12 @@ impl Pipeline {
                             events.intersection |= d.intersected;
                             for c in table.iter() {
                                 let start = c.projected_start - offset as i64;
-                                if start >= 0 {
+                                if start >= 0
+                                    && let Err(at) = starts.binary_search(&start)
+                                {
                                     if starts.len() < config.candidate_cap {
-                                        starts.insert(start);
-                                    } else if !starts.contains(&start) {
+                                        starts.insert(at, start);
+                                    } else {
                                         limited = true;
                                         dropped = true;
                                     }
@@ -1824,13 +1782,17 @@ impl Pipeline {
                     && let Some(source) = q.source(reference, search.arm, start, 0..n, &[])
                 {
                     let score = q.perfect() - ev.cost as i32;
-                    out.hits.push(Hypothesis {
-                        discovery: Default::default(),
-                        score,
-                        sources: vec![source],
-                        unseen: None,
-                        split_bounds: vec![],
-                    });
+                    out.store(
+                        Hypothesis {
+                            discovery: Default::default(),
+                            score,
+                            sources: vec![source],
+                            unseen: None,
+                            split_bounds: vec![],
+                        },
+                        mate_limit(),
+                        false,
+                    );
                     if out.hits.len() > witnesses() {
                         out.rank();
                         limit = (q.perfect() - out.hits[witnesses() - 1].score) as u32;
@@ -2081,7 +2043,7 @@ impl Pipeline {
                 }
                 result.offer(score, vec![source]);
                 if result.hits.len() > witnesses() {
-                    result.hits.pop();
+                    result.path_bytes -= result.hits.pop().unwrap().path_bytes();
                     result.omitted = result.omitted.max(Some(i32::from(rank)));
                     result.unseen = result.unseen.max(result.omitted);
                     break;
@@ -2281,6 +2243,10 @@ impl Pipeline {
                     let overlap =
                         (span.end as i64).min(start + n as i64) - (span.start as i64).max(start);
                     if overlap >= 12 {
+                        if finalists.len() >= mate_limit() {
+                            result.blocked = true;
+                            break;
+                        }
                         finalists.push((idx, start, query.partial(reference, start, span), None));
                     }
                 }
@@ -2340,7 +2306,7 @@ impl Pipeline {
         result: &mut Choices,
     ) {
         let reference = ctx.reference;
-        for r in residual::resolve(reference, ctx.mode, diags, discordant) {
+        for r in residual::resolve(reference, ctx.mode, diags, discordant, &mut result.blocked) {
             debug_assert_eq!(r.class == residual::Class::Split, r.pieces.len() >= 2);
             let sources: Option<Vec<_>> = r
                 .pieces
@@ -2499,6 +2465,7 @@ impl Pipeline {
         let mut local = Choices::default();
         Self::resolve_into(q, ctx, &diags, true, &mut local);
         let mut rescued = false;
+        found.blocked |= local.blocked;
         for h in local.hits {
             if h.sources.len() == 2
                 && if first {
@@ -2834,8 +2801,7 @@ impl Pipeline {
     fn consensus(
         &mut self,
         job: &Job<'_>,
-        a: &Choices,
-        b: &Choices,
+        [a, b]: [&Choices; 2],
         ctx: MapperRunContext<'_>,
         events: &mut Events,
         previous: Option<(&Job<'_>, &Choices)>,
@@ -2958,6 +2924,7 @@ impl Pipeline {
                 for h in extra.hits {
                     p.union(h, Discovery::RANGE, mate_limit());
                 }
+                p.blocked |= extra.blocked;
                 p.hits.sort_by(emit::compare);
                 p.certified &= p.clear_lead();
             }
@@ -2997,7 +2964,7 @@ impl Pipeline {
         let (concordant, anchored_a, anchored_b) = loop {
             let (q1, q2) = (&job.parts[0], &job.parts[1]);
             if let Some(candidate) =
-                self.consensus(job, &a, &b, ctx, events, previous, &mut attempted)?
+                self.consensus(job, [&a, &b], ctx, events, previous, &mut attempted)?
             {
                 if let Some(pool) = &mut consensus {
                     pool.compete(candidate);
@@ -3286,18 +3253,22 @@ impl Pipeline {
                     }
                 }
             }
-            result.hits.push(Hypothesis {
-                discovery: left.discovery.union(right.discovery),
-                score,
-                sources,
-                // Keep these per mate even if a split source spans both.
-                unseen: Some(scoped),
-                split_bounds,
-            });
+            result.store(
+                Hypothesis {
+                    discovery: left.discovery.union(right.discovery),
+                    score,
+                    sources,
+                    // Keep these per mate even if a split source spans both.
+                    unseen: Some(scoped),
+                    split_bounds,
+                },
+                fragment_limit(),
+                false,
+            );
         }
         // A single mate has no second origin or clip opening for its
         // missing partner. Keep its other witnesses if it can win.
-        result.blocked = a.blocked || b.blocked;
+        result.blocked |= a.blocked || b.blocked;
         let certified = concordant && a.certified && b.certified;
         let singles = geometry::single_limits(
             &job.parts,
@@ -3317,7 +3288,9 @@ impl Pipeline {
                 single.hits.truncate(1);
             }
             result.unseen = result.unseen.max(single.unseen);
-            result.hits.append(&mut single.hits);
+            for h in single.hits {
+                result.store(h, fragment_limit(), false);
+            }
         }
         result.hits.sort_by(emit::compare);
         if let Some(mut joint) = consensus {
@@ -3427,6 +3400,7 @@ impl Pipeline {
         {
             result.unseen = Some(h.score);
             h.unseen = Some([result.unseen; 2]);
+            h.split_bounds.clear();
             result.certified = false;
             events.exhausted = true;
         }
@@ -3534,6 +3508,7 @@ impl Query {
                             Outcome::Complete(ev) => (State::Scored, -(ev.cost as i32)),
                             _ => (State::OutsideContig, 0),
                         };
+                        search.candidates.reserve_exact(1);
                         search.candidates.push(Candidate {
                             projected_start: start,
                             arm,
@@ -3564,7 +3539,17 @@ fn trace(job: &Job<'_>, result: &Choices, reference: &CanonicalReference, overla
         self as diag, AnchorOrigin, AnchorTrace, ComponentTrace, PlacementTrace, SpanTrace,
         WitnessReadTrace, WitnessTrace,
     };
-    let mut anchors = vec![];
+    if !diag::active() {
+        return;
+    }
+    let mut anchors = Vec::with_capacity(
+        job.parts
+            .iter()
+            .map(|part| {
+                part.injected.len() + part.arms.iter().map(|s| s.candidates.len()).sum::<usize>()
+            })
+            .sum(),
+    );
     for part in &job.parts {
         for search in &part.arms {
             diag::words(search.decision.words, search.decision.overflow);

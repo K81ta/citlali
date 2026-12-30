@@ -83,12 +83,33 @@ fn words<const K: usize, const RADIX: usize>(sequence: &[u8], mut visit: impl Fn
 }
 
 impl Corridor {
-    pub(super) fn distant_bytes(length: usize) -> usize {
-        // One key per four bases, at most one peak per posting. Allow
-        // doubling of both vectors as the distant search grows them.
-        2 * length.div_ceil(4)
-            * POSTINGS_PER_KEY
-            * (size_of::<u64>() + size_of::<(Reverse<u16>, u64)>())
+    pub(super) fn workspace_bytes(gap: Option<u64>) -> usize {
+        // The direct affine verifier also runs for unpaired reads.
+        let count = gap.map_or(0, |g| (2 * g.min(LOCAL) + 1) as usize);
+        let scratch = 2 * MAX_BASES * (2 * W + 1) + 2 * (count + MAX_BASES + 2 * W);
+        let Some(gap) = gap else { return scratch };
+        let far = if gap > LOCAL {
+            super::certificate::MAX_KEYS * POSTINGS_PER_KEY
+        } else {
+            0
+        };
+        let heads = (1 << 16) * size_of::<u16>();
+        let peaks = count.max(far) * size_of::<(Reverse<u16>, u64)>();
+        let screens = count.div_ceil(W).max(scaled(16, 4)) * size_of::<(Reverse<i32>, u64)>();
+        let hits = scaled(8, 4) * (size_of::<Hit>() + Self::trace_bytes(MAX_BASES));
+        // Only one vector can grow at once.
+        scratch
+            + heads
+            + far * size_of::<u64>()
+            + count * size_of::<u16>()
+            + peaks
+            + screens
+            + hits
+            + heads.max(peaks)
+    }
+
+    pub(super) fn trace_bytes(length: usize) -> usize {
+        4 * (length + W) * size_of::<AlignedOp>()
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
@@ -189,6 +210,7 @@ impl Corridor {
     ) -> u16 {
         let size = RADIX.pow(K as u32);
         if self.heads.len() < size {
+            self.heads.reserve_exact(size - self.heads.len());
             self.heads.resize(size, 0);
         }
         let mut next = [0u16; MAX_BASES];
@@ -203,6 +225,7 @@ impl Corridor {
             self.heads[key] = (i + 1) as u16;
         });
         self.votes.clear();
+        self.votes.reserve_exact(count);
         self.votes.resize(count, 0);
         words::<K, RADIX>(&self.converted, |j, key| {
             let mut link = self.heads[key];
@@ -220,6 +243,7 @@ impl Corridor {
         let best = self.votes.iter().copied().max().unwrap_or(0);
         let floor = (best / 4).clamp(1, 4);
         self.peaks.clear();
+        self.peaks.reserve_exact(count);
         for (d, &votes) in self.votes.iter().enumerate() {
             if votes >= floor {
                 self.peaks.push((Reverse(votes), first + d as u64));
@@ -239,6 +263,8 @@ impl Corridor {
 
         let mut keys = Keys::default();
         keys.prepare(query.arm, query.bases(), query.quality());
+        self.postings
+            .reserve_exact(keys.items().len() * POSTINGS_PER_KEY);
         for key in keys.items() {
             let bits = key.permuted();
             let run = index.isolate_tag_range(index.bucket_range(bits), index.tag(bits));
@@ -265,6 +291,7 @@ impl Corridor {
             );
         }
         self.postings.sort_unstable();
+        self.peaks.reserve_exact(self.postings.len());
         for run in self.postings.chunk_by(|a, b| a == b) {
             self.peaks.push((Reverse(run.len() as u16), run[0]));
         }
@@ -488,6 +515,7 @@ impl Corridor {
             }
         }
         self.screens.clear();
+        self.screens.reserve_exact(self.peaks.len());
         for i in 0..self.peaks.len() {
             let (_, start) = self.peaks[i];
             let Some(offset) = self.window_for(

@@ -13,6 +13,7 @@ pub(super) struct WorkerScratch {
     overlap: OverlapScratch,
     projection: ProjectionScratch,
     pipeline: Option<Box<Pipeline>>,
+    resident: usize,
     memory: Option<MemoryAccount>,
 }
 
@@ -27,7 +28,6 @@ impl ProjectionScratch {
     }
 }
 
-const FIXED: usize = 768 * 1024;
 const ORDINARY_SCRATCH: usize = 32 * 1024;
 
 pub(super) struct MappingWorkers<'a> {
@@ -59,16 +59,18 @@ impl MappingWorkers<'_> {
             / self.config.worker_count;
         let mut slot = 0;
         let mut finish = 0;
+        let mut resident = scratch.resident;
         let mut overlap = scratch.overlap.capacity_bytes();
         let mut projection = ORDINARY_SCRATCH;
         for raw in batch.fragments() {
             let bases = raw.reads().map(|r| r.sequence().len()).sum::<usize>();
-            let (live, work) = Pipeline::workspace_bytes(
+            let (live, retained, work) = Pipeline::workspace_bytes(
                 self.context.mode,
                 bases,
                 raw.reads().len(),
                 self.config.max_mate_gap,
             );
+            resident = resident.max(retained);
             slot = slot.max(live);
             finish = finish.max(work);
             overlap = overlap.max(FragmentInterpreter::workspace_bytes(raw));
@@ -80,13 +82,10 @@ impl MappingWorkers<'_> {
                     .saturating_add(raw.r1().identity().len().saturating_mul(2)),
             );
         }
-        // The ring and corridor keep their allocations across batches.
-        let retained = scratch.pipeline.as_ref().map_or(0, |p| p.retained_bytes());
+        // Retained capacities survive a switch from paired to single
+        // reads. Charge them alongside the new batch's transient work.
         projection = projection.max(scratch.projection.capacity());
-        let fixed = FIXED
-            .max(retained)
-            .saturating_add(overlap)
-            .saturating_add(projection);
+        let fixed = resident.saturating_add(overlap).saturating_add(projection);
         let fitting =
             share.saturating_sub(fixed.saturating_add(finish).saturating_add(512 * 1024)) / slot;
         let slots = batch.len().min(RING_SLOTS).min(fitting.max(1));
@@ -96,6 +95,9 @@ impl MappingWorkers<'_> {
             .get_or_insert_with(|| MemoryAccount::new(self.memory, self.progress_reserve_bytes));
         let mut reserved = fixed.saturating_add(live).saturating_add(finish);
         credit.ensure_at_least(reserved)?;
+        #[cfg(test)]
+        super::tests::admission::credit(credit.accounted_bytes);
+        scratch.resident = resident;
         let mapper = scratch.pipeline.get_or_insert_with(Box::default);
         let mut counts = Counts::default();
         for begin in (0..batch.len()).step_by(slots) {
@@ -184,6 +186,7 @@ impl MappingWorkers<'_> {
                 }
             }
         }
+        debug_assert!(mapper.retained_bytes() <= resident);
         if let Some(stats) = &self.mapper_stats {
             stats.record(counts);
         }

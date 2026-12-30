@@ -239,7 +239,6 @@ pub(super) fn workspace_bytes(bases: usize) -> usize {
     size_of::<Geometry>()
         + bases.min(2 * MAX_BASES) * (size_of::<Observation>() + 2 * size_of::<i32>())
         + 4 * size_of::<i32>()
-        + bases.min(MAX_BASES) * size_of::<fragment::Column>()
 }
 
 impl Geometry<'_> {
