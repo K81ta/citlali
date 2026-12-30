@@ -482,29 +482,33 @@ impl Search {
             let empty = range.start == range.end;
             let offset = self.keys[*k].start();
             let reverse = offset * 2 < bases.len();
-            let mut positions = range.clone().map(|p| index.projected_at(p, offset));
-            let mut fetch = || {
-                let x = positions.next().transpose()?;
-                if let Some(x) = x
-                    && (strict || !neutral)
-                {
-                    let p = x.saturating_add(if reverse { n as i64 - 1 } else { 0 });
-                    if x >= 0 && !strict && !neutral {
+            // Pipeline independent reference reads across a block of
+            // postings. Neutral candidates are fetched during ranking.
+            const AHEAD: usize = 24;
+            let mut starts = [0; AHEAD];
+            let decode = |i: usize| {
+                let x = index.projected_at(i, offset)?;
+                if (strict || !neutral) && x >= 0 {
+                    if strict {
+                        let p = x as u64 + if reverse { n.saturating_sub(24) } else { 0 };
+                        ctx.reference.prefetch(p);
+                        ctx.reference.prefetch(p + 23);
+                    } else {
                         super::ring::prefetch_window(ctx.reference, x, n as usize);
-                    } else if p >= 0 {
-                        ctx.reference.prefetch(p as u64);
                     }
                 }
                 SearchResult::Ok(x)
             };
-            let mut ahead = [None; 16];
-            for slot in &mut ahead {
-                *slot = fetch()?;
+            for (slot, i) in starts.iter_mut().zip(range.clone()) {
+                *slot = decode(i)?;
             }
             let mut slot = 0;
-            while let Some(x) = ahead[slot] {
-                ahead[slot] = fetch()?;
-                slot = (slot + 1) % ahead.len();
+            while range.start < range.end {
+                let x = starts[slot];
+                if range.len() > AHEAD {
+                    starts[slot] = decode(range.start + AHEAD)?;
+                }
+                slot = if slot + 1 == AHEAD { 0 } else { slot + 1 };
                 let score = if x < 0
                     || (strict
                         && !costs.can_reach(ctx.reference, x as u64, limit, neutral, reverse))

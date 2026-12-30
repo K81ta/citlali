@@ -143,7 +143,7 @@ pub(super) fn alternate_start(
         let stop = hit.read.start * WIDTH;
         scratch[stop - WIDTH..stop].fill(0);
     }
-    let end = band.fill::<true, true>(scratch, hit.read.clone(), last);
+    let end = band.fill::<true, true>(scratch, hit.read.clone(), last, hit.score);
     if i32::from(end.score) != hit.score {
         return None;
     }
@@ -200,7 +200,7 @@ impl<'a> Band<'a> {
     // d = reference offset - query offset - projected + W. Column WIDTH
     // is a permanent zero sentinel for an up transition at the right edge.
     fn scalar<const TRACE: bool>(&self, trace: &mut [u8]) -> End {
-        self.fill::<TRACE, false>(trace, 0..self.profile.len, 0)
+        self.fill::<TRACE, false>(trace, 0..self.profile.len, 0, 0)
     }
 
     fn fill<const TRACE: bool, const ALTERNATE: bool>(
@@ -208,6 +208,7 @@ impl<'a> Band<'a> {
         trace: &mut [u8],
         rows: Range<usize>,
         last: usize,
+        target: i32,
     ) -> End {
         let mut padded = MaybeUninit::uninit();
         let reference = self.forward(&mut padded);
@@ -266,6 +267,15 @@ impl<'a> Band<'a> {
                         i: i + 1,
                         d,
                     };
+                }
+            }
+            if ALTERNATE {
+                // The alternate start is fixed to the first row.
+                // No restart is allowed and every remaining query
+                // base can contribute at most one match.
+                let need = (target - 2 * (rows.end - i - 1) as i32).max(1);
+                if h.iter().all(|&score| i32::from(score) < need) {
+                    return End::default();
                 }
             }
         }
@@ -705,6 +715,18 @@ mod tests {
             let end = band.scalar::<true>(&mut scalar);
             let optimum = end.score;
             let expected = band.trace_from(&scalar, end);
+            if trial < 512 {
+                let last = trial % WIDTH;
+                let best = band.fill::<true, true>(&mut scalar, at..n, last, 0);
+                for target in [i32::from(best.score), i32::from(optimum)] {
+                    let pruned = band.fill::<true, true>(&mut simd, at..n, last, target);
+                    if i32::from(best.score) >= target {
+                        assert_eq!(pruned.score, best.score);
+                    } else {
+                        assert!(i32::from(pruned.score) < target);
+                    }
+                }
+            }
             if optimum > 0 {
                 let mut padded = MaybeUninit::uninit();
                 // SAFETY: AVX2 checked above, optimum obtained from scalar DP.
