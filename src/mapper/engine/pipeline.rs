@@ -1568,19 +1568,24 @@ fn guard_inner(s: &mut AlignedSource, role: ReadRole) {
 }
 
 fn overlap_length(a: &Hypothesis, b: &Hypothesis) -> Option<usize> {
-    if a.sources.len() != 1 || b.sources.len() != 1 {
-        return None;
-    }
-    let (l, r) = (&a.sources[0], &b.sources[0]);
+    // Matching inward arms can nominate an insert even when only one
+    // read spans the junction. Search both observations independently
+    // of this nomination. Agreement here cannot certify a breakpoint.
+    let (l, r) = (a.sources.last()?, b.sources.first()?);
     if l.contig_id != r.contig_id
         || source_arm(l) != source_arm(r)
-        || l.intervals.len() != 1
-        || r.intervals.len() != 1
+        || !l
+            .intervals
+            .iter()
+            .chain(&r.intervals)
+            .all(|run| run.is_match())
     {
         return None;
     }
     let (x, y) = (&l.intervals[0], &r.intervals[0]);
-    if x.reference_start >= y.reference_end() || y.reference_start >= x.reference_end() {
+    if x.reference_start >= r.intervals.last()?.reference_end()
+        || y.reference_start >= l.intervals.last()?.reference_end()
+    {
         return None;
     }
     let forward = l.orientation == GenomicOrientation::Forward;

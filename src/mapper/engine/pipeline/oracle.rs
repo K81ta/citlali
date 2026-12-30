@@ -494,5 +494,23 @@ fn local_junction_compares_every_outer_arm_in_both_nomination_orders() {
         assert_eq!(paired.len(), 2, "{paired:?}");
         assert_eq!(paired[0].1, paired[1].1);
         assert_eq!([paired[0].0, paired[1].0], [1, 2]);
+
+        // Both outer arms imply the same insert when the other read
+        // starts three bases into the shared arm (including the guard).
+        let mut mate = Choices::default();
+        mate.offer(
+            60,
+            vec![job.parts[1]
+                .source(&reference, forward, 78, 0..30, &[])
+                .unwrap()],
+        );
+        for split in pool.hits.iter().filter(|h| h.sources.len() == 2) {
+            assert_eq!(overlap_length(split, &mate.hits[0]), Some(133));
+        }
+        mate.hits[0].sources[0].chemistry = ChemistryComparison::G2A;
+        assert!(pool
+            .hits
+            .iter()
+            .all(|h| overlap_length(h, &mate.hits[0]).is_none()));
     }
 }

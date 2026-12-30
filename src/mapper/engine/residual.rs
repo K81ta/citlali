@@ -465,10 +465,25 @@ fn resolve_profiles(
                     let left = j.left - guard.min(j.left.saturating_sub(pb.span.start));
                     let right =
                         j.fixed_right + guard.min(pa.span.end.saturating_sub(j.fixed_right));
+                    // An internal run of microhomology can shift a junction
+                    // without changing its score. Minimize worst displacement
+                    // for display only when the central cut is itself optimal.
+                    // Keep uncertainty over the full interval on both arms.
+                    let mid = j.left.midpoint(j.fixed_right);
+                    let (end, start) = if j.left == j.right
+                        && mid <= pa.span.end
+                        && pa.score[mid] >= min_arm as i32
+                        && pb.score[n] - pb.score[mid] >= min_arm as i32
+                        && pa.score[mid] + pb.score[n] - pb.score[mid] - penalty == j.score
+                    {
+                        (mid, mid)
+                    } else {
+                        (j.left, j.right)
+                    };
                     offer(&mut top, j.score, Class::Split, &|| {
                         vec![
-                            piece(a, pa, 0..j.left, 0..left),
-                            piece(b, pb, j.right..n, right..n),
+                            piece(a, pa, 0..end, 0..left),
+                            piece(b, pb, start..n, right..n),
                         ]
                     });
                 }
@@ -871,6 +886,10 @@ mod tests {
         let arms = [verify(&reference, &q, 0), verify(&reference, &q, 64)];
         let result = &resolve(&reference, AnalysisMode::MethDirectional, &arms, false)[0];
         assert_eq!(result.class, Class::Split);
+        // The optimal boundary spans 32..=36. Only the displayed cut
+        // moves to 34. No disputed cycle becomes certain.
+        assert_eq!(result.pieces[0].1.read, 0..34);
+        assert_eq!(result.pieces[1].1.read, 34..64);
         let uncertain: Vec<_> = result
             .pieces
             .iter()
@@ -878,6 +897,23 @@ mod tests {
             .filter_map(|(i, op)| (*op == AlignedOp::Match { certain: false }).then_some(i))
             .collect();
         assert_eq!(uncertain, [30, 31, 32, 33, 34, 35, 36, 37]);
+    }
+
+    #[test]
+    fn a_worse_central_cut_cannot_replace_tied_extremes() {
+        let mut a = [b'A'; 64];
+        let mut b = [b'A'; 64];
+        a[30..32].fill(b'G');
+        a[34..].fill(b'G');
+        b[..30].fill(b'G');
+        b[32..34].fill(b'G');
+        let reference = reference(&[a, b].concat());
+        let q = Prepared::new(OT, &[b'A'; 64], &[35; 64], &[4; 256]);
+        let arms = [verify(&reference, &q, 0), verify(&reference, &q, 64)];
+        let result = &resolve(&reference, AnalysisMode::MethDirectional, &arms, false)[0];
+        // Cuts 30 and 34 pay for two substitutions, cut 32 for four.
+        assert_eq!(result.pieces[0].1.read, 0..30);
+        assert_eq!(result.pieces[1].1.read, 30..64);
     }
 
     #[test]
