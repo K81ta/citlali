@@ -70,20 +70,39 @@ def detect_host_target() -> str:
     raise RuntimeError("could not determine host target from `rustc -vV`")
 
 
-def load_metadata(target: str, manifest_path: Path | None) -> dict[str, Any]:
-    command = [
-        "cargo",
-        "metadata",
-        "--format-version",
-        "1",
-        "--locked",
-        "--filter-platform",
-        target,
-    ]
+def load_runtime_packages(target: str, manifest_path: Path | None) -> list[dict[str, Any]]:
+    common = ["--locked"]
     if manifest_path is not None:
-        command.extend(["--manifest-path", str(manifest_path)])
-    output = subprocess.check_output(command, encoding="utf-8")
-    return json.loads(output)
+        common.extend(["--manifest-path", str(manifest_path)])
+    metadata = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--format-version", "1", "--filter-platform", target, *common],
+        encoding="utf-8",
+    ))
+
+    # Metadata can include inactive weak dependencies. Let Cargo select the active
+    # graph, cutting off proc macros and their host-only dependencies at the edge.
+    tree = subprocess.check_output(
+        [
+            "cargo", "tree", *common, "--target", target, "-p", "citlali",
+            "--edges", "normal,no-proc-macro", "--prefix", "none", "--format", "{p}",
+        ],
+        encoding="utf-8",
+    )
+    # {p} starts with name and version, optionally followed by a source or (*).
+    # Fail closed if different sources supply the same name and version.
+    packages: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for pkg in metadata["packages"]:
+        packages.setdefault((pkg["name"], "v" + pkg["version"]), []).append(pkg)
+    linked = {}
+    for line in tree.splitlines():
+        name, version, *_ = line.split()
+        matches = packages.get((name, version), [])
+        if len(matches) != 1:
+            raise RuntimeError(f"expected one metadata match for {line!r}, found {len(matches)}")
+        linked[name, version] = matches[0]
+    if sum(name == "citlali" for name, _ in linked) != 1:
+        raise RuntimeError("expected exactly one 'citlali' package in cargo tree")
+    return [pkg for (name, _), pkg in sorted(linked.items()) if name != "citlali"]
 
 
 def find_notice_files(package_dir: Path) -> list[Path]:
@@ -116,33 +135,12 @@ def read_leading_comment(path: Path) -> str:
 
 
 def collect_libraries(
-    metadata: dict[str, Any],
+    linked: list[dict[str, Any]],
     fallback_notices: dict[str, dict[str, str]] | None = None,
     extra_notice_comments: dict[str, tuple[str, ...]] | None = None,
 ) -> list[dict[str, Any]]:
     extras = EXTRA_NOTICE_COMMENTS if extra_notice_comments is None else extra_notice_comments
     fallbacks = UPSTREAM_FALLBACK_NOTICES if fallback_notices is None else fallback_notices
-    packages = {pkg["id"]: pkg for pkg in metadata["packages"]}
-    resolve_nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
-    root_matches = [pkg["id"] for pkg in metadata["packages"] if pkg["name"] == "citlali"]
-    if len(root_matches) != 1:
-        raise RuntimeError(f"expected exactly one 'citlali' package, found {len(root_matches)}")
-    root_id = root_matches[0]
-
-    seen: set[str] = set()
-    stack = [root_id]
-    while stack:
-        pkg_id = stack.pop()
-        if pkg_id in seen:
-            continue
-        seen.add(pkg_id)
-        for dep in resolve_nodes[pkg_id]["deps"]:
-            if any(kind["kind"] is None for kind in dep["dep_kinds"]):
-                stack.append(dep["pkg"])
-
-    linked = [packages[pkg_id] for pkg_id in seen if pkg_id != root_id]
-    linked.sort(key=lambda pkg: (pkg["name"], pkg["version"]))
-
     used_fallbacks: set[str] = set()
     libraries: list[dict[str, Any]] = []
     for pkg in linked:
@@ -271,8 +269,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     target = args.target or detect_host_target()
-    metadata = load_metadata(target, args.manifest_path)
-    libraries = collect_libraries(metadata) + report_libraries()
+    packages = load_runtime_packages(target, args.manifest_path)
+    libraries = collect_libraries(packages) + report_libraries()
     rendered = render_yaml(target, libraries)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(rendered, encoding="utf-8", newline="\n")
