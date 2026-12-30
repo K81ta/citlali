@@ -24,9 +24,8 @@ use tempfile::{Builder, TempDir};
 use crate::runtime::memory::{MemoryAccount, MemoryBudget, MemoryCredit, MemoryError};
 
 const PARALLEL_RUN_RECORDS: usize = 4096;
-const FRAME_HEADER_BYTES: usize = 20;
-const FRAME_TRAILER_BYTES: usize = 4;
-const COPY_BUFFER_BYTES: usize = 16 * 1024;
+// Three u32 lengths and a u64 ordinal in postcard's unsigned varint format.
+const MAX_FRAME_HEADER: usize = 3 * 5 + 10;
 const BLOCK_BYTES: usize = 128 * 1024;
 const BLOCK_HEADER: usize = 16;
 const ADAPTIVE_FAN_IN: usize = 64;
@@ -34,7 +33,7 @@ const ADAPTIVE_FAN_IN: usize = 64;
 /// is for the reference, the outputs and the merges and spills of other sorts.
 const OPEN_FILES_DIVISOR: u64 = 4;
 
-/// Tracks live and peak bytes held by completed external-sort spill files.
+/// Tracks live and peak bytes held by external-sort spill files, including partially written segments.
 #[derive(Debug, Default)]
 pub struct SpillDiskTracker {
     current_bytes: AtomicU64,
@@ -403,7 +402,7 @@ struct Workspace<'a> {
     dir: Option<TempDir>,
     path: PathBuf,
     tracker: &'a SpillDiskTracker,
-    live_bytes: u64,
+    live_bytes: AtomicU64,
 }
 
 impl<'a> Workspace<'a> {
@@ -418,7 +417,7 @@ impl<'a> Workspace<'a> {
             dir: Some(dir),
             path,
             tracker,
-            live_bytes: 0,
+            live_bytes: AtomicU64::new(0),
         })
     }
 
@@ -426,16 +425,16 @@ impl<'a> Workspace<'a> {
         self.path.join(format!("g{generation:04}-r{index:08}.run"))
     }
 
-    fn register(&mut self, bytes: u64) {
-        self.live_bytes += bytes;
+    fn register(&self, bytes: u64) {
+        self.live_bytes.fetch_add(bytes, AtomicOrdering::Relaxed);
         self.tracker.add_bytes(bytes);
     }
 
-    fn remove(&mut self, run: &RunMeta) -> Result<(), ExternalSortError> {
-        fs::remove_file(&run.path).map_err(|source| io_error("remove spill", &run.path, source))?;
-        debug_assert!(self.live_bytes >= run.byte_len);
-        self.live_bytes -= run.byte_len;
-        self.tracker.remove_bytes(run.byte_len);
+    fn remove(&self, path: &Path, bytes: u64) -> Result<(), ExternalSortError> {
+        fs::remove_file(path).map_err(|source| io_error("remove spill", path, source))?;
+        let previous = self.live_bytes.fetch_sub(bytes, AtomicOrdering::Relaxed);
+        debug_assert!(previous >= bytes);
+        self.tracker.remove_bytes(bytes);
         Ok(())
     }
 }
@@ -445,10 +444,102 @@ impl Drop for Workspace<'_> {
         if let Some(dir) = self.dir.take() {
             let _ = dir.close();
         }
-        if self.live_bytes != 0 {
-            self.tracker.remove_bytes(self.live_bytes);
-            self.live_bytes = 0;
+        self.tracker.remove_bytes(*self.live_bytes.get_mut());
+    }
+}
+
+const SEGMENT_BYTES: u64 = 16 << 20;
+
+impl RunMeta {
+    fn segment_path(&self, offset: u64) -> PathBuf {
+        if offset < SEGMENT_BYTES {
+            self.path.clone()
+        } else {
+            self.path
+                .with_extension(format!("s{:08}.run", offset / SEGMENT_BYTES))
         }
+    }
+}
+
+// A logical run is a sequence of fixed-size files. Even a block header can
+// straddle a file boundary. Only the last file may be shorter.
+struct Segments<'a> {
+    file: Option<File>,
+    workspace: &'a Workspace<'a>,
+}
+
+impl Segments<'_> {
+    fn write(&mut self, meta: &mut RunMeta, mut bytes: &[u8]) -> Result<(), ExternalSortError> {
+        while !bytes.is_empty() {
+            if self.file.is_none() {
+                let path = meta.segment_path(meta.byte_len);
+                self.file =
+                    Some(File::create(&path).map_err(|e| io_error("create spill", &path, e))?);
+            }
+            let room = SEGMENT_BYTES - meta.byte_len % SEGMENT_BYTES;
+            let n = bytes.len().min(room as usize);
+            self.file
+                .as_mut()
+                .unwrap()
+                .write_all(&bytes[..n])
+                .map_err(|e| io_error("write spill", &meta.segment_path(meta.byte_len), e))?;
+            self.workspace.register(n as u64);
+            meta.byte_len += n as u64;
+            if n as u64 == room {
+                self.file = None;
+            }
+            bytes = &bytes[n..];
+        }
+        Ok(())
+    }
+
+    fn read(
+        &mut self,
+        meta: &RunMeta,
+        offset: &mut u64,
+        mut bytes: &mut [u8],
+    ) -> Result<(), ExternalSortError> {
+        if bytes.len() as u64 > meta.byte_len - *offset {
+            return Err(corrupt(&meta.path, "truncated block"));
+        }
+        while !bytes.is_empty() {
+            let start = *offset - *offset % SEGMENT_BYTES;
+            let len = SEGMENT_BYTES.min(meta.byte_len - start);
+            if self.file.is_none() {
+                let path = meta.segment_path(start);
+                let file = File::open(&path).map_err(|e| io_error("open spill", &path, e))?;
+                if file
+                    .metadata()
+                    .map_err(|e| io_error("stat spill", &path, e))?
+                    .len()
+                    != len
+                {
+                    return Err(corrupt(&path, "spill segment size mismatch"));
+                }
+                self.file = Some(file);
+            }
+            let n = bytes.len().min((start + len - *offset) as usize);
+            self.file
+                .as_mut()
+                .unwrap()
+                .read_exact(&mut bytes[..n])
+                .map_err(|e| {
+                    if e.kind() == io::ErrorKind::UnexpectedEof {
+                        corrupt(&meta.path, "truncated segment")
+                    } else {
+                        io_error("read spill", &meta.segment_path(start), e)
+                    }
+                })?;
+            *offset += n as u64;
+            if *offset == start + len {
+                // Close before unlinking, including on platforms that prohibit
+                // removing open files. The decoded block stays in memory.
+                self.file = None;
+                self.workspace.remove(&meta.segment_path(start), len)?;
+            }
+            bytes = &mut bytes[n..];
+        }
+        Ok(())
     }
 }
 
@@ -459,6 +550,22 @@ fn compression_bytes() -> usize {
     // SAFETY: Scalar size queries only. The unknown-size estimate bounds
     // level 1 compression for every input up to and including a full block.
     unsafe { zstd_safe::zstd_sys::ZSTD_estimateCCtxSize(1) }
+}
+
+fn writer_bytes() -> usize {
+    static BYTES: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        BLOCK_BYTES + zstd_safe::compress_bound(BLOCK_BYTES) + compression_bytes()
+    });
+    *BYTES
+}
+
+// Output writers can claim most of the budget between spilling and merging.
+// Require space for two decoded blocks, shared input and the decoder within
+// one eighth of the budget. A later mandatory reservation can narrow it further.
+fn allows_compression(limit: usize) -> bool {
+    static REFILL: std::sync::LazyLock<usize> =
+        std::sync::LazyLock::new(|| 3 * BLOCK_BYTES + decompression_bytes());
+    *REFILL <= limit / 8
 }
 
 fn decompression_bytes() -> usize {
@@ -480,19 +587,29 @@ struct BlockWriter {
 }
 
 impl BlockWriter {
-    fn new(budget: &MemoryBudget, reserve: usize) -> Result<Self, ExternalSortError> {
+    fn new(
+        budget: &MemoryBudget,
+        reserve: usize,
+        read_limit: usize,
+    ) -> Result<Self, ExternalSortError> {
         let free = available_bytes(budget).saturating_sub(reserve);
         let encoded = zstd_safe::compress_bound(BLOCK_BYTES);
-        let full = BLOCK_BYTES + encoded + compression_bytes();
-        let direct_limit = (budget.limit_bytes() / 64).clamp(1, BLOCK_BYTES);
-        let credit = if full <= free {
+        let full = writer_bytes();
+        let direct_limit = (read_limit / 64).clamp(1, BLOCK_BYTES);
+        // A known future sink reservation can require smaller blocks.
+        // Leave half of the space after the decoder for heads and payloads.
+        let block_limit = BLOCK_BYTES.min(read_limit.saturating_sub(decompression_bytes()) / 6);
+        let credit = if full <= free
+            && allows_compression(budget.limit_bytes())
+            && block_limit >= 4 * 1024
+        {
             budget.try_acquire_now(full, reserve)?
         } else {
             None
         };
         let (capacity, compressor, credit) = if let Some(credit) = credit {
             (
-                BLOCK_BYTES,
+                block_limit,
                 Some(Compressor {
                     context: zstd_safe::CCtx::create(),
                     encoded: vec![0; encoded],
@@ -502,9 +619,18 @@ impl BlockWriter {
         } else {
             // Even a run filling the entire budget must be spillable. With
             // no spare credit, write borrowed slices directly as raw blocks.
-            let credit = budget
-                .try_acquire_now(direct_limit.min(free), reserve)?
-                .unwrap_or(budget.reserve_now(0)?);
+            // A token allocation of a few bytes would force a separate
+            // write for almost every byte. Prefer direct slices in that case.
+            let capacity = if free < direct_limit.min(1024) {
+                0
+            } else {
+                direct_limit.min(free)
+            };
+            let credit = budget.try_acquire_now(capacity, reserve)?;
+            let credit = match credit {
+                Some(credit) => credit,
+                None => budget.reserve_now(0)?,
+            };
             (credit.bytes(), None, credit)
         };
         Ok(Self {
@@ -517,19 +643,20 @@ impl BlockWriter {
     }
 }
 
-struct SpillWriter {
+struct SpillWriter<'a> {
     meta: RunMeta,
-    file: File,
+    segments: Segments<'a>,
     block: BlockWriter,
 }
 
-impl SpillWriter {
+impl<'a> SpillWriter<'a> {
     fn create(
+        workspace: &'a Workspace<'a>,
         path: PathBuf,
         budget: &MemoryBudget,
+        read_limit: usize,
         reserve: usize,
     ) -> Result<Self, ExternalSortError> {
-        let file = File::create(&path).map_err(|source| io_error("create spill", &path, source))?;
         Ok(Self {
             meta: RunMeta {
                 path,
@@ -541,13 +668,16 @@ impl SpillWriter {
                 max_block: 0,
                 max_compressed: 0,
             },
-            file,
-            block: BlockWriter::new(budget, reserve)?,
+            segments: Segments {
+                file: None,
+                workspace,
+            },
+            block: BlockWriter::new(budget, reserve, read_limit)?,
         })
     }
 
     fn store(
-        file: &mut File,
+        segments: &mut Segments<'_>,
         meta: &mut RunMeta,
         raw: &[u8],
         stored: &[u8],
@@ -561,10 +691,8 @@ impl SpillWriter {
         crc.update(&header[..12]);
         crc.update(raw);
         header[12..].copy_from_slice(&crc.finalize().to_le_bytes());
-        file.write_all(&header)
-            .and_then(|()| file.write_all(stored))
-            .map_err(|source| io_error("write spill", &meta.path, source))?;
-        meta.byte_len += (BLOCK_HEADER + stored.len()) as u64;
+        segments.write(meta, &header)?;
+        segments.write(meta, stored)?;
         meta.max_block = meta.max_block.max(raw.len());
         if stored.len() < raw.len() {
             meta.max_compressed = meta.max_compressed.max(stored.len());
@@ -588,7 +716,13 @@ impl SpillWriter {
                 stored = &codec.encoded[..len];
             }
         }
-        Self::store(&mut self.file, &mut self.meta, raw, stored, block.starts)?;
+        Self::store(
+            &mut self.segments,
+            &mut self.meta,
+            raw,
+            stored,
+            block.starts,
+        )?;
         block.raw.clear();
         block.starts = 0;
         Ok(())
@@ -598,7 +732,7 @@ impl SpillWriter {
         while !bytes.is_empty() {
             if self.block.raw.capacity() == 0 {
                 let (chunk, rest) = bytes.split_at(bytes.len().min(self.block.direct_limit));
-                Self::store(&mut self.file, &mut self.meta, chunk, chunk, starts)?;
+                Self::store(&mut self.segments, &mut self.meta, chunk, chunk, starts)?;
                 bytes = rest;
             } else {
                 if self.block.raw.len() == self.block.raw.capacity() {
@@ -615,15 +749,8 @@ impl SpillWriter {
         Ok(())
     }
 
-    fn write_hashed(&mut self, hasher: &mut Hasher, bytes: &[u8]) -> Result<(), ExternalSortError> {
-        self.write_piece(bytes, 0)?;
-        hasher.update(bytes);
-        Ok(())
-    }
-
     fn write_header(
         &mut self,
-        hasher: &mut Hasher,
         key: &[u8],
         tie: &[u8],
         payload_len: usize,
@@ -635,15 +762,13 @@ impl SpillWriter {
             .map_err(|_| ExternalSortError::CounterOverflow("tie length"))?;
         let payload_len_u32 = u32::try_from(payload_len)
             .map_err(|_| ExternalSortError::CounterOverflow("payload length"))?;
-        let mut header = [0_u8; FRAME_HEADER_BYTES];
-        header[0..4].copy_from_slice(&key_len.to_le_bytes());
-        header[4..8].copy_from_slice(&tie_len.to_le_bytes());
-        header[8..12].copy_from_slice(&payload_len_u32.to_le_bytes());
-        header[12..20].copy_from_slice(&ordinal.to_le_bytes());
-        self.write_piece(&header, 1)?;
-        hasher.update(&header);
-        self.write_hashed(hasher, key)?;
-        self.write_hashed(hasher, tie)
+        let mut header = [0; MAX_FRAME_HEADER];
+        let encoded =
+            postcard::to_slice(&(key_len, tie_len, payload_len_u32, ordinal), &mut header)
+                .map_err(|e| ExternalSortError::Codec(e.to_string()))?;
+        self.write_piece(encoded, 1)?;
+        self.write_piece(key, 0)?;
+        self.write_piece(tie, 0)
     }
 
     fn record_written(&mut self, key_len: usize, tie_len: usize, payload_len: usize) {
@@ -666,10 +791,8 @@ impl SpillWriter {
         ordinal: u64,
         payload: &[u8],
     ) -> Result<(), ExternalSortError> {
-        let mut hasher = Hasher::new();
-        self.write_header(&mut hasher, key, tie, payload.len(), ordinal)?;
-        self.write_hashed(&mut hasher, payload)?;
-        self.write_piece(&hasher.finalize().to_le_bytes(), 0)?;
+        self.write_header(key, tie, payload.len(), ordinal)?;
+        self.write_piece(payload, 0)?;
         self.record_written(key.len(), tie.len(), payload.len());
         Ok(())
     }
@@ -679,11 +802,8 @@ impl SpillWriter {
         node: &HeapNode,
         reader: &mut SpillReader,
         decoder: &mut Decoder,
-        buffer: &mut [u8; COPY_BUFFER_BYTES],
     ) -> Result<(), ExternalSortError> {
-        let mut hasher = Hasher::new();
         self.write_header(
-            &mut hasher,
             node.key(),
             node.tie(),
             node.frame.payload_len,
@@ -691,13 +811,12 @@ impl SpillWriter {
         )?;
         let mut remaining = node.frame.payload_len;
         while remaining != 0 {
-            let take = remaining.min(buffer.len());
-            reader.read_payload_chunk(decoder, &mut buffer[..take])?;
-            self.write_hashed(&mut hasher, &buffer[..take])?;
+            reader.refill(decoder)?;
+            let take = remaining.min(reader.block.len() - reader.position);
+            self.write_piece(&reader.block[reader.position..reader.position + take], 0)?;
+            reader.position += take;
             remaining -= take;
         }
-        reader.verify_record_crc(decoder)?;
-        self.write_piece(&hasher.finalize().to_le_bytes(), 0)?;
         self.record_written(node.key().len(), node.tie().len(), node.frame.payload_len);
         Ok(())
     }
@@ -769,35 +888,30 @@ impl Decoder {
     }
 }
 
-struct SpillReader {
+struct SpillReader<'a> {
     meta: RunMeta,
-    file: File,
+    segments: Segments<'a>,
     block: Vec<u8>,
     position: usize,
     starts: u32,
-    record_hasher: Hasher,
     records_read: u64,
     bytes_read: u64,
-    pending_payload: usize,
-    pending_crc: bool,
 }
 
-impl SpillReader {
-    fn open(meta: RunMeta) -> Result<Self, ExternalSortError> {
-        let file =
-            File::open(&meta.path).map_err(|source| io_error("open spill", &meta.path, source))?;
-        Ok(Self {
+impl<'a> SpillReader<'a> {
+    fn open(meta: RunMeta, workspace: &'a Workspace<'a>) -> Self {
+        Self {
             block: Vec::with_capacity(meta.max_block),
             meta,
-            file,
+            segments: Segments {
+                file: None,
+                workspace,
+            },
             position: 0,
             starts: 0,
-            record_hasher: Hasher::new(),
             records_read: 0,
             bytes_read: 0,
-            pending_payload: 0,
-            pending_crc: false,
-        })
+        }
     }
 
     fn refill(&mut self, decoder: &mut Decoder) -> Result<(), ExternalSortError> {
@@ -808,15 +922,10 @@ impl SpillReader {
         if self.starts != 0 {
             return Err(corrupt(path, "block record count mismatch"));
         }
-        let read_error = |source: io::Error| {
-            if source.kind() == io::ErrorKind::UnexpectedEof {
-                corrupt(path, "truncated block")
-            } else {
-                io_error("read spill", path, source)
-            }
-        };
+        crate::runtime::cancel::check().map_err(|_| ExternalSortError::Cancelled)?;
         let mut header = [0; BLOCK_HEADER];
-        self.file.read_exact(&mut header).map_err(read_error)?;
+        self.segments
+            .read(&self.meta, &mut self.bytes_read, &mut header)?;
         let stored = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
         let decoded = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
         let starts = u32::from_le_bytes(header[8..12].try_into().unwrap());
@@ -827,16 +936,18 @@ impl SpillReader {
             || (stored < decoded && stored > self.meta.max_compressed)
             || starts as usize > decoded
             || u64::from(starts) > self.meta.record_count - self.records_read
-            || (BLOCK_HEADER + stored) as u64 > self.meta.byte_len - self.bytes_read
+            || stored as u64 > self.meta.byte_len - self.bytes_read
         {
             return Err(corrupt(path, "invalid block lengths or record count"));
         }
         self.block.resize(decoded, 0);
         if stored == decoded {
-            self.file.read_exact(&mut self.block).map_err(read_error)?;
+            self.segments
+                .read(&self.meta, &mut self.bytes_read, &mut self.block)?;
         } else {
             let input = &mut decoder.encoded[..stored];
-            self.file.read_exact(input).map_err(read_error)?;
+            self.segments
+                .read(&self.meta, &mut self.bytes_read, input)?;
             let context = decoder.context.as_mut().expect("compressed run admitted");
             if context.decompress(&mut self.block[..], input) != Ok(decoded) {
                 return Err(corrupt(path, "invalid compressed block"));
@@ -848,7 +959,6 @@ impl SpillReader {
         if crc.finalize() != checksum {
             return Err(corrupt(path, "block checksum mismatch"));
         }
-        self.bytes_read += (BLOCK_HEADER + stored) as u64;
         self.starts = starts;
         self.position = 0;
         Ok(())
@@ -869,24 +979,7 @@ impl SpillReader {
         Ok(())
     }
 
-    fn read_exact_hashed(
-        &mut self,
-        decoder: &mut Decoder,
-        output: &mut [u8],
-    ) -> Result<(), ExternalSortError> {
-        self.read_exact_raw(decoder, output)?;
-        self.record_hasher.update(output);
-        Ok(())
-    }
-
-    fn verify_complete(&mut self) -> Result<(), ExternalSortError> {
-        debug_assert_eq!(self.records_read, self.meta.record_count);
-        let mut trailing = [0_u8; 1];
-        match self.file.read(&mut trailing) {
-            Ok(0) => {}
-            Ok(_) => return Err(corrupt(&self.meta.path, "trailing bytes after spill end")),
-            Err(source) => return Err(io_error("check spill EOF", &self.meta.path, source)),
-        }
+    fn verify_complete(&self) -> Result<(), ExternalSortError> {
         if self.bytes_read != self.meta.byte_len
             || self.position != self.block.len()
             || self.starts != 0
@@ -898,31 +991,39 @@ impl SpillReader {
 
     fn next_frame(&mut self, decoder: &mut Decoder) -> Result<Option<Frame>, ExternalSortError> {
         crate::runtime::cancel::check().map_err(|_| ExternalSortError::Cancelled)?;
-        debug_assert_eq!(self.pending_payload, 0);
-        debug_assert!(!self.pending_crc);
         if self.records_read == self.meta.record_count {
             self.verify_complete()?;
             return Ok(None);
         }
 
-        self.record_hasher = Hasher::new();
-        let mut header = [0_u8; FRAME_HEADER_BYTES];
         self.refill(decoder)?;
         self.starts = self
             .starts
             .checked_sub(1)
             .ok_or_else(|| corrupt(&self.meta.path, "missing record start"))?;
-        self.read_exact_hashed(decoder, &mut header)?;
-        let key_len_raw = u32::from_le_bytes(header[0..4].try_into().unwrap());
-        let tie_len_raw = u32::from_le_bytes(header[4..8].try_into().unwrap());
-        let payload_len_raw = u32::from_le_bytes(header[8..12].try_into().unwrap());
-        let ordinal = u64::from_le_bytes(header[12..20].try_into().unwrap());
-        const {
-            assert!(size_of::<usize>() >= size_of::<u32>());
-        }
-        let key_len = key_len_raw as usize;
-        let tie_len = tie_len_raw as usize;
-        let payload_len = payload_len_raw as usize;
+        // Most headers can be decoded in place. Only a header crossing a
+        // block boundary needs to be reassembled, one bounded byte at a time.
+        type Header = (u32, u32, u32, u64);
+        let remaining = &self.block[self.position..];
+        let (key_len, tie_len, payload_len, ordinal) =
+            if let Ok((header, rest)) = postcard::take_from_bytes::<Header>(remaining) {
+                self.position = self.block.len() - rest.len();
+                header
+            } else {
+                let mut bytes = [0; MAX_FRAME_HEADER];
+                let mut ends = 0;
+                for byte in &mut bytes {
+                    self.read_exact_raw(decoder, std::slice::from_mut(byte))?;
+                    ends += usize::from(*byte < 128);
+                    if ends == 4 {
+                        break;
+                    }
+                }
+                postcard::from_bytes::<Header>(&bytes)
+                    .map_err(|_| corrupt(&self.meta.path, "invalid record header"))?
+            };
+        let (key_len, tie_len, payload_len) =
+            (key_len as usize, tie_len as usize, payload_len as usize);
         let head_bytes = size_of::<HeapNode>()
             .checked_add(key_len)
             .and_then(|bytes| bytes.checked_add(tie_len))
@@ -941,8 +1042,6 @@ impl SpillReader {
             ));
         }
         self.records_read += 1;
-        self.pending_payload = payload_len;
-        self.pending_crc = true;
         Ok(Some(Frame {
             key_len,
             head_len: key_len + tie_len,
@@ -960,43 +1059,9 @@ impl SpillReader {
             return Ok(false);
         };
         node.bytes.resize(frame.head_len, size_of::<HeapNode>())?;
-        self.read_exact_hashed(decoder, &mut node.bytes.data)?;
+        self.read_exact_raw(decoder, &mut node.bytes.data)?;
         node.frame = frame;
         Ok(true)
-    }
-
-    fn read_payload_chunk(
-        &mut self,
-        decoder: &mut Decoder,
-        output: &mut [u8],
-    ) -> Result<(), ExternalSortError> {
-        debug_assert!(output.len() <= self.pending_payload);
-        self.read_exact_hashed(decoder, output)?;
-        self.pending_payload -= output.len();
-        Ok(())
-    }
-
-    fn verify_record_crc(&mut self, decoder: &mut Decoder) -> Result<(), ExternalSortError> {
-        debug_assert_eq!(self.pending_payload, 0);
-        debug_assert!(self.pending_crc);
-        let mut crc_bytes = [0_u8; FRAME_TRAILER_BYTES];
-        self.read_exact_raw(decoder, &mut crc_bytes)?;
-        self.pending_crc = false;
-        let expected = u32::from_le_bytes(crc_bytes);
-        let actual = std::mem::replace(&mut self.record_hasher, Hasher::new()).finalize();
-        if actual != expected {
-            return Err(corrupt(&self.meta.path, "record checksum mismatch"));
-        }
-        Ok(())
-    }
-
-    fn read_payload(
-        &mut self,
-        decoder: &mut Decoder,
-        bytes: &mut [u8],
-    ) -> Result<(), ExternalSortError> {
-        self.read_payload_chunk(decoder, bytes)?;
-        self.verify_record_crc(decoder)
     }
 }
 
@@ -1094,6 +1159,19 @@ where
     fn append(&mut self, record: &R, target: usize) -> Result<(), ExternalSortError> {
         let ordinal = self.input_records;
         let limit = self.memory_budget.limit_bytes();
+        // Leave room to compress a full run even when several consumers
+        // grow simultaneously. A single oversized row may use the full limit.
+        let reserve = writer_bytes();
+        self.buffer.credit.progress_reserve_bytes = if self.buffer.credit.accounted_bytes
+            >= BLOCK_BYTES
+            && !self.buffer.records.is_empty()
+            && allows_compression(limit)
+        {
+            reserve
+        } else {
+            0
+        };
+        let target = target.min(limit - self.buffer.credit.progress_reserve_bytes);
         let mut result = self.buffer.append(
             &self.codec,
             record,
@@ -1152,7 +1230,13 @@ where
         }
         self.buffer.sort();
         let path = self.next_run_path(0);
-        let mut writer = SpillWriter::create(path, self.memory_budget, 0)?;
+        let mut writer = SpillWriter::create(
+            &self.workspace,
+            path,
+            self.memory_budget,
+            self.memory_budget.limit_bytes(),
+            0,
+        )?;
         let data = &self.buffer.data;
         for record in &self.buffer.records {
             crate::runtime::cancel::check().map_err(|_| ExternalSortError::Cancelled)?;
@@ -1164,7 +1248,6 @@ where
             )?;
         }
         let run = writer.finish()?;
-        self.workspace.register(run.byte_len);
         self.runs.push(run);
         self.buffer = RunBuffer::new(self.memory_budget);
         Ok(())
@@ -1181,36 +1264,39 @@ where
     /// Estimates the memory headroom needed for a spilled `finish()` pass so
     /// optional sink workers scale down instead of starving external merging.
     pub(crate) fn spilled_finish_headroom_bytes(&self) -> usize {
-        if self.is_in_memory() {
-            return 0;
-        }
-        let cost = MergeCost::for_runs(&self.runs);
-        let width = self.runs.len().min(self.merge_width());
-        let worst = self
-            .runs
-            .iter()
-            .map(|run| run.max_head_bytes.saturating_add(run.max_block))
-            .max()
-            .unwrap();
-        let shared = cost.buffers() - cost.blocks;
-        worst
-            .saturating_mul(width)
-            .saturating_add(shared)
-            .saturating_add(cost.payload)
+        MergeCost::for_runs(&self.runs).sink_for_width(self.merge_width())
     }
 
     pub(crate) fn reserve_for_sink(
         &mut self,
         bytes: usize,
     ) -> Result<MemoryCredit, ExternalSortError> {
-        // A partial run already on disk needs the remaining buffer to join it.
-        // Otherwise, retain the in-memory run when it fits alongside the sink.
-        if self.is_in_memory()
+        // Keep a sorted tail when the sink and merge can both make progress.
+        if bytes.saturating_add(self.spilled_finish_headroom_bytes())
+            <= available_bytes(self.memory_budget)
             && let Some(credit) = self.memory_budget.try_acquire_now(bytes, 0)?
         {
             return Ok(credit);
         }
         self.spill()?;
+        let free = available_bytes(self.memory_budget);
+        // A mandatory sink such as a BAM index can leave too little room
+        // even for two readers. Reframe before giving up the decoder credit.
+        let cost = MergeCost::for_runs(&self.runs);
+        if let Some(remaining) = free.checked_sub(bytes)
+            && !allows_compression(remaining)
+            && remaining < cost.sink_for_width(2)
+        {
+            self.runs = merge_pass(
+                std::mem::take(&mut self.runs),
+                self.merge_width(),
+                self.memory_budget,
+                &self.workspace,
+                &mut self.next_run_index,
+                1,
+                Some(remaining.saturating_sub(cost.payload)),
+            )?;
+        }
         Ok(self.memory_budget.reserve_now(bytes)?)
     }
 
@@ -1264,7 +1350,13 @@ where
             return Ok(());
         }
 
-        self.spill()?;
+        if !self.buffer.records.is_empty()
+            && MergeCost::for_runs(&self.runs).sink() > available_bytes(self.memory_budget)
+        {
+            self.spill()?;
+        } else {
+            self.buffer.sort();
+        }
         let available = available_bytes(self.memory_budget);
         let mut generation = 1_u32;
         let fan_in = self.merge_width();
@@ -1274,9 +1366,10 @@ where
                 current,
                 fan_in,
                 self.memory_budget,
-                &mut self.workspace,
+                &self.workspace,
                 &mut self.next_run_index,
                 generation,
+                None,
             )?;
             generation += 1;
         }
@@ -1285,12 +1378,18 @@ where
             |key: &[u8], tie: &[u8], payload: &[u8]| consume(&self.codec, key, tie, payload);
         let output_records = match self.runs.as_slice() {
             [] => 0,
-            [run] => drain_one(run, mode, &mut emit, self.memory_budget)?,
-            runs => merge_to_sink(runs, mode, &mut emit, self.memory_budget)?,
+            [run] if self.buffer.records.is_empty() => {
+                drain_one(&self.workspace, run, mode, &mut emit, self.memory_budget)?
+            }
+            runs => merge_to_sink(
+                &self.workspace,
+                &self.buffer,
+                runs,
+                mode,
+                &mut emit,
+                self.memory_budget,
+            )?,
         };
-        for run in &self.runs {
-            self.workspace.remove(run)?;
-        }
         debug_assert_eq!(output_records, self.input_records);
         Ok(())
     }
@@ -1335,6 +1434,7 @@ fn open_file_limit() -> Option<u64> {
 #[derive(Default, Clone, Copy)]
 struct MergeCost {
     blocks: usize,
+    worst_reader: usize,
     compressed: usize,
     heads: usize,
     payload: usize,
@@ -1348,6 +1448,9 @@ impl MergeCost {
     fn add(self, run: &RunMeta) -> Self {
         Self {
             blocks: self.blocks.saturating_add(run.max_block),
+            worst_reader: self
+                .worst_reader
+                .max(run.max_head_bytes.saturating_add(run.max_block)),
             compressed: self.compressed.max(run.max_compressed),
             heads: self.heads.saturating_add(run.max_head_bytes),
             payload: self.payload.max(run.max_payload_bytes),
@@ -1368,6 +1471,15 @@ impl MergeCost {
         self.buffers().saturating_add(self.heads)
     }
 
+    fn sink_for_width(self, width: usize) -> usize {
+        self.sink().min(
+            self.worst_reader
+                .saturating_mul(width)
+                .saturating_add(self.buffers() - self.blocks)
+                .saturating_add(self.payload),
+        )
+    }
+
     fn sink(self) -> usize {
         self.intermediate().saturating_add(self.payload)
     }
@@ -1381,16 +1493,21 @@ fn merge_pass(
     runs: Vec<RunMeta>,
     fan_in: usize,
     memory_budget: &MemoryBudget,
-    workspace: &mut Workspace<'_>,
+    workspace: &Workspace<'_>,
     next_run_index: &mut u64,
     generation: u32,
+    reframe_for: Option<usize>,
 ) -> Result<Vec<RunMeta>, ExternalSortError> {
     let available = available_bytes(memory_budget);
     let mut next = Vec::new();
     let mut start = 0;
-    // If only the descriptor limit prevents the final merge, combine just
-    // enough inputs to reach it. Carry the rest unchanged to the next pass.
-    let mut reductions = if runs.len() > fan_in && MergeCost::for_runs(&runs).sink() <= available {
+    // A pending sink reservation requires rewriting even singleton groups
+    // to a smaller block size. When only the descriptor limit prevents the
+    // final merge, combine just enough inputs to reach it.
+    let mut reductions = if reframe_for.is_none()
+        && runs.len() > fan_in
+        && MergeCost::for_runs(&runs).sink() <= available
+    {
         runs.len() - fan_in
     } else {
         runs.len() - 1
@@ -1405,7 +1522,12 @@ fn merge_pass(
             }
             end += 1;
         }
-        if end <= start + 1 {
+        if end == start && reframe_for.is_some() {
+            return Err(ExternalSortError::Configuration(
+                "memory budget cannot reframe spill".to_owned(),
+            ));
+        }
+        if end <= start + 1 && reframe_for.is_none() {
             next.push(runs[start].clone());
             start += 1;
         } else {
@@ -1416,15 +1538,13 @@ fn merge_pass(
                 workspace,
                 next_run_index,
                 generation,
+                reframe_for.unwrap_or(available),
             )?);
-            for run in group {
-                workspace.remove(run)?;
-            }
             reductions -= group.len() - 1;
             start = end;
         }
     }
-    if next.len() == runs.len() {
+    if next.len() == runs.len() && reframe_for.is_none() {
         return Err(ExternalSortError::Configuration(
             "memory budget cannot admit two spill readers".to_owned(),
         ));
@@ -1435,24 +1555,33 @@ fn merge_pass(
 fn merge_to_run(
     runs: &[RunMeta],
     memory_budget: &MemoryBudget,
-    workspace: &mut Workspace<'_>,
+    workspace: &Workspace<'_>,
     next_run_index: &mut u64,
     generation: u32,
+    read_limit: usize,
 ) -> Result<RunMeta, ExternalSortError> {
     let mut decoder = Decoder::new(runs, memory_budget)?;
     let index = *next_run_index;
     *next_run_index += 1;
     let path = workspace.run_path(generation, index);
-    let mut writer = SpillWriter::create(path, memory_budget, MergeCost::for_runs(runs).heads)?;
-    let mut readers = open_readers(runs)?;
-    let mut copy_buffer = [0_u8; COPY_BUFFER_BYTES];
+    let mut writer = SpillWriter::create(
+        workspace,
+        path,
+        memory_budget,
+        read_limit,
+        MergeCost::for_runs(runs).heads,
+    )?;
+    let mut readers: Vec<_> = runs
+        .iter()
+        .map(|run| SpillReader::open(run.clone(), workspace))
+        .collect();
     merge_heads(
         &mut readers,
         &mut decoder,
         memory_budget,
         |node, reader, decoder| {
             // The spill-to-spill copy needs the key and tie bytes to stay live.
-            writer.write_from_reader(node, reader, decoder, &mut copy_buffer)
+            writer.write_from_reader(node, reader, decoder)
         },
     )?;
     let output = writer.finish()?;
@@ -1460,7 +1589,6 @@ fn merge_to_run(
         output.record_count,
         runs.iter().map(|run| run.record_count).sum::<u64>()
     );
-    workspace.register(output.byte_len);
     Ok(output)
 }
 
@@ -1472,13 +1600,18 @@ enum ReadMode {
 }
 
 fn merge_to_sink(
+    workspace: &Workspace<'_>,
+    tail: &RunBuffer,
     runs: &[RunMeta],
     mode: ReadMode,
     emit: &mut impl FnMut(&[u8], &[u8], &[u8]) -> Result<(), ExternalSortError>,
     memory_budget: &MemoryBudget,
 ) -> Result<u64, ExternalSortError> {
     let mut decoder = Decoder::new(runs, memory_budget)?;
-    let mut readers = open_readers(runs)?;
+    let mut readers: Vec<_> = runs
+        .iter()
+        .map(|run| SpillReader::open(run.clone(), workspace))
+        .collect();
     // The merge plan admits all heads and one maximum payload. Borrowed
     // sinks keep the winning head live and reuse this slot across all runs.
     let mut payload = RowBytes::new(memory_budget);
@@ -1488,41 +1621,67 @@ fn merge_to_sink(
             0,
         )?;
     }
-    merge_heads(
+    let mut rows = tail.records.iter().peekable();
+    let count = merge_heads(
         &mut readers,
         &mut decoder,
         memory_budget,
         |node, reader, decoder| {
+            while let Some(row) = rows.next_if(|row| {
+                compare_order(
+                    row.key(&tail.data),
+                    row.tie(&tail.data),
+                    row.ordinal,
+                    node.key(),
+                    node.tie(),
+                    node.frame.ordinal,
+                )
+                .is_lt()
+            }) {
+                crate::runtime::cancel::check().map_err(|_| ExternalSortError::Cancelled)?;
+                emit(
+                    row.key(&tail.data),
+                    row.tie(&tail.data),
+                    row.payload(&tail.data),
+                )?;
+            }
             match mode {
-                ReadMode::Key => {
-                    reader.verify_record_crc(decoder)?;
-                    emit(node.key(), &[], &[])
-                }
+                ReadMode::Key => emit(node.key(), &[], &[]),
                 ReadMode::Payload => {
                     // Let owned sinks reserve everything outside the exact payload
                     // and the remaining heap heads, even after a large outlier.
                     node.bytes.resize(node.frame.payload_len, 0)?;
-                    reader.read_payload(decoder, &mut node.bytes.data)?;
+                    reader.read_exact_raw(decoder, &mut node.bytes.data)?;
                     emit(&[], &[], &node.bytes.data)
                 }
                 ReadMode::Parts => {
                     let bytes = &mut payload.data[..node.frame.payload_len];
-                    reader.read_payload(decoder, bytes)?;
+                    reader.read_exact_raw(decoder, bytes)?;
                     emit(node.key(), node.tie(), bytes)
                 }
             }
         },
-    )
+    )?;
+    for row in rows {
+        crate::runtime::cancel::check().map_err(|_| ExternalSortError::Cancelled)?;
+        emit(
+            row.key(&tail.data),
+            row.tie(&tail.data),
+            row.payload(&tail.data),
+        )?;
+    }
+    Ok(count + tail.records.len() as u64)
 }
 
 fn drain_one(
+    workspace: &Workspace<'_>,
     run: &RunMeta,
     mode: ReadMode,
     emit: &mut impl FnMut(&[u8], &[u8], &[u8]) -> Result<(), ExternalSortError>,
     memory_budget: &MemoryBudget,
 ) -> Result<u64, ExternalSortError> {
     let mut decoder = Decoder::new(std::slice::from_ref(run), memory_budget)?;
-    let mut reader = SpillReader::open(run.clone())?;
+    let mut reader = SpillReader::open(run.clone(), workspace);
     let mut output_records = 0_u64;
     let mut row = RowBytes::new(memory_budget);
     if mode == ReadMode::Parts {
@@ -1532,16 +1691,16 @@ fn drain_one(
         if mode != ReadMode::Parts {
             row.resize(frame.head_len.max(frame.payload_len), 0)?;
         }
-        reader.read_exact_hashed(&mut decoder, &mut row.data[..frame.head_len])?;
+        reader.read_exact_raw(&mut decoder, &mut row.data[..frame.head_len])?;
         if mode == ReadMode::Payload {
             // Overwrite the head to preserve the tight max(head, payload) drain.
             row.resize(frame.payload_len, 0)?;
-            reader.read_payload(&mut decoder, &mut row.data)?;
+            reader.read_exact_raw(&mut decoder, &mut row.data)?;
             emit(&[], &[], &row.data)?;
         } else {
             let (head, tail) = row.data.split_at_mut(frame.head_len);
             let payload = &mut tail[..frame.payload_len];
-            reader.read_payload(&mut decoder, payload)?;
+            reader.read_exact_raw(&mut decoder, payload)?;
             let (key, tie) = head.split_at(frame.key_len);
             emit(key, tie, payload)?;
         }
@@ -1582,12 +1741,6 @@ fn merge_heads(
 fn available_bytes(memory_budget: &MemoryBudget) -> usize {
     let snapshot = memory_budget.snapshot();
     snapshot.limit_bytes.saturating_sub(snapshot.current_bytes)
-}
-
-fn open_readers(runs: &[RunMeta]) -> Result<Vec<SpillReader>, ExternalSortError> {
-    runs.iter()
-        .map(|run| SpillReader::open(run.clone()))
-        .collect()
 }
 
 fn head_memory_bytes(key_len: usize, tie_len: usize) -> usize {
@@ -1727,8 +1880,15 @@ mod tests {
 
     fn read_and_verify(meta: RunMeta) -> Result<Vec<Vec<u8>>, ExternalSortError> {
         let budget = MemoryBudget::new(4096).unwrap();
+        let tracker = SpillDiskTracker::new();
+        let workspace = Workspace::create(meta.path.parent().unwrap(), &tracker).unwrap();
+        let path = workspace.run_path(0, 0);
+        fs::copy(&meta.path, &path).unwrap();
+        workspace.register(meta.byte_len);
+        let meta = RunMeta { path, ..meta };
         let mut payloads = Vec::new();
         drain_one(
+            &workspace,
             &meta,
             ReadMode::Payload,
             &mut |_, _, payload| {
@@ -1743,11 +1903,19 @@ mod tests {
     #[test]
     fn compressed_blocks_bound_large_records_and_share_one_decoder() {
         let root = tempfile::tempdir().unwrap();
+        let tracker = SpillDiskTracker::new();
+        let workspace = Workspace::create(root.path(), &tracker).unwrap();
         let budget = MemoryBudget::new(8 << 20).unwrap();
         let mut runs = Vec::new();
         for index in 0..4 {
-            let mut writer =
-                SpillWriter::create(root.path().join(index.to_string()), &budget, 0).unwrap();
+            let mut writer = SpillWriter::create(
+                &workspace,
+                workspace.path.join(index.to_string()),
+                &budget,
+                budget.limit_bytes(),
+                0,
+            )
+            .unwrap();
             let compressor = writer.block.compressor.as_ref().unwrap();
             assert_eq!(
                 budget.snapshot().current_bytes,
@@ -1776,6 +1944,8 @@ mod tests {
         assert_eq!(exact.snapshot().current_bytes, 0);
         let mut count = 0;
         merge_to_sink(
+            &workspace,
+            &RunBuffer::new(&budget),
             &runs,
             ReadMode::Parts,
             &mut |key, tie, payload| {
@@ -1794,6 +1964,8 @@ mod tests {
     #[test]
     fn raw_and_compressed_blocks_reject_damage_before_delivery() {
         let root = tempfile::tempdir().unwrap();
+        let tracker = SpillDiskTracker::new();
+        let workspace = Workspace::create(root.path(), &tracker).unwrap();
         let budget = MemoryBudget::new(8 << 20).unwrap();
         let mut state = 1_u64;
         let noise: Vec<u8> = (0..BLOCK_BYTES * 2)
@@ -1805,7 +1977,14 @@ mod tests {
             })
             .collect();
         for (payload, compressible) in [(noise, false), (vec![7; BLOCK_BYTES * 2], true)] {
-            let mut writer = SpillWriter::create(root.path().join("blocks"), &budget, 0).unwrap();
+            let mut writer = SpillWriter::create(
+                &workspace,
+                workspace.path.join("blocks"),
+                &budget,
+                budget.limit_bytes(),
+                0,
+            )
+            .unwrap();
             writer
                 .write_record(b"key", b"tie", u64::MAX, &payload)
                 .unwrap();
@@ -1815,6 +1994,7 @@ mod tests {
             assert_eq!(stored < BLOCK_BYTES, compressible);
             let drain = || {
                 drain_one(
+                    &workspace,
                     &meta,
                     ReadMode::Parts,
                     &mut |key, tie, bytes| {
@@ -1832,6 +2012,7 @@ mod tests {
                 let mut damaged = original.clone();
                 damaged[offset] ^= 1;
                 fs::write(&meta.path, damaged).unwrap();
+                workspace.register(meta.byte_len);
                 assert!(matches!(
                     drain(),
                     Err(ExternalSortError::CorruptSpill { .. })
@@ -1843,6 +2024,163 @@ mod tests {
                 Err(ExternalSortError::CorruptSpill { .. })
             ));
             assert_eq!(budget.snapshot().current_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn segments_are_reclaimed_while_later_blocks_are_still_live() {
+        let root = tempfile::tempdir().unwrap();
+        let tracker = SpillDiskTracker::new();
+        let workspace = Workspace::create(root.path(), &tracker).unwrap();
+        let budget = MemoryBudget::new(4 << 20).unwrap();
+        let mut writer = SpillWriter::create(
+            &workspace,
+            workspace.run_path(0, 0),
+            &budget,
+            budget.limit_bytes(),
+            0,
+        )
+        .unwrap();
+        let mut state = 17_u64;
+        let payload: Vec<_> = (0..BLOCK_BYTES)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        for id in 0..144 {
+            writer.write_record(b"x", &[], id, &payload).unwrap();
+        }
+        let run = writer.finish().unwrap();
+        let second = run.segment_path(SEGMENT_BYTES);
+        assert_eq!(fs::metadata(&run.path).unwrap().len(), SEGMENT_BYTES);
+        assert_eq!(
+            fs::metadata(&second).unwrap().len(),
+            run.byte_len - SEGMENT_BYTES
+        );
+        assert_eq!(tracker.high_water_bytes(), run.byte_len);
+        let mut reclaimed = false;
+        let count = drain_one(
+            &workspace,
+            &run,
+            ReadMode::Payload,
+            &mut |_, _, bytes| {
+                assert_eq!(bytes, payload);
+                if !run.path.exists() && second.exists() {
+                    assert_eq!(
+                        tracker.current_bytes.load(AtomicOrdering::Relaxed),
+                        run.byte_len - SEGMENT_BYTES
+                    );
+                    reclaimed = true;
+                }
+                Ok(())
+            },
+            &budget,
+        )
+        .unwrap();
+        assert_eq!(count, 144);
+        assert!(reclaimed);
+        assert!(!second.exists());
+        assert_eq!(tracker.current_bytes.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(budget.snapshot().current_bytes, 0);
+    }
+
+    #[test]
+    fn parallel_spills_merge_the_sorted_tail_without_writing_it() {
+        let rows: Vec<_> = (0..18_000_u32)
+            .map(|id| TestRecord {
+                key: (id * 31) % 63,
+                tie: id % 5,
+                payload: id.to_le_bytes().to_vec(),
+            })
+            .collect();
+        let mut expected = rows.clone();
+        expected.sort_by_key(|row| (row.key, row.tie));
+        for threads in [1, 3] {
+            let root = tempfile::tempdir().unwrap();
+            let config = ExternalSortConfig {
+                temp_root: root.path().to_owned(),
+                run_budget_divisor: 4,
+                merge_fan_in: 2,
+            };
+            let budget = MemoryBudget::with_sort_threads(128 << 20, threads).unwrap();
+            let tracker = SpillDiskTracker::new();
+            let mut sorter = ExternalSorter::new(TestCodec, &config, &budget, &tracker).unwrap();
+            for (i, row) in rows.iter().enumerate() {
+                sorter.push(row.clone()).unwrap();
+                if i == 5999 || i == 11999 {
+                    sorter.spill().unwrap();
+                }
+            }
+            let bytes = tracker.high_water_bytes();
+            let _sink = sorter.reserve_for_sink(4096).unwrap();
+            assert_eq!(sorter.runs.len(), 2);
+            assert_eq!(sorter.buffer.records.len(), 6000);
+            let mut output = Vec::new();
+            sorter
+                .finish(|row| {
+                    output.push(row);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(output, expected);
+            assert_eq!(tracker.high_water_bytes(), bytes);
+            assert_eq!(tracker.current_bytes.load(AtomicOrdering::Relaxed), 0);
+            assert!(fs::read_dir(root.path()).unwrap().next().is_none());
+        }
+    }
+
+    #[test]
+    fn compressed_merge_adapts_to_reduced_memory_and_cleans_up_on_cancel() {
+        let root = tempfile::tempdir().unwrap();
+        let config = ExternalSortConfig {
+            temp_root: root.path().to_owned(),
+            run_budget_divisor: 4,
+            merge_fan_in: ADAPTIVE_FAN_IN,
+        };
+        for cancel in [false, true] {
+            let budget = MemoryBudget::new(8 << 20).unwrap();
+            let tracker = SpillDiskTracker::new();
+            let mut sorter = ExternalSorter::new(TestCodec, &config, &budget, &tracker).unwrap();
+            for id in (0..12).rev() {
+                sorter
+                    .push(TestRecord {
+                        key: id,
+                        tie: 1,
+                        payload: vec![id as u8; BLOCK_BYTES],
+                    })
+                    .unwrap();
+                sorter.spill().unwrap();
+            }
+            let held = budget.reserve_now(7 << 20).unwrap();
+            assert!(!can_merge_to_sink(
+                &sorter.runs,
+                12,
+                available_bytes(&budget)
+            ));
+            let mut count = 0;
+            let result = sorter.finish_with(ReadMode::Parts, |_, _, _, bytes| {
+                let row = TestCodec.decode_record(bytes).unwrap();
+                assert_eq!(row.key, count);
+                count += 1;
+                if cancel && count == 3 {
+                    return Err(ExternalSortError::Cancelled);
+                }
+                Ok(())
+            });
+            if cancel {
+                assert!(matches!(result, Err(ExternalSortError::Cancelled)));
+            } else {
+                result.unwrap();
+                assert_eq!(count, 12);
+            }
+            drop(sorter);
+            drop(held);
+            assert_eq!(budget.snapshot().current_bytes, 0);
+            assert_eq!(tracker.current_bytes.load(AtomicOrdering::Relaxed), 0);
+            assert!(fs::read_dir(root.path()).unwrap().next().is_none());
         }
     }
 
@@ -2129,10 +2467,17 @@ mod tests {
     #[test]
     fn variable_width_merge_releases_outliers_and_preserves_the_tight_drain() {
         let root = tempfile::tempdir().unwrap();
+        let tracker = SpillDiskTracker::new();
+        let workspace = Workspace::create(root.path(), &tracker).unwrap();
         let seed_run = |name: &str, ids: [u8; 2]| {
-            let mut writer =
-                SpillWriter::create(root.path().join(name), &MemoryBudget::new(1950).unwrap(), 0)
-                    .unwrap();
+            let mut writer = SpillWriter::create(
+                &workspace,
+                workspace.path.join(name),
+                &MemoryBudget::new(1950).unwrap(),
+                1950,
+                0,
+            )
+            .unwrap();
             for id in ids {
                 // The longest key and tie never coincide in one record.
                 let key = vec![id; [700, 175, 1, 66][usize::from(id)]];
@@ -2161,6 +2506,7 @@ mod tests {
         let single_io = runs[0].max_block;
         let mut ids = Vec::new();
         drain_one(
+            &workspace,
             &runs[0],
             ReadMode::Payload,
             &mut |_, _, p| {
@@ -2176,11 +2522,12 @@ mod tests {
         // Too little space for all heap heads AND the sink payload: the
         // existing plan must still progress via an intermediate merged run.
         assert!(!can_merge_to_sink(&runs, 2, budget.limit_bytes()));
-        let tracker = SpillDiskTracker::new();
-        let mut workspace = Workspace::create(root.path(), &tracker).unwrap();
-        let merged = merge_to_run(&runs, &budget, &mut workspace, &mut 0, 1).unwrap();
+        seed_run("even", [0, 2]);
+        let merged =
+            merge_to_run(&runs, &budget, &workspace, &mut 0, 1, budget.limit_bytes()).unwrap();
         ids.clear();
         drain_one(
+            &workspace,
             &merged,
             ReadMode::Payload,
             &mut |_, _, p| {
@@ -2194,10 +2541,13 @@ mod tests {
         assert_eq!(budget.snapshot().current_bytes, 0);
 
         // At the normal direct-merge budget the large payload is released
-        // before the last row, rather than carried through the entire merge.
+        // before the last row.
+        let runs = [seed_run("even", [0, 2]), seed_run("odd", [1, 3])];
         let budget = MemoryBudget::new(4096).unwrap();
         ids.clear();
         merge_to_sink(
+            &workspace,
+            &RunBuffer::new(&budget),
             &runs,
             ReadMode::Payload,
             &mut |_, _, p| {
@@ -2224,7 +2574,10 @@ mod tests {
 
         // When a sink stops, the popped node contains a payload, not keys.
         // It must not be compared with the remaining run while propagating Err.
+        let runs = [seed_run("even", [0, 2]), seed_run("odd", [1, 3])];
         let error = merge_to_sink(
+            &workspace,
+            &RunBuffer::new(&budget),
             &runs,
             ReadMode::Payload,
             &mut |_, _, p| {
@@ -2257,6 +2610,47 @@ mod tests {
         assert_eq!(output, vec![record(0, 0), huge, record(2, 0)]);
         assert!(tracker.high_water_bytes() > 0);
         assert!(budget.snapshot().peak_bytes <= budget.snapshot().limit_bytes);
+    }
+
+    #[test]
+    fn large_sink_reservation_reframes_before_releasing_decoder_memory() {
+        let root = tempfile::tempdir().unwrap();
+        let config = ExternalSortConfig {
+            temp_root: root.path().to_owned(),
+            run_budget_divisor: 4,
+            merge_fan_in: 2,
+        };
+        let budget = MemoryBudget::new(8 << 20).unwrap();
+        let tracker = SpillDiskTracker::new();
+        for (remaining, compressed) in [(32 << 10, false), (144 << 10, true), (240 << 10, true)] {
+            let mut sorter = ExternalSorter::new(TestCodec, &config, &budget, &tracker).unwrap();
+            for i in (0..5).rev() {
+                for _ in 0..5000 {
+                    sorter.push(record(i, 1)).unwrap();
+                }
+                sorter.spill().unwrap();
+            }
+            assert!(sorter.runs.iter().all(|r| r.max_compressed > 0));
+            let credit = sorter
+                .reserve_for_sink(budget.limit_bytes() - remaining)
+                .unwrap();
+            assert!(sorter
+                .runs
+                .iter()
+                .all(|r| (r.max_compressed > 0) == compressed));
+            let mut count = 0;
+            sorter
+                .finish(|row| {
+                    assert_eq!(row.key, count / 5000);
+                    count += 1;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(count, 25000);
+            drop(credit);
+            assert_eq!(budget.snapshot().current_bytes, 0);
+            assert_eq!(tracker.current_bytes.load(AtomicOrdering::Relaxed), 0);
+        }
     }
 
     #[test]
@@ -2385,7 +2779,7 @@ mod tests {
 
         // Single bit flip in payload (same length, same record count)
         let mut flipped = original;
-        let payload_byte = FRAME_HEADER_BYTES + 4 + 4 + 12;
+        let payload_byte = BLOCK_HEADER + 4 + 4 + 4 + 12;
         flipped[payload_byte] ^= 1;
         let flipped_path = root.path().join("flipped.run");
         fs::write(&flipped_path, &flipped).unwrap();
