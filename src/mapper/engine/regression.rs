@@ -575,7 +575,7 @@ fn known_origins_survive_search_and_select_the_true_fragment() {
     assert_eq!(checked, 30);
 }
 use crate::mapper::record::build_record_shell;
-fn adapter_pair(a: &[u8], b: &[u8]) -> crate::input::InputBatch {
+pub(super) fn adapter_pair(a: &[u8], b: &[u8]) -> crate::input::InputBatch {
     let dir = tempfile::tempdir().unwrap();
     let [first, second] = ["one.fq", "two.fq"].map(|name| dir.path().join(name));
     fastq(&first, a);

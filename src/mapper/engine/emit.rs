@@ -50,6 +50,18 @@ pub(crate) struct Hypothesis {
 }
 
 impl Hypothesis {
+    pub(super) fn overlap_length(&self) -> Option<usize> {
+        self.sources
+            .iter()
+            .flat_map(|s| &s.intervals)
+            .find_map(|run| {
+                let [Some(x), Some(y)] = run.read_start else {
+                    return None;
+                };
+                Some(x as usize + y as usize + 1)
+            })
+    }
+
     pub(super) fn path_bytes(&self) -> usize {
         use crate::runtime::memory::vec_bytes;
         vec_bytes(&self.sources)
@@ -528,8 +540,9 @@ fn mask_insertions(record: &FragmentRecord<&[u8]>, source: &mut AlignedSource) {
             });
         }
     }
-    let base = |column: &AlignedInterval| {
-        ReadRole::ALL.into_iter().find_map(|role| {
+    // A shift must preserve the observation of every contributor.
+    let bases = |column: &AlignedInterval| {
+        ReadRole::ALL.map(|role| {
             let offset = column.read_start[role.index()]?;
             let mut b = record.raw_read(role)?.sequence[offset as usize].to_ascii_uppercase();
             if source.orientation.reverses(role) {
@@ -556,7 +569,7 @@ fn mask_insertions(record: &FragmentRecord<&[u8]>, source: &mut AlignedSource) {
         for j in (0..start).rev() {
             if !columns[j].is_match()
                 || columns[j].reference_end() != columns[j + 1].reference_start
-                || base(&columns[j]) != base(&columns[j + len])
+                || bases(&columns[j]) != bases(&columns[j + len])
             {
                 break;
             }
@@ -565,7 +578,7 @@ fn mask_insertions(record: &FragmentRecord<&[u8]>, source: &mut AlignedSource) {
         for j in i..columns.len() {
             if !columns[j].is_match()
                 || columns[j - 1].reference_end() != columns[j].reference_start
-                || base(&columns[j]) != base(&columns[j - len])
+                || bases(&columns[j]) != bases(&columns[j - len])
             {
                 break;
             }
@@ -1346,6 +1359,23 @@ mod tests {
                 .sum::<usize>()
         };
         assert_eq!((count(ReadRole::R1), count(ReadRole::R2)), (2, 1));
+    }
+
+    #[test]
+    fn shared_insertions_compare_both_contributors_in_either_order() {
+        // In reference order the inserted column is (A,C) or (C,A)
+        // and its neighbouring match is (C,C).
+        for (left, right) in [(b"AC", b"GG"), (b"CC", b"GT"), (b"CC", b"GG")] {
+            let batch = super::super::regression::adapter_pair(left, right);
+            let raw = batch.fragment(0).unwrap();
+            let interpretation = FragmentInterpreter::new([MateAdapter::None; 2]).interpret(raw);
+            let record = build_record_shell(FragmentEvidenceView::new(raw, &interpretation));
+            let mut ins = interval(100, Some(0), Some(1), 1);
+            ins.op = AlignedOp::Insertion;
+            let mut s = source(0, ARM, vec![ins, interval(100, Some(1), Some(0), 1)]);
+            mask_insertions(&record, &mut s);
+            assert_eq!(s.intervals[1].is_certain(), left != b"CC" || right != b"GG");
+        }
     }
 
     #[test]

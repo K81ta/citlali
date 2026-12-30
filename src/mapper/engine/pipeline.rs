@@ -2801,12 +2801,7 @@ impl Pipeline {
             result = joint;
         }
         if let Some(best) = result.hits.first() {
-            for run in best.sources.iter().flat_map(|s| &s.intervals) {
-                if let [Some(x), Some(y)] = run.read_start {
-                    result.reference_length = Some(x as usize + y as usize + 1);
-                    break;
-                }
-            }
+            result.reference_length = best.overlap_length().or(result.reference_length);
         }
         result.certified = certified && result.clear_lead();
         Ok(result)
@@ -3105,19 +3100,21 @@ fn trace(job: &Job<'_>, result: &Choices, reference: &CanonicalReference, overla
     }
     let count = anchors.len();
     diag::anchors(anchors);
-    let relation = if let Some(n) = overlap {
-        format!("overlap:{n}")
-    } else if job.raw.reads().len() == 1 {
-        "single_end".into()
-    } else {
-        "separated".into()
+    let relation = |length| {
+        if let Some(n) = length {
+            format!("overlap:{n}")
+        } else if job.raw.reads().len() == 1 {
+            "single_end".into()
+        } else {
+            "separated".into()
+        }
     };
     diag::searched([count, if overlap.is_some() { count } else { 0 }, 1]);
     // capture consumes the winner's sources. Apply its stable tie order
     // and identity test here while every source is still available.
     let winner = result.hits.iter().min_by(|a, b| emit::compare(a, b));
     diag::placement(|| PlacementTrace {
-        selected_relation: Some(relation.clone()),
+        selected_relation: Some(relation(overlap)),
         witnesses: winner
             .into_iter()
             .chain(
@@ -3128,7 +3125,7 @@ fn trace(job: &Job<'_>, result: &Choices, reference: &CanonicalReference, overla
             )
             .map(|h| WitnessTrace {
                 score: emit::fixed_score(h.score, MARGIN),
-                relation: relation.clone(),
+                relation: relation(h.overlap_length()),
                 components: h
                     .sources
                     .iter()
