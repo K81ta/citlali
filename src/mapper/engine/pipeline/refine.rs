@@ -204,12 +204,7 @@ impl Job<'_> {
                 let hit = |m: usize| {
                     let p = &job.parts[m];
                     let s = p.source(ctx.reference, arm, starts[m], 0..p.raw.len(), &[])?;
-                    Some(Hypothesis {
-                        score: p.perfect() - loss[m],
-                        sources: vec![s],
-                        unseen: None,
-                        split_bounds: vec![],
-                    })
+                    Some(Hypothesis::new(p.perfect() - loss[m], vec![s]))
                 };
                 let Some((_, path)) = hit(0).and_then(|l| job.merge(&l, &hit(1)?)) else {
                     continue;

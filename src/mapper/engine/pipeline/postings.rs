@@ -1,9 +1,6 @@
 //! Schedule and consume the unvisited suffixes of a query's posting
 //! lists. Discovery and proof refinement own the same per-arm cursor.
-use super::super::{
-    ring,
-    verify::{CostProfile, NeutralProfile},
-};
+use super::super::{ring, verify::NeutralProfile};
 use super::*;
 
 pub(super) const MAX_TARGET: usize = 32;
@@ -241,7 +238,6 @@ impl Search {
         let index = search_index(ctx, self.read.arm);
         let reference = ctx.reference;
         let query = &self.read;
-        let costs = CostProfile::new(query);
         let neutral = ctx.mode == AnalysisMode::Meth;
         let strict = floor > 24;
         let mut both = (strict && neutral).then(|| NeutralProfile::new(query, reference));
@@ -313,10 +309,10 @@ impl Search {
                 let score = if x < 0 {
                     None
                 } else if !neutral {
-                    costs
-                        .score(reference, &mut contigs, x as u64, limit, reverse)
+                    query
+                        .mismatch_cost(reference, &mut contigs, x as u64, limit, reverse)
                         .map(|loss| (-(loss as i32), State::Scored))
-                } else if (strict && !costs.can_reach(reference, x as u64, limit, true, reverse))
+                } else if (strict && !query.can_reach(reference, x as u64, limit, true, reverse))
                     || contigs.locate(x as u64, n).is_none()
                 {
                     None

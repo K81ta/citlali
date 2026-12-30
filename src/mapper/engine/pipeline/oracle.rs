@@ -261,11 +261,8 @@ fn marginal_limits_cover_randomized_shared_paths_and_junctions() {
                         );
                     }
                 }
-                let [left, right] = paths.map(|sources| Hypothesis {
-                    score: fragment::score(ctx, evidence, &sources),
-                    sources,
-                    unseen: None,
-                    split_bounds: Vec::new(),
+                let [left, right] = paths.map(|sources| {
+                    Hypothesis::new(fragment::score(ctx, evidence, &sources), sources)
                 });
                 let (_, merged) = overlap::merge(&left, &right).unwrap();
                 let actual = fragment::score(ctx, evidence, &merged);

@@ -28,6 +28,15 @@ pub(crate) struct Hypothesis {
 }
 
 impl Hypothesis {
+    pub(super) fn new(score: i32, sources: Vec<AlignedSource>) -> Self {
+        Self {
+            score,
+            sources,
+            unseen: None,
+            split_bounds: Vec::new(),
+        }
+    }
+
     pub(super) fn overlap_length(&self) -> Option<usize> {
         self.sources
             .iter()
@@ -937,9 +946,9 @@ mod tests {
         }
     }
     fn pair(x: u64, y: u64) -> Hypothesis {
-        Hypothesis {
-            score: 300,
-            sources: vec![source(
+        Hypothesis::new(
+            300,
+            vec![source(
                 0,
                 ARM,
                 vec![
@@ -947,9 +956,7 @@ mod tests {
                     interval(y, None, Some(79), 77),
                 ],
             )],
-            unseen: None,
-            split_bounds: vec![],
-        }
+        )
     }
 
     fn retained(a: Range<u32>) -> Hypothesis {
@@ -1112,23 +1119,23 @@ mod tests {
 
     #[test]
     fn shifted_junction_keeps_origin_confidence_but_withholds_boundary_bases() {
-        let split = |shift: u32| Hypothesis {
-            score: 120,
-            sources: vec![
-                source(0, ARM, vec![interval(100, Some(3), None, 40 + shift)]),
-                source(
-                    0,
-                    ARM,
-                    vec![interval(
-                        500 + u64::from(shift),
-                        Some(43 + shift),
-                        None,
-                        37 - shift,
-                    )],
-                ),
-            ],
-            unseen: None,
-            split_bounds: vec![],
+        let split = |shift: u32| {
+            Hypothesis::new(
+                120,
+                vec![
+                    source(0, ARM, vec![interval(100, Some(3), None, 40 + shift)]),
+                    source(
+                        0,
+                        ARM,
+                        vec![interval(
+                            500 + u64::from(shift),
+                            Some(43 + shift),
+                            None,
+                            37 - shift,
+                        )],
+                    ),
+                ],
+            )
         };
         let a = run(vec![split(3), split(0)], None).into_record();
         assert!(a.equal_best_distinct_identity);

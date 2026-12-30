@@ -53,8 +53,8 @@ impl Evidence {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Outcome<T = Evidence> {
-    Complete(T),
+pub(crate) enum Outcome {
+    Complete(Evidence),
     OverLimit,
     OutsideContig,
 }
@@ -388,16 +388,7 @@ pub(super) fn weighted_loss(weights: u64, mask: u64) -> u32 {
     (pairs.wrapping_mul(0x0101_0101_0101_0101) >> 56) as u32
 }
 
-/// Packed penalties in both phases, shared by repeat and flank verification.
-pub(super) struct CostProfile<'a> {
-    query: &'a Prepared,
-}
-
-impl<'a> CostProfile<'a> {
-    pub(super) fn new(query: &'a Prepared) -> Self {
-        Self { query }
-    }
-
+impl Prepared {
     /// Reject a full diagonal by a lower bound on its mismatch cost.
     /// Allow ambiguous reference codes to agree with any contained
     /// allele. For non-directional reads permit every C/T and A/G
@@ -428,18 +419,18 @@ impl<'a> CostProfile<'a> {
         neutral: bool,
         reverse: bool,
     ) -> Option<u32> {
-        if !self.query.packable {
+        if !self.packable {
             return None;
         }
         let phase = (start & 1) as usize;
-        let count = (phase + self.query.len).div_ceil(16);
+        let count = (phase + self.len).div_ceil(16);
         let byte = (start / 2) as usize;
         let bytes = reference.packed_bases().get(byte..byte + count * 8)?;
         let chunks = bytes.as_chunks::<8>().0;
         let mut cost = 0;
         for w in 0..count {
             let i = if reverse { count - w - 1 } else { w };
-            let word = &self.query.phases[phase][i];
+            let word = &self.phases[phase][i];
             let packed = u64::from_ne_bytes(chunks[i]);
             if EXACT && !CanonicalReference::definite(packed) {
                 return None;
@@ -458,7 +449,7 @@ impl<'a> CostProfile<'a> {
     }
 
     #[inline]
-    pub(super) fn score(
+    pub(super) fn mismatch_cost(
         &self,
         reference: &CanonicalReference,
         cursor: &mut ContigCursor<'_>,
@@ -470,8 +461,8 @@ impl<'a> CostProfile<'a> {
         if cost.is_some_and(|v| v > limit) {
             return None;
         }
-        cursor.locate(start, self.query.len as u64)?;
-        cost.or_else(|| match self.query.scalar(reference, start, limit) {
+        cursor.locate(start, self.len as u64)?;
+        cost.or_else(|| match self.scalar(reference, start, limit) {
             Outcome::Complete(ev) => Some(ev.cost),
             _ => None,
         })
@@ -479,14 +470,14 @@ impl<'a> CostProfile<'a> {
 }
 
 pub(super) struct FlankProfile<'a> {
-    costs: CostProfile<'a>,
+    query: &'a Prepared,
     split_mask: [u64; 2],
 }
 
 impl<'a> FlankProfile<'a> {
     pub(super) fn new(query: &'a Prepared) -> Self {
         Self {
-            costs: CostProfile::new(query),
+            query,
             split_mask: std::array::from_fn(|phase| {
                 let offset = (query.len / 2 + phase) % 16;
                 (0..offset).fold(0, |mask, i| mask | (1 << (4 * lane(i))))
@@ -501,7 +492,7 @@ impl<'a> FlankProfile<'a> {
         start: i64,
         limits: [u32; 2],
     ) -> Option<[u32; 2]> {
-        let q = self.costs.query;
+        let q = self.query;
         let start = u64::try_from(start).ok()?;
         cursor.locate(start, q.len as u64)?;
         let phase = (start & 1) as usize;
@@ -744,7 +735,7 @@ mod tests {
                                 };
                                 assert_eq!(q.verify_words(&reference, start, limit), want);
                                 for reverse in [false, true] {
-                                    let cost = CostProfile::new(&q).score(
+                                    let cost = q.mismatch_cost(
                                         &reference,
                                         &mut ContigCursor::new(&reference),
                                         start,
@@ -807,17 +798,15 @@ mod tests {
                             &phred,
                             &costs,
                         );
-                        let profile = CostProfile::new(&q);
                         for start in (-1..=100).chain(460..=481) {
                             for limit in [0, 8, 64, u32::MAX] {
-                                let expected = match q.verify(&reference, start, limit) {
-                                    Outcome::Complete(ev) => Outcome::Complete(ev.cost),
-                                    Outcome::OutsideContig => Outcome::OutsideContig,
-                                    Outcome::OverLimit => Outcome::OverLimit,
+                                let wanted = match q.verify(&reference, start, limit) {
+                                    Outcome::Complete(ev) => Some(ev.cost),
+                                    Outcome::OutsideContig | Outcome::OverLimit => None,
                                 };
-                                if let Outcome::Complete(cost) = expected {
+                                if let Some(cost) = wanted {
                                     for reverse in [false, true] {
-                                        assert!(profile.can_reach(
+                                        assert!(q.can_reach(
                                             &reference,
                                             start as u64,
                                             cost,
@@ -827,13 +816,8 @@ mod tests {
                                     }
                                 }
                                 for reverse in [false, true] {
-                                    let wanted = if let Outcome::Complete(c) = expected {
-                                        Some(c)
-                                    } else {
-                                        None
-                                    };
                                     assert_eq!(
-                                        profile.score(
+                                        q.mismatch_cost(
                                             &reference,
                                             &mut ContigCursor::new(&reference),
                                             start as u64,
@@ -931,8 +915,7 @@ mod tests {
                             (2 * n as i32 - neutral_score(q, start as i64, &ev, &reference)) as u32;
                         for actual in &queries {
                             for reverse in [true, false] {
-                                assert!(CostProfile::new(actual)
-                                    .can_reach(&reference, start, cost, true, reverse));
+                                assert!(actual.can_reach(&reference, start, cost, true, reverse));
                             }
                         }
                     }

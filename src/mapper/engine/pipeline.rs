@@ -393,6 +393,21 @@ impl Query {
                 })
         })
     }
+    fn hit_source(
+        &self,
+        reference: &CanonicalReference,
+        arm: Arm,
+        hit: &Hit,
+    ) -> Option<AlignedSource> {
+        self.source(
+            reference,
+            arm,
+            hit.reference.start,
+            hit.read.clone(),
+            &hit.ops,
+        )
+    }
+
     fn source(
         &self,
         reference: &CanonicalReference,
@@ -902,26 +917,11 @@ impl Choices {
         if score < 24 || sources.is_empty() {
             return;
         }
-        let h = Hypothesis {
-            score,
-            sources,
-            unseen: None,
-            split_bounds: Vec::new(),
-        };
-        self.store(h, mate_limit(), true);
+        self.store(Hypothesis::new(score, sources), mate_limit(), true);
     }
     fn offer_rescue(&mut self, score: i32, source: AlignedSource, first: bool) -> bool {
         let old = self.hits.len();
-        self.store(
-            Hypothesis {
-                score,
-                sources: vec![source],
-                unseen: None,
-                split_bounds: vec![],
-            },
-            mate_limit(),
-            true,
-        );
+        self.store(Hypothesis::new(score, vec![source]), mate_limit(), true);
         let added = self.hits.len() > old;
         #[cfg(feature = "diagnostics")]
         if added {
@@ -948,14 +948,7 @@ impl Choices {
     fn missing_flank(&self, q: &Query) -> bool {
         self.hits.first().is_some_and(|h| {
             h.sources.len() == 1
-                && h.sources[0]
-                    .intervals
-                    .iter()
-                    .filter(|r| r.op != AlignedOp::Deletion)
-                    .map(|r| r.length as usize)
-                    .sum::<usize>()
-                    + residual::MIN_LOCAL_ARM
-                    <= q.bases.len()
+                && consumed_query_len(&h.sources[0]) + residual::MIN_LOCAL_ARM <= q.bases.len()
         })
     }
 
@@ -1014,6 +1007,15 @@ fn hit_scores(ctx: MapperRunContext<'_>, query: &Prepared, hit: &Hit) -> (i32, i
         (hit.score, 0)
     };
     (raw - residual::clip_cost(hit, query.bases().len()), delta)
+}
+
+fn consumed_query_len(source: &AlignedSource) -> usize {
+    source
+        .intervals
+        .iter()
+        .filter(|i| i.op != AlignedOp::Deletion)
+        .map(|i| i.length as usize)
+        .sum()
 }
 
 fn source_arm(s: &AlignedSource) -> Arm {
@@ -1228,11 +1230,7 @@ impl Pipeline {
                     let mut opposing = 0;
                     let mut other_arm = arm;
                     if ctx.mode == AnalysisMode::Meth {
-                        other_arm.chemistry = if arm.chemistry == ChemistryComparison::C2T {
-                            ChemistryComparison::G2A
-                        } else {
-                            ChemistryComparison::C2T
-                        };
+                        other_arm.chemistry = opposite(arm.chemistry);
                     }
                     for (offset, tile) in tiles() {
                         let pos = start + offset as i64;
@@ -1316,16 +1314,7 @@ impl Pipeline {
                     && let Some(source) = q.source(reference, search.read.arm, start, 0..n, &[])
                 {
                     let score = q.perfect() - ev.cost as i32;
-                    out.store(
-                        Hypothesis {
-                            score,
-                            sources: vec![source],
-                            unseen: None,
-                            split_bounds: vec![],
-                        },
-                        mate_limit(),
-                        false,
-                    );
+                    out.store(Hypothesis::new(score, vec![source]), mate_limit(), false);
                     if out.hits.len() > witnesses() {
                         out.rank();
                         limit = (q.perfect() - out.hits[witnesses() - 1].score) as u32;
@@ -1694,22 +1683,19 @@ impl Pipeline {
             // terminal gaps, even if no competing start was discovered.
             let repair =
                 split && i == 0 && !compete && (best <= q.perfect() - 16 || evidence.is_none());
-            let hit = if repair {
-                self.corridor.align(reference, query, profile(), start)
-            } else if compete {
-                self.corridor
-                    .align_above(reference, query, profile(), start, floor)
+            let hit = if repair || compete {
+                self.corridor.align_above(
+                    reference,
+                    query,
+                    profile(),
+                    start,
+                    if repair { 0 } else { floor },
+                )
             } else {
                 None
             };
             if let Some(h) = &hit
-                && let Some(s) = q.source(
-                    reference,
-                    query.arm,
-                    h.reference.start,
-                    h.read.clone(),
-                    &h.ops,
-                )
+                && let Some(s) = q.hit_source(reference, query.arm, h)
             {
                 let (score, delta) = hit_scores(ctx, query, h);
                 if ctx.mode == AnalysisMode::Meth {
@@ -1731,13 +1717,8 @@ impl Pipeline {
                     h,
                     profile(),
                     &mut self.corridor.scratch,
-                ) && let Some(s) = q.source(
-                    reference,
-                    query.arm,
-                    other.reference.start,
-                    other.read.clone(),
-                    &other.ops,
-                ) {
+                ) && let Some(s) = q.hit_source(reference, query.arm, &other)
+                {
                     result.offer(hit_scores(ctx, query, &other).0, vec![s]);
                 }
             }
@@ -1780,12 +1761,7 @@ impl Pipeline {
         Self::resolve_into(q, ctx, &diags, false, &mut result);
         result.rank();
         if let Some(best) = result.hits.first().filter(|h| h.sources.len() == 1) {
-            let placed: usize = best.sources[0]
-                .intervals
-                .iter()
-                .filter(|i| i.op != AlignedOp::Deletion)
-                .map(|i| i.length as usize)
-                .sum();
+            let placed = consumed_query_len(&best.sources[0]);
             // An unassigned high-quality tail can clear the reporting
             // threshold on its own. Even a rejected secondary origin leaves
             // uncertainty about this tail, independent of the main source.
@@ -1826,9 +1802,7 @@ impl Pipeline {
             let sources: Option<Vec<_>> = r
                 .pieces
                 .iter()
-                .map(|(arm, h)| {
-                    q.source(reference, *arm, h.reference.start, h.read.clone(), &h.ops)
-                })
+                .map(|(arm, h)| q.hit_source(reference, *arm, h))
                 .collect();
             if let Some(sources) = sources {
                 if ctx.mode == AnalysisMode::Meth && !discordant {
@@ -1889,7 +1863,9 @@ impl Pipeline {
             + corridor_start(inward_edge(anchor, first), extra, contig.base_length);
         let sub = prepare_query(arm, &q.bases[r.clone()], &q.phred[r.clone()], &COSTS);
         let index = search_index(ctx, arm);
-        let hits = self.corridor.rescue(ctx.reference, index, &sub, pos, gap);
+        let hits = self
+            .corridor
+            .rescue(ctx.reference, index, &sub, pos, gap, None);
         if hits.is_empty() {
             return false;
         }
@@ -2078,7 +2054,7 @@ impl Pipeline {
                     break;
                 }
             }
-            let hits = self.corridor.rescue_side(
+            let hits = self.corridor.rescue(
                 ctx.reference,
                 index,
                 query,
@@ -2091,17 +2067,13 @@ impl Pipeline {
                 if score < 24 {
                     continue;
                 }
-                if let Some(source) = q.source(
-                    ctx.reference,
-                    arm,
-                    h.reference.start,
-                    h.read.clone(),
-                    &h.ops,
-                ) && if first {
-                    agreement(&source, anchor, gap)
-                } else {
-                    agreement(anchor, &source, gap)
-                } {
+                if let Some(source) = q.hit_source(ctx.reference, arm, h)
+                    && if first {
+                        agreement(&source, anchor, gap)
+                    } else {
+                        agreement(anchor, &source, gap)
+                    }
+                {
                     rescued |= found.offer_rescue(score, source, first);
                 }
             }
@@ -2797,13 +2769,7 @@ impl Pipeline {
             let [s] = h.sources.as_slice() else {
                 return false;
             };
-            s.intervals
-                .iter()
-                .filter(|r| r.op != AlignedOp::Deletion)
-                .map(|r| r.length as usize)
-                .sum::<usize>()
-                + residual::MIN_LOCAL_ARM
-                > q.raw.len()
+            consumed_query_len(s) + residual::MIN_LOCAL_ARM > q.raw.len()
         });
         let limited = dna && aligned && clear && !result.certified;
         let shortened = job.raw.reads().any(|r| r.sequence().len() > q.raw.len());
@@ -3108,12 +3074,7 @@ fn trace(job: &Job<'_>, result: &Choices, reference: &CanonicalReference, overla
                                 component_offset: 0,
                             })
                         });
-                        let length = s
-                            .intervals
-                            .iter()
-                            .filter(|i| i.op != AlignedOp::Deletion)
-                            .map(|i| i.length as usize)
-                            .sum();
+                        let length = consumed_query_len(s);
                         SpanTrace::new(s, length, [super::banded_sw::W; 2], reads)
                     })
                     .collect(),
