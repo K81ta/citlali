@@ -67,17 +67,17 @@ These workloads fit comfortably on a 16 GB machine. Allow extra disk space for F
 
 Run `citlali --version` to see the formats your executable reads. The reference version is also in `manifest.json` under the prepared directory.
 
-| Reference | Compatibility with CITLALI 0.4 |
+| Reference | Compatibility with CITLALI 0.5 |
 | --- | --- |
 | Format 5, `meth` with `CTLMETH1` | Use for any supported methylation library. |
 | Format 5, `dna` with `CTLDNA01` | Use for ordinary DNA. |
-| Pre-0.4 references, including Format 4 | Rebuild from the original FASTA. |
+| Pre-0.5 references, including Format 4 | Rebuild from the original FASTA. |
 | Older q-gram DNA indexes, including development builds marked Format 5 | Rebuild the DNA index even if the manifest version matches. |
 
 Prepare a new directory and keep the old one while earlier jobs still depend on it. Omit `-i` to build both indexes.
 
 ```sh
-citlali prepare genome.fa.gz -o refs/genome-v04
+citlali prepare genome.fa.gz -o refs/genome-v05
 ```
 
 Saved mappings have a separate format, currently 9. Keep the producing executable and matching reference if you plan to [re-export older runs](troubleshooting.md#recover-a-run).
