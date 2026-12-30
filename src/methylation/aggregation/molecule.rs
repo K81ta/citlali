@@ -9,7 +9,7 @@ use crate::fragment_record::{
 };
 use crate::input::ReadRole;
 use crate::methylation::{
-    context::{reference_context, Conversion},
+    context::{classified_context, ClassifiedContext, Conversion},
     CytosineContext,
 };
 use crate::reference::CanonicalReference;
@@ -399,6 +399,14 @@ struct Site {
     context: CytosineContext,
 }
 
+#[derive(Clone, Copy)]
+struct WeightedSite {
+    tile: Tile,
+    site: Site,
+    weight: i128,
+    is_cpy: bool,
+}
+
 impl Tile {
     fn key(self, site: Site) -> MethylationSiteKey {
         MethylationSiteKey {
@@ -460,6 +468,8 @@ type StateCounts = [u32; 3];
 struct ContigTotals {
     contig: u64,
     contexts: [StateCounts; 4],
+    /// Resolved CC and CT calls, methylated then unmethylated.
+    cpy: [u32; 2],
 }
 
 /// The final site calls of one molecule.
@@ -486,26 +496,30 @@ impl MolecularEvidence {
         }
     }
 
-    fn new(weights: &mut [(Tile, Site, i128)], all_sites: bool) -> Self {
+    fn new(weights: &mut [WeightedSite], all_sites: bool) -> Self {
         // Molecules can be scored before duplicate selection. Multiple
         // correspondences to a single cytosine always belong in the same call.
-        weights.sort_unstable_by_key(|&(tile, site, _)| (tile.contig, tile.start, site));
-        let mut totals = Vec::<ContigTotals>::new();
+        weights.sort_unstable_by_key(|row| (row.tile, row.site));
+        let mut totals = Vec::<ContigTotals>::with_capacity(usize::from(!weights.is_empty()));
         let mut tiles = Vec::new();
-        for chunk in weights.chunk_by(|a, b| a.0 == b.0) {
-            let tile = chunk[0].0;
+        for chunk in weights.chunk_by(|a, b| a.tile == b.tile) {
+            let tile = chunk[0].tile;
             if totals.last().is_none_or(|last| last.contig != tile.contig) {
                 totals.push(ContigTotals {
                     contig: tile.contig,
                     contexts: Default::default(),
+                    cpy: [0; 2],
                 });
             }
-            let contexts = &mut totals.last_mut().expect("just pushed").contexts;
+            let counts = totals.last_mut().expect("just pushed");
             let mut calls = Vec::new();
-            for rows in chunk.chunk_by(|a, b| a.1 == b.1) {
-                let weight = rows.iter().map(|&(_, _, weight)| weight).sum();
-                let (site, call) = (rows[0].1, MolecularState::from_weight(weight));
-                contexts[site.context as usize][call as usize] += 1;
+            for rows in chunk.chunk_by(|a, b| a.site == b.site) {
+                let weight = rows.iter().map(|row| row.weight).sum();
+                let (site, call) = (rows[0].site, MolecularState::from_weight(weight));
+                counts.contexts[site.context as usize][call as usize] += 1;
+                let cpy = rows[0].is_cpy;
+                counts.cpy[0] += u32::from(cpy && call == MolecularState::Methylated);
+                counts.cpy[1] += u32::from(cpy && call == MolecularState::Unmethylated);
                 if all_sites || site.context == CytosineContext::Cg {
                     calls.push((site, call));
                 }
@@ -606,7 +620,7 @@ pub(crate) struct EvidenceBuilder<'a> {
     length_bins: bool,
     metrics: MolecularMethylationMetrics,
     mbias: Option<MbiasAccumulator>,
-    weights: Vec<(Tile, Site, i128)>,
+    weights: Vec<WeightedSite>,
     weights_credit: MemoryAccount,
 }
 
@@ -839,8 +853,8 @@ impl EvidenceBuilder<'_> {
                 if terminal_excluded && mbias.is_none() {
                     continue;
                 }
-                let Some(context) =
-                    reference_context(self.reference, contig, reference_coordinate, chemistry)
+                let Some(ClassifiedContext { context, is_cpy }) =
+                    classified_context(self.reference, contig, reference_coordinate, chemistry)
                         .map_err(|error| EvidenceError::Invalid(error.to_string()))?
                 else {
                     continue;
@@ -911,7 +925,12 @@ impl EvidenceBuilder<'_> {
                     .filter_map(|(key, observation)| {
                         retained[key.role.index()].then_some(observation)
                     });
-                weights.push((tile, site, signed_weight(kept)));
+                weights.push(WeightedSite {
+                    tile,
+                    site,
+                    weight: signed_weight(kept),
+                    is_cpy,
+                });
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -919,6 +938,10 @@ impl EvidenceBuilder<'_> {
         if !confidence_eligible {
             self.metrics.confidence_rejected_fragments += 1;
         }
+        // Reduction can only decrease the number of calls in any u32 counter.
+        u32::try_from(weights.len()).map_err(|_| {
+            EvidenceError::Invalid("too many weighted observations in one fragment".into())
+        })?;
         let mut molecular = MolecularEvidence::new(weights, self.all_sites);
         // Keep scratch between records only when the worker has room for it.
         if self.weights_credit.ensure(vec_bytes(weights)).is_err() {
@@ -1280,6 +1303,73 @@ impl<'a, 'stats> Reducer<'a, 'stats> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::methylation::context::reference_context;
+
+    fn weighted(tile: Tile, site: Site, weight: i128) -> WeightedSite {
+        WeightedSite {
+            tile,
+            site,
+            weight,
+            is_cpy: false,
+        }
+    }
+
+    #[test]
+    fn cpy_is_counted_after_consensus_and_survives_candidate_encoding() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(size_of::<Site>(), 4);
+            assert_eq!(size_of::<WeightedSite>(), 48);
+            assert_eq!(size_of::<MolecularEvidence>(), 72);
+            assert_eq!(size_of::<ContigTotals>(), 64);
+        }
+        let row = |contig, offset, weight| WeightedSite {
+            tile: Tile { contig, start: 0 },
+            site: Site {
+                offset,
+                orientation: GenomicOrientation::Reverse,
+                context: CytosineContext::Chh,
+            },
+            weight,
+            is_cpy: true,
+        };
+        let q = CALL_THRESHOLD_Q32;
+        let mut rows = [
+            row(0, 0, q - 1),
+            row(0, 0, q - 1),
+            row(0, 1, -q),
+            row(0, 2, q),
+            row(0, 2, -q),
+        ];
+        let single = MolecularEvidence::new(&mut rows, false);
+        assert_eq!(single.totals[0].cpy, [1, 1]);
+        assert_eq!(single.totals[0].contexts[2], [1, 1, 1]);
+        assert_eq!(single.heap_bytes(), size_of::<ContigTotals>());
+        let mut split = rows.to_vec();
+        split.extend((0..65536).map(|i| {
+            let mut entry = row(1, (i % TILE_SIZE) as u16, q);
+            entry.tile.start = i / TILE_SIZE * TILE_SIZE;
+            entry
+        }));
+        let evidence = MolecularEvidence::new(&mut split, false);
+        assert!(evidence.tiles.is_empty());
+        assert_eq!(evidence.totals[1].cpy, [65536, 0]);
+        assert_eq!(
+            evidence.heap_bytes(),
+            evidence.totals.capacity() * size_of::<ContigTotals>()
+        );
+        let bytes = postcard::to_allocvec(&evidence).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<MolecularEvidence>(&bytes).unwrap(),
+            evidence
+        );
+        assert_eq!(
+            postcard::to_allocvec(&MolecularEvidence::default())
+                .unwrap()
+                .len(),
+            4
+        );
+    }
 
     #[test]
     fn tile_counts_reuse_slots_without_losing_distinct_sites() {
@@ -1395,7 +1485,8 @@ mod tests {
                 orientation: GenomicOrientation::Forward,
                 context: CytosineContext::Cg,
             };
-            let evidence = MolecularEvidence::new(&mut [(tile, site, CALL_THRESHOLD_Q32)], false);
+            let evidence =
+                MolecularEvidence::new(&mut [weighted(tile, site, CALL_THRESHOLD_Q32)], false);
             consumer.push_group(evidence, 0)?;
             consumer.finish().map(|metrics| metrics.details)
         };
@@ -1444,7 +1535,8 @@ mod tests {
                 orientation,
                 context: CytosineContext::Cg,
             };
-            let evidence = MolecularEvidence::new(&mut [(tile, site, CALL_THRESHOLD_Q32)], true);
+            let evidence =
+                MolecularEvidence::new(&mut [weighted(tile, site, CALL_THRESHOLD_Q32)], true);
             consumer.push_group(evidence, contig).unwrap();
         }
         let coverage = consumer.finish().unwrap().details.cpg_coverage;
@@ -1526,7 +1618,7 @@ mod tests {
                         (_, 1) => -CALL_THRESHOLD_Q32,
                         _ => CALL_THRESHOLD_Q32,
                     };
-                    (tile, site, weight)
+                    weighted(tile, site, weight)
                 })
                 .collect::<Vec<_>>()
         };
@@ -1581,7 +1673,7 @@ mod tests {
                     .filter(|(_, site)| site.orientation == orientation)
                     .zip([Some(1), Some(0), None, Some(1), Some(-1), Some(1)])
                     .filter_map(|(&(tile, site), state)| {
-                        Some((tile, site, state? * sign * CALL_THRESHOLD_Q32))
+                        Some(weighted(tile, site, state? * sign * CALL_THRESHOLD_Q32))
                     })
                     .collect();
                 if orientation == GenomicOrientation::Reverse {
@@ -1714,9 +1806,9 @@ mod tests {
         let weak = CALL_THRESHOLD_Q32 - 1;
         let packed = MolecularEvidence::new(
             &mut [
-                (tile, site, weak),
-                (next, site, CALL_THRESHOLD_Q32),
-                (tile, site, weak),
+                weighted(tile, site, weak),
+                weighted(next, site, CALL_THRESHOLD_Q32),
+                weighted(tile, site, weak),
             ],
             false,
         );
@@ -1747,7 +1839,7 @@ mod tests {
         ] {
             let weights = molecule.iter().map(|&(quality, direction)| {
                 let observation = RawMethylationEvidence { quality, direction };
-                (tile, site, signed_weight(std::iter::once(observation)))
+                weighted(tile, site, signed_weight(std::iter::once(observation)))
             });
             let evidence = MolecularEvidence::new(&mut weights.collect::<Vec<_>>(), false);
             add(&evidence);
