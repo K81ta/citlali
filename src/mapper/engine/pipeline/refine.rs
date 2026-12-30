@@ -14,12 +14,8 @@ impl Choices {
         self.omitted = self.omitted.max(q.screened);
         self.unlocated = self.unlocated.max(q.screened);
         self.unseen = self.omitted;
-        self.copies = 0;
         for a in &q.arms {
             let d = a.decision;
-            if d.capped {
-                self.copies = self.copies.saturating_add(d.repeat_count);
-            }
             if d.capped || d.overflow {
                 self.unseen = self.unseen.max(Some(q.perfect() - d.exhausted_cost));
             }
@@ -52,7 +48,7 @@ impl Pipeline {
         budget: &mut usize,
     ) -> SearchResult<bool> {
         // Compare physical products, including shared refunds and the
-        // actual copy-dependent discordance cost. Do not spend a proof
+        // same global opening as final capture. Do not spend a proof
         // allowance once an explicit rival already blocks this margin.
         let best = self.pairs[0].0 .0;
         let prior = previous.and_then(|(_, p)| p.hits.first()).map(|h| h.score);

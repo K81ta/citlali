@@ -95,9 +95,8 @@ impl Job<'_> {
         let guards_b = guarded(b, q2, ReadRole::R2, guard_b);
         let evidence = FragmentEvidenceView::new(self.raw, &self.interpretation);
         let global = residual::global_split(ctx.mode, ctx.reference.base_count());
-        let copies = a.copies.saturating_add(b.copies);
-        // The extra origin pays for the global search and ceil(log2(copies + 1)).
-        let discordant = -global - (usize::BITS - copies.leading_zeros()) as i32;
+        // Repeat multiplicity affects discovery bounds, never physical ranking.
+        let discordant = -global;
         pairs.clear();
         let keep = 2 * witnesses();
         pairs.reserve_exact((2 * keep).min(a.hits.len() * b.hits.len()));

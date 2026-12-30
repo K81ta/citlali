@@ -716,7 +716,6 @@ struct Choices {
     one_edit: bool,
     best_overlap: Option<i32>,
     certified: bool,
-    copies: usize,
     uncertain_tail: bool,
     blocked: bool,
     reference_length: Option<usize>,
@@ -3539,6 +3538,52 @@ mod tests {
             }
             assert_eq!(actual.len(), 2);
             assert_eq!(expected.get_or_insert_with(|| actual.clone()), &actual);
+        }
+    }
+
+    #[test]
+    fn discordant_rank_is_independent_of_retrieval_multiplicity() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("idx");
+        let fasta = dir.path().join("genome.fa");
+        std::fs::write(&fasta, [b">target\n".as_slice(), TEMPLATE, b"\n"].concat()).unwrap();
+        crate::reference::prepare_reference(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let indexes =
+            SearchSpace::ALL.map(|space| SearchIndex::open(&root, space, &reference).unwrap());
+        let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+        let ctx = MapperRunContext {
+            reference: &reference,
+            index: &indexes,
+            mode: AnalysisMode::MethDirectional,
+            interpreter,
+        };
+        let batch = pair(TEMPLATE, 75, &[]);
+        let raw = batch.fragment(0).unwrap();
+        let mut job = Job::new(raw, interpreter.interpret_meth(raw));
+        let mut pipeline = Pipeline::default();
+        pipeline
+            .search(std::slice::from_mut(&mut job), ctx)
+            .unwrap();
+        let mut expected = None;
+        for (capped, count) in [(false, 0), (true, 1), (true, usize::MAX)] {
+            let mut events = Events::default();
+            let mut ends = [Choices::default(), Choices::default()];
+            for (q, end) in job.parts.iter_mut().zip(&mut ends) {
+                for arm in &mut q.arms {
+                    arm.decision.capped = capped;
+                    arm.decision.repeat_count = count;
+                }
+                *end = pipeline.place(q, ctx, &mut events).unwrap();
+            }
+            let mut pairs = Vec::new();
+            let pricing = job.price_pairs(ctx, 0, false, ends.each_ref(), &mut pairs);
+            assert_eq!(
+                pricing.discordant,
+                -residual::global_split(ctx.mode, reference.base_count())
+            );
+            assert_eq!(pairs[0].3, PairKind::Discordant);
+            assert_eq!(&pairs, expected.get_or_insert_with(|| pairs.clone()));
         }
     }
 
