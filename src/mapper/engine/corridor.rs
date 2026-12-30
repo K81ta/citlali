@@ -210,7 +210,7 @@ impl Corridor {
             (projected_start - origin as i64) as isize,
         );
         self.dp_calls += 1;
-        let score = band.score();
+        let score = band.score(floor);
         if score < floor {
             return None;
         }
@@ -534,6 +534,7 @@ impl Corridor {
         }
         self.screens.clear();
         self.screens.reserve_exact(self.peaks.len());
+        let mut floor = 0;
         for i in 0..self.peaks.len() {
             let (_, start) = self.peaks[i];
             let Some(offset) = self.window_for(
@@ -548,8 +549,9 @@ impl Corridor {
             };
             let band = Band::new(&profile, &self.converted, (start - offset) as isize);
             self.dp_calls += 1;
-            let score = band.score();
+            let score = band.score(floor);
             if score > 0 {
+                floor = floor.max(score - KEEP_WITHIN);
                 self.screens.push((Reverse(score), start));
             }
         }

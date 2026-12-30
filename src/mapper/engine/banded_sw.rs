@@ -187,12 +187,16 @@ impl<'a> Band<'a> {
         &padded[..len]
     }
 
+    /// Scores below the inclusive floor may return zero.
     #[inline]
-    pub(super) fn score(&self) -> i32 {
+    pub(super) fn score(&self, floor: i32) -> i32 {
+        if floor > 2 * self.profile.len as i32 {
+            return 0;
+        }
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
             // SAFETY: the CPU feature is checked at runtime.
-            return i32::from(unsafe { self.avx2() });
+            return i32::from(unsafe { self.avx2(floor.max(0) as i16) });
         }
         i32::from(self.scalar::<false>(&mut []).score)
     }
@@ -511,7 +515,7 @@ impl<'a> Band<'a> {
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn avx2(&self) -> i16 {
+    unsafe fn avx2(&self, floor: i16) -> i16 {
         use std::arch::x86_64::*;
         let zero = _mm256_setzero_si256();
         let open = _mm256_set1_epi16(OPEN);
@@ -588,6 +592,20 @@ impl<'a> Band<'a> {
                 left_shift(gap(h, l), (edge - OPEN).max(0)),
             );
             best = _mm256_max_epi16(best, _mm256_max_epi16(even, odd));
+            // The next anti-diagonal starts at padded row a+1. Even
+            // the leftmost lane can earn at most MATCH per remaining
+            // row. A gap cannot increase this upper bound.
+            if a % 16 == 15 {
+                let required = floor - (p.len + W - a - 1) as i16 * MATCH;
+                if best_edge < required
+                    && _mm256_movemask_epi8(_mm256_cmpgt_epi16(
+                        best,
+                        _mm256_set1_epi16(required - 1),
+                    )) == 0
+                {
+                    return 0;
+                }
+            }
         }
         let mut lanes = [0i16; W];
         // SAFETY: lanes holds exactly one unaligned 256-bit vector.
@@ -642,7 +660,11 @@ mod tests {
                 let band = Band::new(&profile, &reference[lo..len - hi], W as isize - lo as isize);
                 let expected = band.scalar::<false>(&mut []).score;
                 // SAFETY: checked AVX2 support above.
-                assert_eq!(unsafe { band.avx2() }, expected, "n={n}, lo={lo}, hi={hi}");
+                assert_eq!(unsafe { band.avx2(0) }, expected, "n={n}, lo={lo}, hi={hi}");
+                for floor in [expected, expected + 1, n as i16] {
+                    let score = band.score(i32::from(floor));
+                    assert!(score == i32::from(expected) || (score == 0 && expected < floor));
+                }
             }
         }
     }
@@ -751,7 +773,7 @@ mod tests {
         let band = Band::new(&profile, &reference, shift);
         let expected = band.scalar::<false>(&mut []).score;
         assert_eq!(
-            band.score(),
+            band.score(0),
             i32::from(expected),
             "n={}, m={}, shift={shift}",
             raw.len(),
