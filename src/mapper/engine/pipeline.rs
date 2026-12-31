@@ -937,17 +937,11 @@ impl Choices {
     fn augment(&mut self, newer: Self, q: &Query, reference: &CanonicalReference) {
         self.projections = newer.projections;
         self.deferred = newer.deferred;
-        // Reuse the incoming queues after closure. Preserve any older
-        // recipes if a caller augments before the next pair price.
-        fn append<T>(old: &mut Vec<T>, new: Vec<T>) {
-            if old.is_empty() {
-                *old = new;
-            } else {
-                old.extend(new);
-            }
-        }
-        append(&mut self.replay, newer.replay);
-        append(&mut self.pending, newer.pending);
+        // Only separated reads queue work, and close_affine drains both
+        // queues before pair refinement can replace the placement.
+        assert!(self.replay.is_empty() && self.pending.is_empty());
+        self.replay = newer.replay;
+        self.pending = newer.pending;
         self.trace_bound = self.trace_bound.max(newer.trace_bound);
         self.blocked |= newer.blocked;
         self.uncertain_tail |= newer.uncertain_tail;
