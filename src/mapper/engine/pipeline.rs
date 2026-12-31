@@ -2755,7 +2755,7 @@ impl Pipeline {
             }
             return Ok(paths.finish(a, ctx.reference));
         };
-        postings::coordinate([q1, q2], ctx, gap)?;
+        let mut budget = postings::coordinate([q1, q2], ctx, gap)?;
         // When both reads span the entire insert, pairing different copies
         // cannot explain a conflicting base as two independent observations.
         // Keep such pairs as discordant alternatives to the shared path.
@@ -2771,7 +2771,6 @@ impl Pipeline {
                         .into_iter()
                         .all(|role| mask.range(role).end == length as u64)
                 });
-        let mut budget = continuation_budget();
         if ctx.mode == AnalysisMode::Meth {
             q1.extend_alone(ctx)?;
             q2.extend_alone(ctx)?;

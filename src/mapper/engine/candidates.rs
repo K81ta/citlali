@@ -150,7 +150,7 @@ impl Repeats {
     pub(crate) fn rescue(
         &self,
         index: &MethIndex,
-        probe_budget: usize,
+        mut probe_budget: usize,
         candidate_cap: usize,
         mut emit: impl FnMut(i64),
     ) -> crate::search::Result<Rescue> {
@@ -161,7 +161,7 @@ impl Repeats {
             index.intersect_tag_runs(
                 first.clone(),
                 second.clone(),
-                probe_budget,
+                &mut probe_budget,
                 candidate_cap,
                 &mut emit,
             )?

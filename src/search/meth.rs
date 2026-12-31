@@ -1384,7 +1384,7 @@ impl MethIndex {
         &self,
         mut a: TagRun,
         mut b: TagRun,
-        mut probe_budget: usize,
+        probe_budget: &mut usize,
         candidate_cap: usize,
         mut emit: impl FnMut(i64),
     ) -> Result<(usize, bool)> {
@@ -1393,10 +1393,10 @@ impl MethIndex {
         }
         let skewed = b.range.len() / 8 >= a.range.len();
         let mut probe = |i: usize, offset: usize| {
-            if probe_budget == 0 {
+            if *probe_budget == 0 {
                 return Ok(None);
             }
-            probe_budget -= 1;
+            *probe_budget -= 1;
             self.projected_at(i, offset).map(Some)
         };
         let mut written = 0;
@@ -1960,7 +1960,7 @@ mod tests {
         rows[0] = (0, 4);
         rows[1] = (1, 1);
         let wide = synthetic(MethGeometry::new(20_000_000_000), &rows);
-        let intersect = |budget, end| {
+        let intersect = |mut budget, end| {
             wide.intersect_tag_runs(
                 TagRun {
                     range: 0..1,
@@ -1970,7 +1970,7 @@ mod tests {
                     range: 1..end,
                     read_offset: 0,
                 },
-                budget,
+                &mut budget,
                 1,
                 |_| unreachable!(),
             )
@@ -2015,10 +2015,12 @@ mod tests {
                 }
             }
             oracle.dedup();
-            let run = |budget, cap| {
+            let run = |mut budget, cap| {
                 let mut hits = vec![];
                 let (n, exhausted) = index
-                    .intersect_tag_runs(left.clone(), right.clone(), budget, cap, |x| hits.push(x))
+                    .intersect_tag_runs(left.clone(), right.clone(), &mut budget, cap, |x| {
+                        hits.push(x)
+                    })
                     .unwrap();
                 assert_eq!(n, hits.len());
                 assert!(oracle.starts_with(&hits));

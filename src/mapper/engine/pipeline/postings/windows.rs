@@ -318,11 +318,12 @@ fn query_mate(
             range: runs[i].1.clone(),
             read_offset: s.keys[runs[i].0].start(),
         };
+        remaining -= 1;
         if runs.len() > 1 {
             index.intersect_tag_runs(
                 run(0),
                 run(1),
-                remaining - 1,
+                &mut remaining,
                 config().candidate_cap,
                 |x| starts.push(x),
             )?;
@@ -330,8 +331,9 @@ fn query_mate(
         }
         if starts.is_empty() {
             starts.push(index.projected_at(runs[0].1.start, s.keys[runs[0].0].start())?);
+        } else {
+            remaining += 1;
         }
-        remaining = 0;
     }
     let charged = budget - remaining;
     s.continued += charged.saturating_sub(probes);
@@ -344,11 +346,24 @@ fn query_mate(
     Ok(())
 }
 
+// Return the fragment credit still available to continuation and proof
+// refinement. Non-directional discovery has private per-arm allowances.
 pub(in super::super) fn coordinate(
     [a, b]: [&mut Query; 2],
     ctx: MapperRunContext<'_>,
     gap: u64,
-) -> SearchResult<()> {
+) -> SearchResult<usize> {
+    discover_pair([a, b], ctx, gap)?;
+    let mut budget = continuation_budget();
+    if ctx.mode != AnalysisMode::Meth {
+        for s in a.arms.iter().chain(&b.arms) {
+            budget -= s.continued;
+        }
+    }
+    Ok(budget)
+}
+
+fn discover_pair([a, b]: [&mut Query; 2], ctx: MapperRunContext<'_>, gap: u64) -> SearchResult<()> {
     if a.coordinated || b.coordinated {
         return Ok(());
     }
@@ -495,7 +510,10 @@ mod tests {
                 arm,
             };
             assert!(a.postings(ctx, false, 75, 500, 17).contains(&(offset + 14)));
-            coordinate([left, right], ctx, 500).unwrap();
+            assert_eq!(
+                coordinate([left, right], ctx, 500).unwrap(),
+                continuation_budget()
+            );
             let s = left.arms.iter().find(|s| s.read.arm == arm).unwrap();
             assert!(
                 s.decision.capped && s.decision.rescue.uncertain && s.decision.rescue.exhausted
@@ -598,6 +616,107 @@ mod tests {
         assert!(s.runs.is_empty() && !s.decision.capped);
         assert_eq!(s.split_pruned, 0);
         assert_eq!(s.candidates.len(), first);
+    }
+
+    #[test]
+    fn coordinated_refinement_spends_only_the_unused_fragment_credit() {
+        use super::super::super::tests::{pair, TEMPLATE};
+        use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
+        use crate::search::{SearchIndex, SearchSpace};
+        use GenomicOrientation::{Forward, Reverse};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("index");
+        let fasta = dir.path().join("ref.fa");
+        let mut genome = b">repeat\n".to_vec();
+        genome.extend([&TEMPLATE[..50], &[b'N'; 25]].concat().repeat(1500));
+        genome.extend(TEMPLATE[..75].repeat(1000));
+        genome.extend(b"\n>opposite\n");
+        let opposite = TEMPLATE[85..]
+            .iter()
+            .rev()
+            .copied()
+            .map(crate::output::complement_base)
+            .collect::<Vec<_>>();
+        genome.extend(opposite.repeat(500));
+        genome.push(b'\n');
+        std::fs::write(&fasta, genome).unwrap();
+        crate::reference::prepare_reference(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let indexes = SearchSpace::ALL.map(|s| SearchIndex::open(&root, s, &reference).unwrap());
+        let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+        let batch = pair(TEMPLATE, 75, &[]);
+        let raw = batch.fragment(0).unwrap();
+        for mode in [
+            AnalysisMode::Dna,
+            AnalysisMode::MethDirectional,
+            AnalysisMode::MethPbat,
+        ] {
+            let ctx = MapperRunContext {
+                reference: &reference,
+                index: &indexes,
+                mode,
+                interpreter,
+            };
+            for flanks in [false, true] {
+                let mut job = Job::new(raw, interpreter.interpret_meth(raw));
+                Pipeline::default()
+                    .search(std::slice::from_mut(&mut job), ctx)
+                    .unwrap();
+                let [left, right] = job.parts.as_mut_slice() else {
+                    panic!()
+                };
+                // Isolate two arms without a compatible anchor. A single
+                // run uses a representative, two use a capped intersection.
+                for (q, orientation, length, count) in [
+                    (&mut *left, Forward, 2500, if flanks { 1 } else { 2 }),
+                    (&mut *right, Reverse, 500, 1),
+                ] {
+                    q.arms.retain(|a| a.read.arm.orientation == orientation);
+                    let s = &mut q.arms[0];
+                    s.price(ctx, true);
+                    s.runs.retain(|(_, r)| r.len() == length);
+                    s.runs.sort_by_key(|r| r.0);
+                    s.runs.truncate(count);
+                    assert_eq!(s.runs.len(), count, "{mode:?} {orientation:?}");
+                    s.keys = s.runs.iter().map(|(i, _)| s.keys[*i]).collect();
+                    for (i, r) in s.runs.iter_mut().enumerate() {
+                        r.0 = i;
+                    }
+                    s.candidates.clear();
+                    s.decision.intersected = false;
+                }
+                #[cfg(feature = "diagnostics")]
+                let probes = left.arms[0].decision.words[2];
+                let mut budget = coordinate([left, right], ctx, 500).unwrap();
+                #[cfg(feature = "diagnostics")]
+                assert_eq!(
+                    left.arms[0].decision.words[2] - probes,
+                    if flanks {
+                        1
+                    } else {
+                        2 * config().candidate_cap
+                    }
+                );
+                assert_eq!(budget, continuation_budget() - 500);
+                assert_eq!(right.arms[0].continued, 500);
+                assert_eq!(left.arms[0].continued, 0);
+                assert_eq!(left.arms[0].decision.intersected, !flanks);
+                assert_eq!(
+                    left.arms[0].candidates.len(),
+                    if flanks { 1 } else { config().candidate_cap }
+                );
+                let mut quota = 2 * arm_budget();
+                left.refine(ctx, [18; 2], 18, flanks, &mut budget, &mut quota)
+                    .unwrap();
+                assert_eq!(left.arms[0].continued, 2500);
+                assert_eq!(budget, continuation_budget() - 3000);
+                assert_eq!(left.arms[0].decision.capped, !flanks);
+                assert!(left.arms[0]
+                    .candidates
+                    .iter()
+                    .any(|c| c.score == 0 && c.state == State::Scored));
+            }
+        }
     }
 
     #[test]

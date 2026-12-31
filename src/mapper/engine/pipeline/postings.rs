@@ -527,12 +527,6 @@ impl Query {
     ) -> SearchResult<Refinement> {
         let mut change = Refinement::Unchanged;
         let keyless = self.keyless_orientation();
-        // In non-directional mode discovery spends the private arm
-        // credits. Proof refinement has a separate fragment allowance.
-        // Window probes never advanced the unvisited suffixes.
-        if self.coordinated && ctx.mode != AnalysisMode::Meth {
-            return Ok(change);
-        }
         for i in 0..self.arms.len() {
             let a = &self.arms[i];
             if !a.decision.capped || a.decision.overflow {
