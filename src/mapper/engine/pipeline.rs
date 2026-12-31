@@ -307,7 +307,7 @@ impl Query {
                 }
                 let read = &a.read;
                 let costs = read
-                    .priority
+                    .joint_priority
                     .as_ref()
                     .map_or(read.penalties(), |p| &p[..self.bases.len()]);
                 let loss = fragment::Profile::single(
@@ -371,7 +371,7 @@ impl Query {
             if arm.orientation == GenomicOrientation::Reverse {
                 costs[..self.bases.len()].reverse();
             }
-            read.priority = Some(costs);
+            read.joint_priority = Some(costs);
         }
         read
     }
@@ -384,7 +384,7 @@ impl Query {
     ) -> fragment::Profile<'a> {
         let neutral = ctx.mode == AnalysisMode::Meth;
         let arm = read.arm;
-        let extra = read.priority.as_ref().unwrap();
+        let extra = read.joint_priority.as_ref().unwrap();
         let columns = &mut scratch[..self.raw.len()];
         for (i, (col, r)) in columns.iter_mut().zip(&self.raw).enumerate() {
             *col = fragment::Column {
@@ -1787,7 +1787,7 @@ impl Pipeline {
                         search.read.verify(reference, c.projected_start, u32::MAX)
                     {
                         let (gain, clip) =
-                            if n >= 100 && ctx.mode != AnalysisMode::Dna && ev.cost > 8 {
+                            if search_config(ctx.mode).early_clip(&search.read) && ev.cost > 8 {
                                 super::ring::terminal_clip(&search.read, &ev)
                             } else {
                                 (0, 0)
@@ -1940,7 +1940,8 @@ impl Pipeline {
             prepaid = joint.clip_fee(e.mapping_mask());
             ceiling = joint.perfect() - prepaid;
             projections.retain_mut(|p| {
-                let score = if p.trim == 0 && prepaid == 0 && joint.canonical() {
+                debug_assert_eq!(p.trim, 0, "joint clips compete after full projection");
+                let score = if prepaid == 0 && joint.canonical() {
                     ceiling
                         - joint.projection_loss(
                             ctx,

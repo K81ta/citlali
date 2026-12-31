@@ -17,7 +17,7 @@ struct Word {
 pub(crate) struct Prepared {
     pub(crate) arm: Arm,
     pub(super) defer_repeats: bool,
-    pub(super) priority: Option<[u8; MAX_BASES]>,
+    pub(super) joint_priority: Option<[u8; MAX_BASES]>,
     len: usize,
     bases: [u8; MAX_BASES],
     quality: [u8; MAX_BASES],
@@ -61,7 +61,7 @@ pub(super) struct EditProfile<'a> {
 
 impl<'a> EditProfile<'a> {
     pub(super) fn new(query: &'a Prepared, spans: &[(usize, usize)], neutral: bool) -> Self {
-        let costs = &query.priority.as_ref().unwrap_or(&query.penalties)[..query.len];
+        let costs = &query.joint_priority.as_ref().unwrap_or(&query.penalties)[..query.len];
         let mut charged = [0; MAX_BASES.div_ceil(64)];
         for (i, &cost) in costs.iter().enumerate() {
             if cost != 0 {
@@ -212,7 +212,7 @@ impl Prepared {
         let mut prepared = Self {
             arm,
             defer_repeats: false,
-            priority: None,
+            joint_priority: None,
             len,
             bases: [0; MAX_BASES],
             quality: [0; MAX_BASES],
@@ -794,7 +794,7 @@ mod tests {
         };
         for n in 1..=MAX_BASES {
             let mut read = Prepared::new(arm, &vec![b'A'; n], &vec![30; n], &[8; 256]);
-            read.priority = Some(std::array::from_fn(|_| (next() % 12) as u8));
+            read.joint_priority = Some(std::array::from_fn(|_| (next() % 12) as u8));
             read.refundable = std::array::from_fn(|_| next() as u64 | (next() as u64) << 32);
             let mut ev = Evidence::default();
             for i in 0..n {
@@ -814,7 +814,7 @@ mod tests {
                         && !(neutral && read.refundable[i / 64] & bit != 0);
                     prefix[i + 1] = prefix[i]
                         + if paid {
-                            i32::from(read.priority.as_ref().unwrap()[i])
+                            i32::from(read.joint_priority.as_ref().unwrap()[i])
                         } else {
                             0
                         };

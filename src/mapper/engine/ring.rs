@@ -23,6 +23,19 @@ pub(crate) struct Config {
     pub(crate) isolated_errors: usize,
 }
 
+impl Config {
+    pub(super) fn early_clip(&self, query: &Prepared) -> bool {
+        // A joint representative cannot price the two clip openings or
+        // the lost observations. Keep its full diagonal for competition
+        // with affine and residual paths on the original reads.
+        !self.neutral
+            && query.joint_priority.is_none()
+            && query.arm.chemistry != ChemistryComparison::Dna
+            && self.isolated_errors != 0
+            && query.bases().len() >= 100
+    }
+}
+
 #[derive(Default)]
 enum Stage {
     #[default]
@@ -148,7 +161,7 @@ fn verification_limit(best: Option<i32>, second: Option<i32>, query: &Prepared, 
     let (Some(first), Some(next)) = (best, second) else {
         return u32::MAX;
     };
-    if query.priority.is_some() {
+    if query.joint_priority.is_some() {
         return u32::MAX;
     }
     let mut limit = next.unsigned_abs();
@@ -177,7 +190,7 @@ impl Slot {
             self.occurrences = [0; 2];
         }
         self.repeats = Repeats::default();
-        let priority = match &query.priority {
+        let priority = match &query.joint_priority {
             Some(p) => &p[..query.bases().len()],
             None if neutral => query.penalties(),
             None => query.quality(),
@@ -191,7 +204,7 @@ impl Slot {
         // inadmissible representative-only stop here.
         self.schedule.prepare(
             self.keys.items(),
-            (!neutral && query.priority.is_none()).then(|| query.penalties()),
+            (!neutral && query.joint_priority.is_none()).then(|| query.penalties()),
         );
     }
 
@@ -277,10 +290,7 @@ impl Slot {
                 for candidate in self.table.pending() {
                     // The second-best score suffices for a single arm. DNA
                     // pairing also needs the near-best coordinate list.
-                    let clip = !config.neutral
-                        && query.arm.chemistry != super::ChemistryComparison::Dna
-                        && config.isolated_errors != 0
-                        && len >= 100;
+                    let clip = config.early_clip(query);
                     let limit = verification_limit(h.best, h.second, query, clip);
                     match query.verify_with_cursor(
                         reference,
@@ -350,17 +360,11 @@ impl Slot {
                 );
                 // Keep probing through the one-edit margin when a capped
                 // repeat could still be resolved by independent keys.
-                if certificate.certified
-                    && (capped || query.priority.is_some())
-                    && self.keys.has_pending()
-                {
+                let joint = query.joint_priority.is_some();
+                if certificate.certified && (capped || joint) && self.keys.has_pending() {
                     certificate.certified = best.is_some_and(|score| {
                         i64::from(score) - certificate.gapped_or_split
-                            >= i64::from(config.model.threshold.max(if query.priority.is_some() {
-                                18
-                            } else {
-                                16
-                            }))
+                            >= i64::from(config.model.threshold.max(if joint { 18 } else { 16 }))
                     });
                 }
                 if certificate.certified

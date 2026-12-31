@@ -656,6 +656,44 @@ mod tests {
     }
 
     #[test]
+    fn joint_terminal_clips_follow_the_observations_across_search_lengths() {
+        let mut seq = TEMPLATE.to_vec();
+        seq[146..150].fill(b'A');
+        with_reference(&seq, |ctx| {
+            for n in [99, 100, 110] {
+                for errors in [0, 2, 3, 4] {
+                    let mut read = seq[150 - n..150].to_vec();
+                    read[n - errors..].fill(b'G');
+                    let batch = reads(&read, &read, &[]);
+                    let raw = batch.fragment(0).unwrap();
+                    let mut job = Job::new(raw, ctx.interpreter.interpret_meth(raw));
+                    assert!(job.parts[0].joint.is_some());
+                    let mut pipe = Pipeline::default();
+                    pipe.search(std::slice::from_mut(&mut job), ctx).unwrap();
+                    let record = pipe.finish(job, ctx, 500, &mut Events::default()).unwrap();
+                    let r = record.as_record();
+                    assert_eq!(r.sources.len(), 1);
+                    // A shared mismatch costs eight. A clip loses four
+                    // points per shared base and opens on both reads.
+                    let source = &r.sources[0];
+                    let clip = n - consumed_query_len(source);
+                    let full_loss = errors * 8;
+                    let clip_loss = 4 * errors + 2 * residual::CLIP_OPEN as usize;
+                    assert!(clip == 0 || clip == errors);
+                    assert_eq!(
+                        if clip == 0 { full_loss } else { clip_loss },
+                        full_loss.min(clip_loss),
+                        "length {n}, errors {errors}"
+                    );
+                    if errors != 0 {
+                        assert!(!source.accepts(149), "length {n}, errors {errors}");
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
     fn a_clip_must_improve_the_physical_path_on_its_own_diagonal() {
         let n = 90;
         let mut seq = TEMPLATE[..n].to_vec();
