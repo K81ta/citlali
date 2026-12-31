@@ -191,12 +191,13 @@ def alignment_class(record, supplementaries=(), min_clip=1):
 
 
 def evidence_class(record):
-    """Reading of the MAPQ, which describes the genomic source of this record. ZT:i:1 says only that some source of
-    the fragment ties. The BAM has no flag for a limited search, so that class is a proxy: it also holds low score
-    margins, and a limited search with a wide margin counts as clear."""
+    """Classify the source MAPQ of this record. ZT can also refer to another source.
+    The BAM carries no flag for the fragment's search budget."""
+    if record.mapq == 255:
+        return 'unavailable'
     if record.mapq == 0:
         return 'ambiguous'
-    return 'clear' if record.mapq > 20 else 'search_limited_proxy'
+    return 'clear' if record.mapq > 20 else 'mapq_1_to_20'
 
 
 def load_reads(sources, summarize):
@@ -370,7 +371,7 @@ def gains_report(citlali, baseline, **fastqs):
             by_alignment['/'.join(reads[key])] += 1
     changes = gains_and_losses(moves)
     return cohort.report(counts) | {
-        'gained': {name: changes['gained'].get(name, 0) for name in ('clear', 'ambiguous', 'search_limited_proxy')},
+        'gained': {name: changes['gained'].get(name, 0) for name in ('clear', 'ambiguous', 'mapq_1_to_20', 'unavailable')},
         'gained_from': changes['gained_from'],
         'gained_by_alignment': dict(sorted(by_alignment.items())),
         'lost': sum(changes['lost'].values()),
@@ -676,7 +677,7 @@ def polyg_report(paths, sam=(), min_run=10, min_length=20, min_mapq=20):
     Reads with a tail often map at MAPQ 0 only, so confident placements are counted apart from mapped reads.
     """
     def confident(primary, supplementaries):
-        return primary.mapq >= min_mapq
+        return min_mapq <= primary.mapq < 255
 
     mapped = load_reads(sam, confident) if sam else None
     outside = {key for key in mapped or () if key[1] <= len(paths)}
@@ -719,7 +720,7 @@ def polyg_report(paths, sam=(), min_run=10, min_length=20, min_mapq=20):
     if outside:
         raise unmatched_names(outside, 'the FASTQ')
     if mapped is not None:
-        report['confident_rule'] = f'primary record has MAPQ >= {min_mapq}'
+        report['confident_rule'] = f'primary record has {min_mapq} <= MAPQ < 255'
     return report
 
 

@@ -1031,42 +1031,6 @@ fn prefetch_ends(bytes: &[u8], first: usize, last: usize) {
     }
 }
 
-/// The first element is known to be below target. Find the lower bound
-/// without inspecting the intervening long prefix of a repetitive run.
-fn gallop(
-    range: &Range<usize>,
-    target: i64,
-    mut probe: impl FnMut(usize) -> Result<Option<i64>>,
-) -> Result<Option<usize>> {
-    let mut lo = range.start + 1;
-    let mut hi = range.end;
-    let mut step = 1;
-    while step < range.len() {
-        let i = range.start + step;
-        let Some(value) = probe(i)? else {
-            return Ok(None);
-        };
-        if value >= target {
-            hi = i;
-            break;
-        }
-        lo = i + 1;
-        step *= 2;
-    }
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let Some(value) = probe(mid)? else {
-            return Ok(None);
-        };
-        if value < target {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    Ok(Some(lo))
-}
-
 /// Search four sorted compact postings per load. Preserve the scalar
 /// insertion point even when there is no matching tag.
 #[cfg(target_arch = "x86_64")]
@@ -1304,34 +1268,6 @@ impl MethIndex {
         project_start(self.coord_at(index), offset)
     }
 
-    /// Resolve sorted window starts by recursively partitioning the posting
-    /// list. Each insertion point belongs to the original, uncut run.
-    pub(crate) fn batch_lower_bounds(
-        &self,
-        range: Range<usize>,
-        starts: &mut [(u64, usize, usize)],
-    ) {
-        let Some((mid, left, right)) = starts
-            .split_at_mut_checked(starts.len() / 2)
-            .and_then(|(left, rest)| rest.split_first_mut().map(|(m, r)| (m, left, r)))
-        else {
-            return;
-        };
-        let mut lo = range.start;
-        let mut hi = range.end;
-        while lo < hi {
-            let i = lo + (hi - lo) / 2;
-            if self.coord_at(i) < mid.0 {
-                lo = i + 1;
-            } else {
-                hi = i;
-            }
-        }
-        mid.2 = lo;
-        self.batch_lower_bounds(range.start..lo, left);
-        self.batch_lower_bounds(lo..range.end, right);
-    }
-
     pub(crate) fn iter_coords(&self, range: Range<usize>) -> impl Iterator<Item = u64> + '_ {
         range.map(|i| self.coord_at(i))
     }
@@ -1376,61 +1312,6 @@ impl MethIndex {
         };
         lo = partition(lo, false);
         lo..partition(lo, true)
-    }
-
-    /// Emit distinct projected starts. Every coordinate load (including
-    /// gallop and refinement probes) is charged. True means incomplete.
-    pub(crate) fn intersect_tag_runs(
-        &self,
-        mut a: TagRun,
-        mut b: TagRun,
-        probe_budget: &mut usize,
-        candidate_cap: usize,
-        mut emit: impl FnMut(i64),
-    ) -> Result<(usize, bool)> {
-        if a.range.len() > b.range.len() {
-            std::mem::swap(&mut a, &mut b);
-        }
-        let skewed = b.range.len() / 8 >= a.range.len();
-        let mut probe = |i: usize, offset: usize| {
-            if *probe_budget == 0 {
-                return Ok(None);
-            }
-            *probe_budget -= 1;
-            self.projected_at(i, offset).map(Some)
-        };
-        let mut written = 0;
-        let mut previous = None;
-        while !a.range.is_empty() && !b.range.is_empty() {
-            if written == candidate_cap {
-                return Ok((written, true));
-            }
-            let Some(x) = probe(a.range.start, a.read_offset)? else {
-                return Ok((written, true));
-            };
-            let Some(y) = probe(b.range.start, b.read_offset)? else {
-                return Ok((written, true));
-            };
-            if x == y {
-                if previous != Some(x) {
-                    emit(x);
-                    written += 1;
-                    previous = Some(x);
-                }
-                a.range.start += 1;
-                b.range.start += 1;
-            } else if x < y {
-                a.range.start += 1;
-            } else if skewed {
-                let Some(next) = gallop(&b.range, x, |i| probe(i, b.read_offset))? else {
-                    return Ok((written, true));
-                };
-                b.range.start = next;
-            } else {
-                b.range.start += 1;
-            }
-        }
-        Ok((written, false))
     }
 }
 
@@ -1951,95 +1832,6 @@ mod tests {
                 wide.projected_at(i, 17),
                 Err(SearchError::Invalid(_))
             ));
-        }
-    }
-
-    #[test]
-    fn invalid_postings_are_distinct_from_probe_exhaustion() {
-        let mut rows = [(1, u64::MAX); 9];
-        rows[0] = (0, 4);
-        rows[1] = (1, 1);
-        let wide = synthetic(MethGeometry::new(20_000_000_000), &rows);
-        let intersect = |mut budget, end| {
-            wide.intersect_tag_runs(
-                TagRun {
-                    range: 0..1,
-                    read_offset: 0,
-                },
-                TagRun {
-                    range: 1..end,
-                    read_offset: 0,
-                },
-                &mut budget,
-                1,
-                |_| unreachable!(),
-            )
-        };
-        // Exercise both linear and galloping probes.
-        for end in [3, 9] {
-            assert_eq!(intersect(2, end).unwrap(), (0, true));
-            assert!(matches!(intersect(4, end), Err(SearchError::Invalid(_))));
-        }
-    }
-
-    #[test]
-    fn bounded_intersections_match_cartesian_pairs_and_signal_truncation() {
-        let cases = [
-            (vec![1, 1, 3, 8, 12, 40], vec![0, 0, 2, 4, 7, 11, 39]),
-            (vec![5, 111, 300, 4001, 6000], (0..5000).collect()),
-            ((0..5000).collect(), vec![0, 220, 4998]),
-            (vec![3, 5, 7], vec![1, 3, 5]),
-            (vec![], vec![3]),
-        ];
-        for (a, b) in cases {
-            let rows: Vec<_> = a
-                .iter()
-                .map(|&x| (1, x))
-                .chain(b.iter().map(|&x| (2, x)))
-                .collect();
-            let index = synthetic(MethGeometry::new(100_000), &rows);
-            let left = TagRun {
-                range: 0..a.len(),
-                read_offset: 8,
-            };
-            let right = TagRun {
-                range: a.len()..rows.len(),
-                read_offset: 7,
-            };
-            let mut oracle = Vec::new();
-            for &x in &a {
-                for &y in &b {
-                    if x as i64 - 8 == y as i64 - 7 {
-                        oracle.push(x as i64 - 8);
-                    }
-                }
-            }
-            oracle.dedup();
-            let run = |mut budget, cap| {
-                let mut hits = vec![];
-                let (n, exhausted) = index
-                    .intersect_tag_runs(left.clone(), right.clone(), &mut budget, cap, |x| {
-                        hits.push(x)
-                    })
-                    .unwrap();
-                assert_eq!(n, hits.len());
-                assert!(oracle.starts_with(&hits));
-                if !exhausted {
-                    assert_eq!(hits, oracle);
-                }
-                exhausted
-            };
-            assert!(!run(256, usize::MAX)); // A linear scan cannot reach the late skewed hits.
-            if !a.is_empty() && !b.is_empty() {
-                assert!(run(1, usize::MAX));
-                assert!(run(256, 0));
-            }
-            if oracle.len() > 1 {
-                assert!(run(256, 1));
-            }
-            for budget in 0..80 {
-                run(budget, 2);
-            }
         }
     }
 }

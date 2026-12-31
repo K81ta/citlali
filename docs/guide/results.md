@@ -8,6 +8,10 @@ Open `citlali.html` for an overview. Keep `citlali.json` for comparisons across 
 
 Inspect the placement counts and the MAPQ distribution together. A large peak below MAPQ 20 can indicate that many fragments have a reported location with limited support.
 
+The search can reach its work limit even on a well-supported placement. Check `mapping_summary.counts.search_limited` in the JSON report to see how often this happened. MAPQ alone cannot tell you whether a search reached a limit. Its values are heuristic and have no empirical error-rate calibration.
+
+For analyses that use BAM coordinates directly, check how much your result changes when you vary the MAPQ cutoff. Short inserts, repeats and split alignments deserve particular attention. Even a high MAPQ can accompany a missed alternative. For methylation, use the [molecular counts](../reference/outputs.md) to retain the agreement checks on individual cytosines.
+
 **Bisulfite strands** shows OT, CTOT, CTOB and OB for every methylation protocol. Compare OT and OB for a directional library, or CTOT and CTOB for PBAT. Percentages use classified fragments. Split placements, ties and low-confidence placements contribute to the separate unclassified count.
 
 **Read quality** includes unmapped reads and bases removed during trimming. Compare mean Phred on the same axes and base composition in adjacent panels. The GC plot shows smoothed counts for both mates together. Hover for the exact count in each 1% bin. Conversion changes base composition, so interpret GC in the context of the library protocol.
@@ -79,7 +83,7 @@ citlali export results/example/mapping.citlali-fragments -r refs/example \
   --emit coverage,merged-coverage -o results/recount
 ```
 
-The mapped count stays at 7,995. CpG calls fall from 8,553 to 8,270, of which 5,761 are methylated. The fraction rises to 69.7% because the excluded observations were predominantly unmethylated. Inspect how many calls you lose when choosing an exclusion. The goal is to remove a documented artifact, regardless of which way the percentage moves.
+The mapped count stays at 7,996. CpG calls fall from 8,553 to 8,270, of which 5,761 are methylated. The fraction rises to 69.7% because the excluded observations were predominantly unmethylated. Inspect how many calls you lose when choosing an exclusion. The goal is to remove a documented artifact, regardless of which way the percentage moves.
 
 ### Decide what to keep
 

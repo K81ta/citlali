@@ -923,7 +923,7 @@ mod tests {
         assert_eq!(run(r1, &r2, enough).unwrap().0, record);
         assert!(run(r1, &r2, peak - 1).is_err());
 
-        // The ungapped retry can confirm this true overlap despite three errors.
+        // Both geometries fit the budget, even with three substitutions.
         let mut r1 = genome[700..780].to_vec();
         for i in [5, 20, 35] {
             r1[i] = reverse_complement(&r1[i..=i])[0];
@@ -932,14 +932,27 @@ mod tests {
         let (record, _) = run(&r1, &r2, budget).unwrap();
         assert_eq!(record.sources[0].reference_range(), 700..820);
         assert_eq!(record.physical.fragment_length, Some(120));
-        assert!(record.search_limited);
+        assert!(!record.search_limited);
 
-        // A retained ambiguity sends the same overlap through both full searches.
+        // A retained ambiguity is also tested against both geometries.
         r1[50] = b'N';
         let (record, _) = run(&r1, &r2, budget).unwrap();
         assert_eq!(record.sources[0].reference_range(), 700..820);
         assert_eq!(record.physical.fragment_length, Some(120));
         assert!(!record.search_limited);
+    }
+
+    fn has_seed(index: &SearchIndex, bases: &[u8]) -> bool {
+        use crate::search::meth::{for_each_key, symbol};
+        let mut found = false;
+        let symbols: Vec<_> = bases.iter().map(|&b| symbol(index.space(), b)).collect();
+        for_each_key(index.space(), &symbols, symbols.len(), |key| {
+            let bits = key.permuted;
+            found |= !index
+                .isolate_tag_range(index.bucket_range(bits), index.tag(bits))
+                .is_empty();
+        });
+        found
     }
 
     #[test]
@@ -964,18 +977,26 @@ mod tests {
                 }
                 bases
             };
-            let read = with_errors(&r1, 15);
+            let mut read = with_errors(&r1, 15);
             let r2 = with_errors(&mate, MATE_WORD + 1);
-            // No exact Format-5 seed may nominate a copy of the mate.
-            use crate::search::meth::{for_each_key, symbol};
-            let index = &pairs.index;
-            let symbols: Vec<_> = r2.iter().map(|&b| symbol(index.space(), b)).collect();
-            for_each_key(index.space(), &symbols, symbols.len(), |key| {
-                let bits = key.permuted;
-                assert!(index
-                    .isolate_tag_range(index.bucket_range(bits), index.tag(bits))
-                    .is_empty());
-            });
+            // Neither orientation of the original read pair has a place
+            // to start. Even this small reference must not be scanned.
+            for seq in [&read, &r2] {
+                assert!(!has_seed(&pairs.index, seq));
+                assert!(!has_seed(&pairs.index, &reverse_complement(seq)));
+            }
+            let (unsupported, _) = pairs
+                .run(&read, &reverse_complement(&r2), 64 << 20)
+                .unwrap();
+            assert_eq!(
+                unsupported.state(),
+                crate::fragment_record::MappingState::Unmapped
+            );
+            assert!(unsupported.sources.is_empty());
+            // Restore only the beginning of R1. R2 must still be found
+            // through the indexed partner and compete against every copy.
+            read[..45].copy_from_slice(&r1[..45]);
+            assert!(has_seed(&pairs.index, &read));
             let (record, _) = pairs
                 .run(&read, &reverse_complement(&r2), 64 << 20)
                 .unwrap();
@@ -1203,17 +1224,27 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let artifact = dir.path().join("reference.ref");
         let fasta = dir.path().join("reference.fa");
+        let mut random = random_bases(778);
+        let left = String::from_utf8(random(60)).unwrap();
+        let right = String::from_utf8(random(60)).unwrap();
+        let split = format!("{left}{right}");
         fs::write(
-        &fasta,
-        b">one\nCCAACACCCCCCTTGCGCTGA\n>repeat\nACGTACACGT\n>query-only\nCCCCCCCCCC\n>split-left\nTGGACCGGTATGTATTTACTAAACTAATCTC\n>split-right\nGATTACCATTCGAGCTCAATTTCAGTATA\n",
-    )
-    .unwrap();
+            &fasta,
+            format!(">one\nCCAACACCCCCCTTGCGCTGA\n>repeat\nACGTACACGT\n>query-only\nCCCCCCCCCC\n>split-left\nTGGACCGGTATGTATTTACTAAACTAATCTC\n>split-right\nGATTACCATTCGAGCTCAATTTCAGTATA\n>left\n{left}\n>right\n{right}\n"),
+        ).unwrap();
         prepare_reference(&fasta, &artifact).unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
         let indexes: Vec<_> = crate::search::SearchSpace::ALL
             .into_iter()
             .map(|space| SearchIndex::open(&artifact, space, &reference).unwrap())
             .collect();
+        let dna = indexes
+            .iter()
+            .find(|idx| idx.space() == crate::search::SearchSpace::Dna)
+            .unwrap();
+        for piece in [&left, &right] {
+            assert!(has_seed(dna, piece.as_bytes()));
+        }
         let r1 = dir.path().join("r1.fq");
         let r2 = dir.path().join("r2.fq");
         let mut first = String::new();
@@ -1235,6 +1266,9 @@ mod tests {
             "CCCCCCCCCC",
             "G",
             "TGGACCGGTATGTATGATTACCATTCGAGC",
+            &left,
+            "G",
+            &split,
         ]
         .iter()
         .enumerate()
@@ -1243,25 +1277,28 @@ mod tests {
                 "@fragment{ordinal}/1\n{sequence}\n+\n{}\n",
                 "I".repeat(sequence.len())
             ));
-            let mate = if ordinal == 12 {
+            let mate = if matches!(ordinal, 12 | 15) {
                 "C".to_owned()
             } else if ordinal == 13 {
                 "GGGGGGGGGG".to_owned()
+            } else if ordinal == 16 {
+                String::from_utf8(reverse_complement(right.as_bytes())).unwrap()
             } else if ordinal % 4 == 3 {
                 "AACACC".to_owned()
             } else {
                 sequence
                     .bytes()
                     .rev()
-                    .map(|base| match base {
-                        b'A' => 'T',
-                        b'C' => 'G',
-                        b'G' => 'C',
-                        b'T' => 'A',
-                        _ => 'N',
-                    })
+                    .map(crate::output::complement_base)
+                    .map(char::from)
                     .collect::<String>()
             };
+            if (12..15).contains(&ordinal) {
+                for bases in [sequence.as_bytes(), mate.as_bytes()] {
+                    assert!(!has_seed(dna, bases));
+                    assert!(!has_seed(dna, &reverse_complement(bases)));
+                }
+            }
             second.push_str(&format!(
                 "@fragment{ordinal}/2\n{mate}\n+\n{}\n",
                 "I".repeat(mate.len())
@@ -1306,23 +1343,31 @@ mod tests {
                     Ok::<(), String>(())
                 })
                 .unwrap();
-                assert_eq!(records.len(), 15);
-                if mode == AnalysisMode::Dna && paired {
-                    for record in &records[12..14] {
-                        assert_eq!(record.state(), crate::fragment_record::MappingState::Mapped);
-                        assert!(matches!(
-                            record
-                                .molecule_key(crate::fragment_record::MoleculeGroupingPolicy::None),
-                            crate::fragment_record::MoleculeKeyDerivability::Unavailable(_)
-                        ));
+                assert_eq!(records.len(), 18);
+                if mode == AnalysisMode::Dna {
+                    use crate::fragment_record::MappingState;
+                    // Original tiny or mosaic inputs have no index support.
+                    for record in &records[12..15] {
+                        assert_eq!(record.state(), MappingState::Unmapped);
+                        assert!(record.sources.is_empty());
                     }
-                }
-                if mode == AnalysisMode::Dna && paired {
-                    assert_eq!(
-                        records[14].state(),
-                        crate::fragment_record::MappingState::Mapped
-                    );
-                    assert_eq!(records[14].sources.len(), 2);
+                    if paired {
+                        for (record, id) in records[15..17].iter().zip([5, 6]) {
+                            assert_eq!(record.state(), MappingState::Mapped);
+                            assert_eq!(record.sources.len(), 1);
+                            assert_eq!(record.sources[0].contig_id, id);
+                            assert!(matches!(
+                                record.molecule_key(
+                                    crate::fragment_record::MoleculeGroupingPolicy::None
+                                ),
+                                crate::fragment_record::MoleculeKeyDerivability::Unavailable(_)
+                            ));
+                        }
+                    }
+                    assert_eq!(records[17].state(), MappingState::Mapped);
+                    assert_eq!(records[17].sources.len(), 2);
+                    assert_eq!(records[17].sources[0].contig_id, 5);
+                    assert_eq!(records[17].sources[1].contig_id, 6);
                 }
                 assert_eq!(stats.memory.current_bytes, 0);
                 assert!(stats.memory.peak_bytes <= memory);

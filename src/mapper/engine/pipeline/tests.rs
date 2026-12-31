@@ -1,0 +1,1033 @@
+use super::*;
+use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
+use crate::input::{FastqInput, InputReader};
+use crate::search::{SearchIndex, SearchSpace};
+
+pub(super) fn pair(template: &[u8], length: usize, errors: &[usize]) -> crate::input::InputBatch {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = ["r1", "r2"].map(|name| dir.path().join(name));
+    let mut mate: Vec<_> = template
+        .iter()
+        .rev()
+        .take(length)
+        .copied()
+        .map(crate::output::complement_base)
+        .collect();
+    let mut quality = vec![b'I'; length];
+    for &i in errors {
+        mate[i] = crate::output::complement_base(mate[i]);
+        quality[i] = b'!' + 18;
+    }
+    for (i, (bases, q)) in [
+        (&template[..length], vec![b'I'; length]),
+        (&mate[..], quality),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        std::fs::write(&paths[i], [b"@x\n", bases, b"\n+\n", &q, b"\n"].concat()).unwrap();
+    }
+    InputReader::new(vec![FastqInput::paired(&paths[0], &paths[1])], 4096)
+        .unwrap()
+        .next_batch()
+        .unwrap()
+        .unwrap()
+}
+
+pub(super) const TEMPLATE: &[u8] = b"CGTTGAGCGACCATAAGATCCCACGAGTTAAAGTAATCGTCGGACTTTCGTGTGTGTCTACCTTGTACAGAAACTAAAGGCCAGGTATAGTTCAGCTAGGTAAGGGCTTAGCGATTCGCGGCTACATGTAGAAGTCACTACCGATCATATAGTTTGCAGA";
+
+#[test]
+fn clipped_projections_across_a_contig_boundary_remain_distinct() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("idx");
+    let fasta = dir.path().join("ref.fa");
+    std::fs::write(&fasta, b">a\nACGTACGT\n>b\nACGTACGT\n").unwrap();
+    crate::reference::test_support::prepare_reference_base(&fasta, &root).unwrap();
+    let reference = CanonicalReference::open(&root).unwrap();
+    // Adjacent seeds can project to the same global start. The projected
+    // prefix of the second hit is clipped before the start of contig b.
+    let anchor = |contig| seeds::Anchor {
+        start: reference.contigs()[1].base_offset as i64 - 4,
+        contig,
+        part: 0,
+        arm: Arm {
+            orientation: GenomicOrientation::Forward,
+            chemistry: ChemistryComparison::Dna,
+        },
+        support: 1,
+        #[cfg(feature = "diagnostics")]
+        seed: None,
+    };
+    assert_ne!(
+        anchor(0).location(&reference),
+        anchor(1).location(&reference)
+    );
+}
+
+fn template_winner(genome: &[u8]) -> emit::Hypothesis {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("idx");
+    let fasta = dir.path().join("ref.fa");
+    std::fs::write(&fasta, genome).unwrap();
+    crate::reference::prepare_reference(&fasta, &root).unwrap();
+    let reference = CanonicalReference::open(&root).unwrap();
+    let index = SearchIndex::open(&root, SearchSpace::Dna, &reference).unwrap();
+    let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+    let ctx = MapperRunContext {
+        reference: &reference,
+        index: &[index],
+        mode: AnalysisMode::Dna,
+        interpreter,
+    };
+    let batch = pair(TEMPLATE, 75, &[]);
+    let raw = batch.fragment(0).unwrap();
+    let mut job = Job::new(raw, interpreter.interpret(raw));
+    Pipeline::default()
+        .search(std::slice::from_mut(&mut job), ctx)
+        .unwrap();
+    let result = Pipeline::default()
+        .solve(&mut job, ctx, 50, &mut Events::default())
+        .unwrap();
+    result.hits.into_iter().next().unwrap()
+}
+
+#[test]
+fn weaker_legal_pairs_leave_room_for_support_in_either_contig_order() {
+    let mut weak = TEMPLATE.to_vec();
+    weak[5] = crate::output::complement_base(weak[5]);
+    for first in [false, true] {
+        let target = if first { 0 } else { 36 };
+        let mut genome = Vec::new();
+        for i in 0..=36 {
+            genome.extend(format!(">copy{i}\n").bytes());
+            genome.extend(if i == target { TEMPLATE } else { &weak });
+            genome.push(b'\n');
+        }
+        let winner = template_winner(&genome);
+        assert_eq!(winner.score, 300);
+        assert_eq!(winner.sources[0].contig_id, target as u64);
+    }
+}
+
+#[test]
+fn strong_distant_spans_compete_before_dense_nearby_pairs_fill_the_budget() {
+    let mut decoy = TEMPLATE.to_vec();
+    // Both nearby spans have usable seeds but are weaker than the two
+    // exact spans after paying the full cost of a change of source.
+    for i in [5, 12, 42, 50, 64] {
+        for j in [i, TEMPLATE.len() - 1 - i] {
+            decoy[j] = crate::output::complement_base(decoy[j]);
+        }
+    }
+    let mut genome = Vec::new();
+    for i in 0..seeds::capacity() + 1 {
+        genome.extend(format!(">decoy{i}\n").bytes());
+        genome.extend(&decoy);
+        genome.push(b'\n');
+    }
+    let origins = [
+        b">left\n".as_slice(),
+        &TEMPLATE[..75],
+        b"\n>right\n",
+        &TEMPLATE[TEMPLATE.len() - 75..],
+        b"\n",
+    ]
+    .concat();
+    for prefix in [true, false] {
+        let reference = if prefix {
+            [&origins[..], &genome].concat()
+        } else {
+            [&genome[..], &origins].concat()
+        };
+        let winner = template_winner(&reference);
+        let first = if prefix {
+            0
+        } else {
+            seeds::capacity() as u64 + 1
+        };
+        let sites = winner
+            .sources
+            .iter()
+            .map(|s| s.contig_id)
+            .collect::<Vec<_>>();
+        assert_eq!(sites, [first, first + 1]);
+    }
+}
+
+#[test]
+fn a_change_of_source_preserves_conversion_in_fragment_order() {
+    let (left, right) = TEMPLATE.split_at(80);
+    let reversed = right
+        .iter()
+        .rev()
+        .copied()
+        .map(crate::output::complement_base)
+        .collect::<Vec<_>>();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("idx");
+    let fasta = dir.path().join("ref.fa");
+    std::fs::write(
+        &fasta,
+        [b">a\n".as_slice(), left, b"\n>b\n", &reversed, b"\n"].concat(),
+    )
+    .unwrap();
+    crate::reference::prepare_reference(&fasta, &root).unwrap();
+    let reference = CanonicalReference::open(&root).unwrap();
+    let indexes = [SearchSpace::C2t, SearchSpace::G2a]
+        .map(|s| SearchIndex::open(&root, s, &reference).unwrap());
+    let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+    let ctx = MapperRunContext {
+        reference: &reference,
+        index: &indexes,
+        mode: AnalysisMode::Meth,
+        interpreter,
+    };
+    let perfect = 300 - residual::global_split(ctx.mode, reference.base_count());
+    for mixed in [false, true] {
+        let template = TEMPLATE
+            .iter()
+            .enumerate()
+            .map(|(i, &base)| match (mixed && i >= left.len(), base) {
+                (false, b'C') => b'T',
+                (true, b'G') => b'A',
+                _ => base,
+            })
+            .collect::<Vec<_>>();
+        let batch = pair(&template, 75, &[]);
+        let raw = batch.fragment(0).unwrap();
+        let mut job = Job::new(raw, interpreter.interpret_meth(raw));
+        let mut pipeline = Pipeline::default();
+        pipeline
+            .search(std::slice::from_mut(&mut job), ctx)
+            .unwrap();
+        let result = pipeline
+            .solve(&mut job, ctx, 1000, &mut Events::default())
+            .unwrap();
+        let best = &result.hits[0];
+        if mixed {
+            assert!(best.score < perfect);
+        } else {
+            assert_eq!(best.score, perfect);
+            assert_eq!(best.sources.len(), 2);
+            assert_ne!(best.sources[0].chemistry, best.sources[1].chemistry);
+        }
+        let rivals = result.product.iter().flat_map(pairs::Product::rivals);
+        for h in result.hits.into_iter().chain(rivals) {
+            assert!(h
+                .sources
+                .windows(2)
+                .all(|ab| source_arm(&ab[0]).original_conversion()
+                    == source_arm(&ab[1]).original_conversion()));
+        }
+    }
+}
+
+#[test]
+fn a_shared_deletion_competes_with_a_low_quality_substitution() {
+    check_deletion_competition(false);
+}
+
+#[test]
+fn reversing_w_and_d_preserves_both_single_and_shared_deletion_rivals() {
+    check_deletion_competition(true);
+}
+
+fn check_deletion_competition(reversed: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("idx");
+    let fasta = dir.path().join("ref.fa");
+    let l = b"AGGA".repeat(5);
+    let r = b"GGGA".repeat(5);
+    let read = [l.as_slice(), b"T", &r].concat();
+    let mate: Vec<_> = read
+        .iter()
+        .rev()
+        .copied()
+        .map(crate::output::complement_base)
+        .collect();
+    let w = [b">W\n".as_slice(), &l, b"G", &r, b"\n"].concat();
+    let d = [b">D\n".as_slice(), &l, b"GT", &r, b"\n"].concat();
+    let contigs = if reversed { [d, w] } else { [w, d] };
+    std::fs::write(&fasta, contigs.concat()).unwrap();
+    crate::reference::prepare_reference(&fasta, &root).unwrap();
+    let reference = CanonicalReference::open(&root).unwrap();
+    let indexes = [SearchSpace::C2t, SearchSpace::G2a]
+        .map(|space| SearchIndex::open(&root, space, &reference).unwrap());
+    for paired in [false, true] {
+        let adapter = b"ACGTACGT";
+        let interpreter = FragmentInterpreter::new(
+            [if paired {
+                MateAdapter::Sequence(adapter)
+            } else {
+                MateAdapter::None
+            }; 2],
+        );
+        let ctx = MapperRunContext {
+            reference: &reference,
+            index: &indexes,
+            mode: AnalysisMode::MethDirectional,
+            interpreter,
+        };
+        let paths = ["r1", "r2"].map(|s| dir.path().join(s));
+        for (path, seq) in paths.iter().zip([&read, &mate]) {
+            let mut quality = vec![b'I'; 41];
+            quality[20] = b'+'; // Q10
+            let tail = if paired { adapter.as_slice() } else { &[] };
+            quality.resize(41 + tail.len(), b'!');
+            std::fs::write(
+                path,
+                [b"@x\n".as_slice(), seq, tail, b"\n+\n", &quality, b"\n"].concat(),
+            )
+            .unwrap();
+        }
+        let input = if paired {
+            FastqInput::paired(&paths[0], &paths[1])
+        } else {
+            FastqInput::single(&paths[0])
+        };
+        let batch = InputReader::new(vec![input], 4096)
+            .unwrap()
+            .next_batch()
+            .unwrap()
+            .unwrap();
+        let raw = batch.fragment(0).unwrap();
+        let mut job = Job::new(raw, interpreter.interpret_meth(raw));
+        let mut pipeline = Pipeline::default();
+        pipeline
+            .search(std::slice::from_mut(&mut job), ctx)
+            .unwrap();
+        let mut events = Events::default();
+        let result = pipeline.solve(&mut job, ctx, 500, &mut events).unwrap();
+        let scores = [0, 1].map(|id| {
+            let id = if reversed { 1 - id } else { id };
+            result
+                .hits
+                .iter()
+                .filter(|h| h.sources[0].contig_id == id)
+                .map(|h| h.score)
+                .max()
+        });
+        assert_eq!(
+            scores,
+            if paired {
+                [Some(156); 2]
+            } else {
+                [Some(78), Some(74)]
+            }
+        );
+        let record = pipeline.finish(job, ctx, 500, &mut events).unwrap();
+        assert_eq!(record.as_record().mapq, if paired { 0 } else { 8 });
+    }
+}
+
+#[test]
+fn a_discovered_deletion_competes_with_an_isolated_substitution() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("idx");
+    let fasta = dir.path().join("ref.fa");
+    let query = [&TEMPLATE[..140], &[b'A'; 10], &[b'G'; 10]].concat();
+    let target = [&query[..140], b"C", &query[140..]].concat();
+    let mut decoy = query.clone();
+    assert_eq!(decoy[40], b'C');
+    decoy[40] = b'A';
+    std::fs::write(
+        &fasta,
+        [
+            b">target\n".as_slice(),
+            &target,
+            b"\n>decoy\n",
+            &decoy,
+            b"\n",
+        ]
+        .concat(),
+    )
+    .unwrap();
+    crate::reference::prepare_reference(&fasta, &root).unwrap();
+    let reference = CanonicalReference::open(&root).unwrap();
+    let indexes =
+        SearchSpace::ALL.map(|space| SearchIndex::open(&root, space, &reference).unwrap());
+    let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+    let path = dir.path().join("single.fq");
+    std::fs::write(
+        &path,
+        [
+            b"@single\n".as_slice(),
+            &query,
+            b"\n+\n",
+            &[b'I'; 160],
+            b"\n",
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let batch = InputReader::new(vec![FastqInput::single(path)], 4096)
+        .unwrap()
+        .next_batch()
+        .unwrap()
+        .unwrap();
+    for mode in [AnalysisMode::MethDirectional, AnalysisMode::Dna] {
+        let ctx = MapperRunContext {
+            reference: &reference,
+            index: &indexes,
+            mode,
+            interpreter,
+        };
+        let raw = batch.fragment(0).unwrap();
+        let mut job = Job::new(raw, interpreter.interpret(raw));
+        let mut pipeline = Pipeline::default();
+        pipeline
+            .search(std::slice::from_mut(&mut job), ctx)
+            .unwrap();
+        let mut events = Events::default();
+        let choices = pipeline.solve(&mut job, ctx, 500, &mut events).unwrap();
+
+        for id in [0, 1] {
+            assert!(choices
+                .hits
+                .iter()
+                .any(|h| h.score == 312 && h.sources[0].contig_id == id));
+        }
+        let record = pipeline.finish(job, ctx, 500, &mut events).unwrap();
+        assert!(record.as_record().equal_best_distinct_identity);
+        assert_eq!(record.as_record().mapq, 0);
+        if mode == AnalysisMode::Dna {
+            let paired = pair(&query, 115, &[48, 57, 65]);
+            let raw = paired.fragment(0).unwrap();
+            let mut job = Job::new(raw, interpreter.interpret(raw));
+            assert!(job.open.is_some());
+            assert_eq!(job.parts[0].bases, query);
+            pipeline
+                .search(std::slice::from_mut(&mut job), ctx)
+                .unwrap();
+            let result = pipeline.solve(&mut job, ctx, 500, &mut events).unwrap();
+            assert!(events.alternative_geometry);
+            assert_eq!(result.hits[0].score, result.hits[1].score);
+        }
+    }
+}
+
+#[test]
+fn a_perfect_representative_cannot_discard_informative_raw_tails() {
+    // Earlier cycles select opposite halves of the shared repeat.
+    // The short mosaic exists exactly once, while each full mate
+    // identifies a different end of the long concordant insert.
+    let repeat = &TEMPLATE[..80];
+    let mut left = repeat.to_vec();
+    let mut right = repeat.to_vec();
+    left[60] = crate::output::complement_base(left[60]);
+    right[20] = crate::output::complement_base(right[20]);
+    let long = [left.as_slice(), &TEMPLATE[50..], &right].concat();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("idx");
+    let fasta = dir.path().join("genome.fa");
+    std::fs::write(
+        &fasta,
+        [b">short\n".as_slice(), repeat, b"\n>long\n", &long, b"\n"].concat(),
+    )
+    .unwrap();
+    crate::reference::prepare_reference(&fasta, &root).unwrap();
+    let reference = CanonicalReference::open(&root).unwrap();
+    let indexes =
+        SearchSpace::ALL.map(|space| SearchIndex::open(&root, space, &reference).unwrap());
+    let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+    let batch = pair(&long, 115, &[]);
+    let raw = batch.fragment(0).unwrap();
+    for mode in [AnalysisMode::MethDirectional, AnalysisMode::Dna] {
+        let ctx = MapperRunContext {
+            reference: &reference,
+            index: &indexes,
+            mode,
+            interpreter,
+        };
+        let mut job = Job::new(
+            raw,
+            if mode == AnalysisMode::Dna {
+                interpreter.interpret(raw)
+            } else {
+                interpreter.interpret_meth(raw)
+            },
+        );
+        assert_eq!(job.parts[0].bases, repeat);
+        let mut pipeline = Pipeline::default();
+        pipeline
+            .search(std::slice::from_mut(&mut job), ctx)
+            .unwrap();
+        let mut events = Events::default();
+
+        let mut short = pipeline.solve(&mut job, ctx, 500, &mut events).unwrap();
+        short
+            .hits
+            .retain(|h| h.overlap_length() == Some(repeat.len()));
+        assert_eq!(
+            short.hits[0].score,
+            2 * 160 - 2 * 8 - 2 * residual::CLIP_OPEN
+        );
+        // A unique exact representative does not resolve the
+        // disagreement between the two observations.
+        assert_eq!(short.hits[0].score, short.hits[1].score);
+        // The observed tails make the two physical placements tie.
+        // Select the same digest even if FASTA order is reversed.
+        let tied: Vec<_> = short
+            .hits
+            .iter()
+            .take_while(|h| h.score == short.hits[0].score)
+            .map(|h| h.sources[0].contig_id)
+            .collect();
+        assert!(tied.contains(&0) && tied.contains(&1));
+        assert_eq!(
+            tied[0],
+            reference
+                .contigs()
+                .iter()
+                .min_by_key(|c| c.m5)
+                .unwrap()
+                .internal_id
+        );
+        let record = pipeline.finish(job, ctx, 500, &mut events).unwrap();
+        assert!(events.alternative_geometry);
+        let record = record.as_record();
+        assert_eq!(record.physical.fragment_length, None);
+        assert_eq!(record.sources[0].contig_id, 1);
+        assert_eq!(record.sources[0].reference_range(), 0..long.len() as u64);
+    }
+}
+
+#[test]
+fn a_fully_trimmed_direct_overlap_has_no_search_or_retry() {
+    let batch = pair(TEMPLATE, 115, &[]);
+    let raw = batch.fragment(0).unwrap();
+    let interpreter =
+        FragmentInterpreter::new([MateAdapter::None; 2]).with_primer_lengths([115; 2]);
+    let direct = interpreter.interpret_meth(raw);
+    assert!(direct.without_direct_overlap().is_some());
+    let job = Job::new(raw, direct);
+    assert!(job.parts.is_empty() && job.open.is_none());
+}
+
+#[test]
+fn long_queries_verify_every_tile_in_both_orientations() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("idx");
+    let path = dir.path().join("ref.fa");
+    let mut seed = 565_u64;
+    let genome: Vec<_> = (0..1800)
+        .map(|_| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            b"ACGT"[(seed >> 32) as usize % 4]
+        })
+        .collect();
+    std::fs::write(&path, [b">x\n".as_slice(), &genome, b"\n"].concat()).unwrap();
+    crate::reference::prepare_reference(&path, &root).unwrap();
+    let reference = CanonicalReference::open(&root).unwrap();
+    let indexes =
+        SearchSpace::ALL.map(|space| SearchIndex::open(&root, space, &reference).unwrap());
+    for mode in [
+        AnalysisMode::Dna,
+        AnalysisMode::MethDirectional,
+        AnalysisMode::Meth,
+    ] {
+        let ctx = MapperRunContext {
+            reference: &reference,
+            index: &indexes,
+            mode,
+            interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
+        };
+        for n in [MAX_BASES + 1, 2 * MAX_BASES + 7, 1500] {
+            for reverse in [false, true] {
+                let mut bases = genome[55..55 + n].to_vec();
+                if reverse {
+                    bases.reverse();
+                    for b in &mut bases {
+                        *b = crate::output::complement_base(*b);
+                    }
+                }
+                if mode != AnalysisMode::Dna {
+                    for b in &mut bases {
+                        if *b == b'C' {
+                            *b = b'T';
+                        }
+                    }
+                }
+                bases[n - 1] = if matches!(bases[n - 1], b'A' | b'G') {
+                    b'T'
+                } else {
+                    b'A'
+                };
+                let input = dir.path().join("long.fq");
+                std::fs::write(
+                    &input,
+                    [
+                        b"@read\n".as_slice(),
+                        &bases,
+                        b"\n+\n",
+                        &vec![b'I'; n],
+                        b"\n",
+                    ]
+                    .concat(),
+                )
+                .unwrap();
+                let batch = InputReader::new(vec![FastqInput::single(input)], 4096)
+                    .unwrap()
+                    .next_batch()
+                    .unwrap()
+                    .unwrap();
+                let raw = batch.fragment(0).unwrap();
+                let mut job = Job::new(raw, ctx.interpreter.interpret(raw));
+                let mut pipeline = Pipeline::default();
+                pipeline
+                    .search(std::slice::from_mut(&mut job), ctx)
+                    .unwrap();
+                let result = pipeline
+                    .solve(&mut job, ctx, 1000, &mut Events::default())
+                    .unwrap();
+                let hit = &result.hits[0];
+                assert_eq!(hit.sources[0].reference_range(), 55..55 + n as u64);
+                assert_eq!(
+                    hit.sources[0].orientation == GenomicOrientation::Reverse,
+                    reverse
+                );
+                assert_eq!(hit.score, 2 * n as i32 - 8);
+            }
+        }
+    }
+}
+
+#[test]
+fn overlap_uses_conversion_aware_support_and_the_better_cycle_without_rewriting_reads() {
+    let temp = tempfile::tempdir().unwrap();
+    let bases = b"ACAGCTCCTAGGATGTACTAGGTAGCACCTGCAATGTACGGATCCGTG";
+    let mut other = bases.to_vec();
+    for i in [1, 4, 6, 7, 43] {
+        other[i] = b'T';
+    }
+    let reverse: Vec<_> = other
+        .iter()
+        .rev()
+        .copied()
+        .map(crate::output::complement_base)
+        .collect();
+    let files = ["r1", "r2"].map(|name| temp.path().join(name));
+    for (i, seq) in [bases.as_slice(), &reverse].into_iter().enumerate() {
+        let mut quality = vec![b'I'; bases.len()];
+        if i == 0 {
+            quality[4] = b'5';
+        }
+        std::fs::write(
+            &files[i],
+            [b"@x\n", seq, b"\n+\n", &quality, b"\n"].concat(),
+        )
+        .unwrap();
+    }
+    let batch = InputReader::new(vec![FastqInput::paired(&files[0], &files[1])], 4096)
+        .unwrap()
+        .next_batch()
+        .unwrap()
+        .unwrap();
+    let raw = batch.fragment(0).unwrap();
+    let step = FragmentInterpreter::new([MateAdapter::None; 2]).interpret_meth(raw);
+    assert_eq!(
+        FragmentEvidenceView::new(raw, &step).physical_overlap(),
+        Some(bases.len())
+    );
+    let job = Job::new(raw, step);
+    assert_eq!(job.parts[0].bases[4], b'T');
+    assert_eq!(job.parts[0].bases[1], b'C');
+    assert_eq!(raw.r1().sequence(), bases);
+}
+
+#[test]
+fn opposing_conversion_is_checked_even_if_cpg_conversion_breaks_its_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let reference_path = dir.path().join("idx");
+    let fasta = dir.path().join("ref.fa");
+    let seq = b"ATCGTATACGAATTCGTCTTCGATATACGAATTTACGATTTATCGATTACGATATTCGATATTCGATTTTACGAT";
+    let seq: Vec<_> = seq
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| {
+            if b == b'C' && seq.get(i + 1) != Some(&b'G') {
+                b'T'
+            } else {
+                b
+            }
+        })
+        .collect();
+    std::fs::write(&fasta, [b">x\n", &seq[..], b"\n"].concat()).unwrap();
+    crate::reference::prepare_reference(&fasta, &reference_path).unwrap();
+    let reference = CanonicalReference::open(&reference_path).unwrap();
+    let indexes = [SearchSpace::C2t, SearchSpace::G2a]
+        .map(|space| SearchIndex::open(&reference_path, space, &reference).unwrap());
+    let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+    let ctx = MapperRunContext {
+        reference: &reference,
+        index: &indexes,
+        mode: AnalysisMode::Meth,
+        interpreter,
+    };
+    let mut pipeline = Pipeline::default();
+    for methylated in [true, false] {
+        let read: Vec<_> = seq
+            .iter()
+            .map(|&b| if !methylated && b == b'C' { b'T' } else { b })
+            .collect();
+        let path = dir.path().join("r.fq");
+        std::fs::write(
+            &path,
+            [
+                b"@read\n",
+                &read[..],
+                b"\n+\n",
+                &vec![b'I'; read.len()],
+                b"\n",
+            ]
+            .concat(),
+        )
+        .unwrap();
+        let batch = InputReader::new(vec![FastqInput::single(path)], 4096)
+            .unwrap()
+            .next_batch()
+            .unwrap()
+            .unwrap();
+        let raw = batch.fragment(0).unwrap();
+        let mut job = Job::new(raw, interpreter.interpret_meth(raw));
+        pipeline
+            .search(std::slice::from_mut(&mut job), ctx)
+            .unwrap();
+        let record = pipeline
+            .finish(job, ctx, 1000, &mut Events::default())
+            .unwrap();
+        let r = record.as_record();
+        assert!(r.equal_best_distinct_identity);
+        assert_eq!(r.mapq, 0);
+        assert!(r.sources[0].acceptance.is_none());
+    }
+}
+
+#[test]
+fn opposite_conversion_cannot_change_the_sample_of_a_repetitive_run() {
+    // Two exact copies amongst 16,383 near copies with the same prefix.
+    // Converting only CpGs removes a long opposite-XR posting list.
+    let prefix = b"CGCGGCCGGGTGCGGGCGCGCATGCGTTGCCGGTATCGAGCTCGAACGCG";
+    let genome = [prefix.as_slice(), &[b'A'; 38], b"CC"].concat();
+    let decoy = [prefix.as_slice(), &[b'A'; 32], &[b'T'; 8], &[b'N'; 32]].concat();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("idx");
+    let fasta = dir.path().join("ref.fa");
+    std::fs::write(
+        &fasta,
+        [
+            b">a\n".as_slice(),
+            &genome,
+            b"\n>e\n",
+            &decoy,
+            b"\n>b\n",
+            &genome,
+            b"\n>d\n",
+            &decoy.repeat(16_382),
+            b"\n",
+        ]
+        .concat(),
+    )
+    .unwrap();
+    crate::reference::prepare_reference(&fasta, &root).unwrap();
+    let reference = CanonicalReference::open(&root).unwrap();
+    let indexes = [SearchSpace::C2t, SearchSpace::G2a]
+        .map(|space| SearchIndex::open(&root, space, &reference).unwrap());
+    let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+    let ctx = MapperRunContext {
+        reference: &reference,
+        index: &indexes,
+        mode: AnalysisMode::Meth,
+        interpreter,
+    };
+    let mut pipeline = Pipeline::default();
+    let [m, u] = [false, true].map(|converted| {
+        let mut read = genome.clone();
+        read[88..].copy_from_slice(b"TT");
+        if converted {
+            for i in (0..49).step_by(6) {
+                assert_eq!(&read[i..i + 2], b"CG");
+                read[i] = b'T';
+            }
+        }
+        let path = dir.path().join("read.fq");
+        std::fs::write(
+            &path,
+            [b"@read\n".as_slice(), &read, b"\n+\n", &[b'I'; 90], b"\n"].concat(),
+        )
+        .unwrap();
+        let batch = InputReader::new(vec![FastqInput::single(path)], 4096)
+            .unwrap()
+            .next_batch()
+            .unwrap()
+            .unwrap();
+        let raw = batch.fragment(0).unwrap();
+        let mut job = Job::new(raw, interpreter.interpret_meth(raw));
+        pipeline
+            .search(std::slice::from_mut(&mut job), ctx)
+            .unwrap();
+        let mut result = pipeline
+            .solve(&mut job, ctx, 1000, &mut Events::default())
+            .unwrap();
+        let record = emit::capture(
+            &reference,
+            FragmentEvidenceView::new(raw, &job.interpretation),
+            &mut result.hits,
+            std::iter::empty(),
+            result.limited,
+        );
+        let r = record.as_record();
+        assert!(r.search_limited && r.equal_best_distinct_identity);
+        assert_eq!(r.mapq, 0);
+        assert!(r.sources[0].acceptance.is_none());
+        let starts = job
+            .anchors
+            .iter()
+            .filter(|a| a.arm.original_conversion() == ChemistryComparison::C2T)
+            .map(|a| a.start)
+            .collect::<Vec<_>>();
+        for i in [0, 2] {
+            assert!(starts.contains(&(reference.contigs()[i].base_offset as i64)));
+        }
+        starts
+    });
+    assert_eq!(m, u);
+}
+
+#[test]
+fn an_unplaced_run_within_r1_costs_the_same_with_and_without_mate_overlap() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("idx");
+    let fasta = dir.path().join("ref.fa");
+    let a = &TEMPLATE[..46];
+    let repeated = &TEMPLATE[55..155];
+    let b = [&TEMPLATE[10..55], repeated, repeated].concat();
+    std::fs::write(
+        &fasta,
+        [b">a\n".as_slice(), a, b"\n>b\n", &b, b"\n"].concat(),
+    )
+    .unwrap();
+    crate::reference::prepare_reference(&fasta, &root).unwrap();
+    let reference = CanonicalReference::open(&root).unwrap();
+    let index = SearchIndex::open(&root, SearchSpace::Dna, &reference).unwrap();
+    let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+    let ctx = MapperRunContext {
+        reference: &reference,
+        index: &[index],
+        mode: AnalysisMode::Dna,
+        interpreter,
+    };
+    // R1 has two 46-base matches separated by 8 unassigned cycles.
+    // R2 matches twice, once sharing the final observation of R1.
+    let template = [a, b"TTTTTTTT", &b[..145]].concat();
+    let batch = pair(&template, 100, &[]);
+    let raw = batch.fragment(0).unwrap();
+    let mut job = Job::new(raw, interpreter.interpret(raw));
+    let mut p = Pipeline::default();
+    p.search(std::slice::from_mut(&mut job), ctx).unwrap();
+    let mut result = p.solve(&mut job, ctx, 150, &mut Events::default()).unwrap();
+    assert!(!result.limited);
+    let evidence = FragmentEvidenceView::new(raw, job.span_interpretation());
+    let expected = 2 * (46 + 46 + 100) - residual::global_split(ctx.mode, reference.base_count());
+    let mut lengths = Vec::new();
+    for path in result
+        .hits
+        .iter()
+        .cloned()
+        .chain(result.product.iter().flat_map(pairs::Product::rivals))
+    {
+        if path.score == expected {
+            assert_eq!(path.score, fragment::score(ctx, evidence, &path.sources));
+            assert_eq!(path.sources.len(), 2);
+            lengths.push(path.overlap_length());
+        }
+    }
+    lengths.sort_unstable();
+    assert_eq!(lengths, [None, Some(199)]);
+    let record = emit::capture(
+        &reference,
+        evidence,
+        &mut result.hits,
+        result.product.iter().flat_map(pairs::Product::rivals),
+        result.limited,
+    );
+    assert!(record.as_record().equal_best_distinct_identity);
+    assert_eq!(record.as_record().mapq, 0);
+    let ev = record.evidence().fragment.as_ref().unwrap();
+    assert_eq!(ev.best_competitor_score, Some(ev.best_score));
+}
+
+#[test]
+fn separated_mates_require_compatible_nonoverlapping_spans() {
+    for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
+        let arm = Arm {
+            orientation,
+            chemistry: ChemistryComparison::C2T,
+        };
+        let source = |start| {
+            emit::source(
+                0,
+                arm,
+                vec![AlignedInterval {
+                    op: MATCH,
+                    length: 30,
+                    read_start: [Some(0), None],
+                    reference_start: start,
+                }],
+            )
+        };
+        let left = source(100);
+        let agrees = |right: &AlignedSource| {
+            if orientation == GenomicOrientation::Forward {
+                agreement(&left, right, 10)
+            } else {
+                agreement(right, &left, 10)
+            }
+        };
+        for start in 99..=142 {
+            assert_eq!(agrees(&source(start)), (130..=140).contains(&start));
+        }
+        let mut right = source(130);
+        right.contig_id = 1;
+        assert!(!agrees(&right));
+        right = source(130);
+        right.chemistry = ChemistryComparison::G2A;
+        assert!(!agrees(&right));
+        right = source(130);
+        right.orientation = if orientation == GenomicOrientation::Forward {
+            GenomicOrientation::Reverse
+        } else {
+            GenomicOrientation::Forward
+        };
+        assert!(!agrees(&right));
+    }
+}
+
+#[test]
+fn overlap_projection_preserves_gaps_certainty_and_raw_offsets() {
+    let dir = tempfile::tempdir().unwrap();
+    let fasta = dir.path().join("reference.fa");
+    let root = dir.path().join("idx");
+    std::fs::write(&fasta, b">x\nACGTACGTACGTACGTACGT\n").unwrap();
+    crate::reference::prepare_reference(&fasta, &root).unwrap();
+    let reference = CanonicalReference::open(&root).unwrap();
+    let q = Query {
+        raw: (0..10).map(|i| [Some(i), Some(9 - i)]).collect(),
+        ..Default::default()
+    };
+    let arm = Arm {
+        orientation: GenomicOrientation::Forward,
+        chemistry: ChemistryComparison::Dna,
+    };
+    let project = |certain| {
+        let ops = [
+            MATCH,
+            MATCH,
+            AlignedOp::Match { certain },
+            AlignedOp::Insertion,
+            AlignedOp::Insertion,
+            AlignedOp::Deletion,
+            MATCH,
+        ];
+        q.source(&reference, arm, 10, 2..8, &ops).unwrap().intervals
+    };
+    let interval = |op, length, raw: Option<u32>, reference_start| AlignedInterval {
+        op,
+        length,
+        read_start: [raw, raw.map(|raw| 9 - raw)],
+        reference_start,
+    };
+    let matched = |certain| AlignedOp::Match { certain };
+    let gaps = [
+        interval(AlignedOp::Insertion, 2, Some(5), 13),
+        interval(AlignedOp::Deletion, 1, None, 13),
+    ];
+    assert_eq!(
+        project(false),
+        [
+            interval(matched(true), 2, Some(2), 10),
+            interval(matched(false), 1, Some(4), 12),
+            gaps[0],
+            gaps[1],
+            interval(matched(true), 1, Some(7), 14),
+        ]
+    );
+    assert_eq!(
+        project(true),
+        [
+            interval(matched(true), 3, Some(2), 10),
+            gaps[0],
+            gaps[1],
+            interval(matched(true), 1, Some(7), 14),
+        ]
+    );
+}
+
+#[test]
+fn two_measured_mate_clips_never_turn_into_a_self_rival() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("idx");
+    let fasta = dir.path().join("ref.fa");
+    std::fs::write(&fasta, [b">x\n".as_slice(), TEMPLATE, b"\n"].concat()).unwrap();
+    crate::reference::prepare_reference(&fasta, &root).unwrap();
+    let reference = CanonicalReference::open(&root).unwrap();
+    let indexes = [SearchSpace::C2t, SearchSpace::G2a]
+        .map(|s| SearchIndex::open(&root, s, &reference).unwrap());
+    let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+    let ctx = MapperRunContext {
+        reference: &reference,
+        index: &indexes,
+        mode: AnalysisMode::MethDirectional,
+        interpreter,
+    };
+    let end = 113;
+    let paths = ["r1", "r2"].map(|s| dir.path().join(s));
+    let mut mate: Vec<_> = TEMPLATE[end - 24..end]
+        .iter()
+        .rev()
+        .copied()
+        .map(crate::output::complement_base)
+        .collect();
+    mate[22] = crate::output::complement_base(mate[22]);
+    mate.resize(75, b'C');
+    let mut qual = [b'I'; 75];
+    qual[22] = b'+';
+    for (p, b, q) in [
+        (&paths[0], &TEMPLATE[..75], &[b'I'; 75]),
+        (&paths[1], mate.as_slice(), &qual),
+    ] {
+        std::fs::write(p, [b"@x\n".as_slice(), b, b"\n+\n", q, b"\n"].concat()).unwrap();
+    }
+    let batch = InputReader::new(vec![FastqInput::paired(&paths[0], &paths[1])], 4096)
+        .unwrap()
+        .next_batch()
+        .unwrap()
+        .unwrap();
+    let raw = batch.fragment(0).unwrap();
+    let mut job = Job::new(raw, interpreter.interpret(raw));
+    let mut p = Pipeline::default();
+    p.search(std::slice::from_mut(&mut job), ctx).unwrap();
+    let mut result = p.solve(&mut job, ctx, 100, &mut Events::default()).unwrap();
+    let h = &result.hits[0];
+    let rivals = result
+        .product
+        .iter()
+        .flat_map(pairs::Product::rivals)
+        .collect::<Vec<_>>();
+    assert!(!rivals.is_empty());
+    assert!(rivals.iter().all(|r| !emit::same_identity(h, r)));
+    let ev = FragmentEvidenceView::new(raw, job.span_interpretation());
+    let mut all = result.hits.clone();
+    all.extend(rivals);
+    let expected = emit::capture(&reference, ev, &mut all, std::iter::empty(), result.limited);
+    let actual = emit::capture(
+        &reference,
+        ev,
+        &mut result.hits,
+        result.product.iter().flat_map(pairs::Product::rivals),
+        result.limited,
+    );
+    assert_eq!(expected.as_record(), actual.as_record());
+    assert_eq!(expected.evidence().fragment, actual.evidence().fragment);
+    assert_eq!(expected.evidence().sources, actual.evidence().sources);
+}

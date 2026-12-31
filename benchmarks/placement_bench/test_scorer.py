@@ -34,8 +34,8 @@ class TraceVersion(unittest.TestCase):
     def test_a_trace_of_another_version_is_refused(self):
         mapping = dict.fromkeys(score.MAPPING_FIELDS)
         score.check_trace([{'name': 'a', 'mapping': mapping}])
-        missing = {k: v for k, v in mapping.items() if k != 'thinned_hits'}
-        for other, field in ((mapping | {'rescue_words': {}}, 'rescue_words'), (missing, 'thinned_hits')):
+        missing = {k: v for k, v in mapping.items() if k != 'anchors'}
+        for other, field in ((mapping | {'rescue_words': {}}, 'rescue_words'), (missing, 'anchors')):
             with self.assertRaisesRegex(ValueError, f'{field}.*version that wrote it'):
                 score.check_trace([{'name': 'a', 'mapping': mapping}, {'name': 'b', 'mapping': other}])
 
@@ -47,10 +47,12 @@ class TraceVersion(unittest.TestCase):
         mapping['placement'] = {'witnesses': [{'components': [component]}]}
         with self.assertRaisesRegex(ValueError, 'lacks current mate span fields'):
             score.check_trace(trace)
-        component.update(query_length=10, gap_band=[0, 0])
+        component.update(start=100, end=110)
+        read.pop('reference_at_start')
+        read['end'] = 11
         with self.assertRaisesRegex(ValueError, 'lacks current mate span fields'):
             score.check_trace(trace)
-        read['component_offset'] = 0
+        read['end'] = 10
         score.check_trace(trace)
 
 
@@ -89,19 +91,21 @@ class Bench(unittest.TestCase):
             'true_fragment_len': str(length), 'segments': segments, 'cpg_truth': cpgs} | row
         return score.Truth(fields, [bases[:read], revcomp(bases)[:read]][:mates], self.fasta.fetch)
 
-    def test_anchor_limit_in_a_losing_search_is_not_a_reported_limit(self):
+    def test_search_limits_are_separate_from_index_probe_counts(self):
         truth = self.truth('r', 'one:10-130:+:DNA:120=', bases='A' * 120)
-        mapping = dict(primary_words=Counter(occurrences=40, flank_rejected_occurrences=35), anchors=[], placement=None, anchor_budget_reached=True,
-                       seed_limit_reached=False, separated_fallback=True)
+        mapping = dict(primary_words=Counter(occurrences=40, nominated=35, probes=57), anchors=[],
+                       placement=None, anchor_budget_reached=True, seed_limit_reached=False)
         fragment = dict(name='r', mapping=mapping,
                         report=dict(physical_resolution='direct_overlap', fragment_length=120,
-                                    mapped=False, search_limited=False),
+                                    mapped=False, search_limited=True),
                         quantification=dict(route=None, acceptance=None))
         stages = score.score_stages({'r': truth}, [fragment])
-        self.assertEqual(stages['words']['flank_rejected'], [35, 40])
+        self.assertEqual(stages['words']['nominated_per_occurrences'], [35, 40])
+        self.assertEqual(stages['words']['nominated_per_probes'], [35, 57])
         limits = stages['limits']
         self.assertEqual(limits['limited_anchor_budget'], [1, 1])
-        self.assertEqual(limits['search_limited'], [0, 1])
+        self.assertEqual(limits['limited_seed_budget'], [0, 1])
+        self.assertEqual(limits['search_limited'], [1, 1])
 
     def test_mapq_of_each_source_of_a_split_fragment(self):
         truth = self.truth('r', 'one:10-130:+:DNA:120=', bases='A' * 120)
@@ -164,6 +168,16 @@ class PlacementTest(Bench):
         self.assertEqual(bases, {'correct': 200})
         self.assertEqual(result['structure']['false_overlap'], [0, 1])
         self.assertEqual(result['structure']['false_split'], [0, 1])
+
+    def test_unavailable_mapq_counts_for_placement_only(self):
+        truth = self.truth('r', 'one:1000-1200:+:C2T:200=')
+        bases, result = self.place(truth, (1, 'two', 2000, False, 'C2T', 0, 100, 255),
+                                   (2, 'one', 1100, True, 'C2T', 0, 100, 20))
+        self.assertEqual(bases, {'separable_wrong': 100, 'correct': 100})
+        self.assertEqual(result['wrong_by_mapq']['MAPQ unavailable'], [100, 100])
+        self.assertEqual(result['units_by_mapq']['MAPQ unavailable'], [1, 1])
+        self.assertEqual(result['units_by_mapq']['wrong_at_mapq20'], [0, 1])
+        self.assertEqual(result['units_by_mapq']['MAPQ 60'], [0, 0])
 
     def test_wrong_locus_and_unmapped(self):
         truth = self.truth('r', 'one:1000-1200:+:C2T:200=')
@@ -291,18 +305,17 @@ class PlacementTest(Bench):
         truth = self.truth('r', 'one:1000-1400:+:DNA:400=')
         records = ((1, 'one', 1000, False, 'DNA', 0, 100), (2, 'two', 2000, True, 'DNA', 0, 100, 42))
 
-        def span(contig, start, end, mate, *, gap_band=(0, 0), raw_start=0):
+        def span(contig, start, end, mate, *, raw_start=0):
             reads = [None, None]
-            reads[mate] = dict(start=raw_start, end=raw_start + end - start, component_offset=0)
-            return dict(contig=contig, start=start, end=end, orientation='+', comparison='DNA', reads=reads,
-                        query_length=end - start, gap_band=gap_band)
+            reads[mate] = dict(start=raw_start, end=raw_start + end - start)
+            return dict(contig=contig, start=start, end=end, orientation='+', comparison='DNA', reads=reads)
 
         r1 = span('one', 1000, 1100, 0)
         r2 = span('one', 1300, 1400, 1)
         decoy = span('two', 2000, 2100, 1)
         witnesses = [dict(score=9, components=[r1, decoy]), dict(score=7, components=[r1])]
         mapping = dict(anchors=[r1 | {'origin': 'primary'}], placement={'witnesses': witnesses})
-        evidence = dict(best_score=9, best_competitor_score=7, observed_competitors=1, unresolved_competitor=False)
+        evidence = dict(best_score=9, best_competitor_score=7, observed_competitors=1)
         trace = [dict(name='r', mapping=mapping, report=dict(mapq_evidence=evidence, search_limited=True))]
 
         def expect(stage, rival, reads=records, scope='whole_read'):
@@ -331,10 +344,10 @@ class PlacementTest(Bench):
                                  (50, 'same_as_bam'), (49, 'unplaced')):
             witnesses[1]['components'] = [r1, span('two', 2000, 2000 + raw_count, 1)]
             expect('anchor_no_ranked_span', rival)
-        joint_decoy = span('two', 1950, 2150, 1, gap_band=(20, 20))
-        joint_decoy['reads'] = [dict(start=0, end=100, component_offset=0)] * 2
+        joint_decoy = span('two', 1950, 2050, 1)
+        joint_decoy['reads'] = [dict(start=0, end=100)] * 2
         witnesses[1]['components'] = [joint_decoy]
-        expect('anchor_no_ranked_span', 'unknown_mate_locus')
+        expect('anchor_no_ranked_span', 'same_as_bam')
         witnesses[1]['components'] = [r1, decoy]
         witnesses.append(dict(score=7, components=[r2]))
         evidence['observed_competitors'] += 1
@@ -353,23 +366,29 @@ class PlacementTest(Bench):
             witnesses[1]['components'] = [r1, span('two', 2013, 2020, 1, raw_start=80),
                                           span('two', 2013 - second, 2013, 1, raw_start=87)]
             expect('anchor_no_ranked_span', rival, split_record, 'partial_read')
-        witnesses[1]['components'] = [span('one', 1300, 1400, 1, gap_band=(20, 20))]
-        expect('retained_true_span', 'different_from_bam')
-        joint = span('one', 1200, 1400, 1, gap_band=(60, 60))
-        joint['reads'] = [dict(start=0, end=100, component_offset=0)] * 2
+        joint = span('one', 1300, 1400, 1)
+        joint['reads'] = [dict(start=0, end=100)] * 2
         witnesses[1]['components'] = [joint]
-        expect('ranked_support_unknown', 'different_from_bam')
+        expect('retained_true_span', 'different_from_bam')
 
-    def test_joint_gapped_witness_subintervals_follow_the_mate_raw_direction(self):
-        read = dict(start=0, end=100, component_offset=0)
-        component = dict(start=1000, end=1100, orientation='+', query_length=100, gap_band=(4, 4),
-                         reads=[read, read])
+    def test_joint_witness_subintervals_follow_the_mate_raw_direction(self):
+        read = dict(start=0, end=100)
+        component = dict(start=1000, end=1100, orientation='+', reads=[read, read])
         witness = {'components': [component]}
-        [_, _, inner, outer], = score.project_witness(witness, 1, [(20, 40)])
-        self.assertEqual((inner, outer), ((1064, 1076), (1056, 1084)))
-        self.assertEqual(score.project_witness(witness, 1, [(0, 100)])[0][2:], ((1000, 1100), (1000, 1100)))
+        self.assertEqual(score.project_witness(witness, 1, [(20, 40)])[0][2], (1060, 1080))
+        self.assertEqual(score.project_witness(witness, 1, [(0, 100)])[0][2], (1000, 1100))
         component['orientation'] = '-'
-        self.assertEqual(score.project_witness(witness, 1, [(20, 40)])[0][2:], ((1024, 1036), (1016, 1044)))
+        self.assertEqual(score.project_witness(witness, 1, [(20, 40)])[0][2], (1020, 1040))
+
+    def test_witness_projection_omits_inserted_and_unobserved_bases(self):
+        witness = {'components': [
+            dict(start=1000, end=1030, orientation='+', reads=[dict(start=0, end=30), None]),
+            dict(start=1040, end=1100, orientation='+', reads=[dict(start=40, end=100), None]),
+            dict(start=1300, end=1400, orientation='+', reads=[None, dict(start=0, end=100)])]}
+        parts = score.project_witness(witness, 0, [(20, 50)])
+        self.assertEqual([p[1:] for p in parts], [((20, 30), (1020, 1030)), ((40, 50), (1040, 1050))])
+        self.assertFalse(score.half_overlap(parts, [(1030, 1040)]))
+        self.assertFalse(score.half_overlap(parts, [(1100, 1300)]))
 
     def test_one_right_base_is_not_complete(self):
         truth = self.truth('r', 'one:1000-1100:+:C2T:100=', mates=1)
@@ -789,10 +808,9 @@ class EndToEndTest(unittest.TestCase):
                 with gzip.open(run / 'stage_trace.jsonl.gz', 'rt') as lines:
                     probe_trace = next(f for f in map(json.loads, lines) if f['name'] == 'probe')
                 witness = probe_trace['mapping']['placement']['witnesses'][0]
-                for component, _, inner, outer in score.project_witness(witness, 1, [(0, 32)]):
+                for component, _, span in score.project_witness(witness, 1, [(0, 32)]):
                     if component['contig'] == 'decoy':
-                        # Five high-quality mismatches: this is a footprint, not a proven fixed diagonal.
-                        self.assertEqual((inner, outer), ((48, 80), (48, 80)))
+                        self.assertEqual(span, (48, 80))
                         break
                 else:
                     self.fail('R2 footprint of the decoy witness was not traced')
@@ -880,11 +898,13 @@ class EndToEndTest(unittest.TestCase):
                     # Exercise the production trace reader even when the tied copies
                     # correctly produce no wrong high-confidence BAM placements.
                     fragment = next(f for f in trace if f['report']['equal_best_distinct_identity'])
-                    winner = fragment['mapping']['placement']['witnesses'][0]['components'][0]
+                    runs = fragment['mapping']['placement']['witnesses'][0]['components']
+                    winner = next(c for c in runs if c['reads'][0] is not None)
                     segment = SimpleNamespace(contig=winner['contig'], reverse=winner['orientation'] == '-',
                                               chemistry=winner['comparison'])
                     pos = winner['start']
-                    raw = winner['reads'][0]['start']
+                    offsets = winner['reads'][0]
+                    raw = offsets['end'] - 1 if segment.reverse else offsets['start']
                     affected = {raw: (pos, (segment.contig, pos, segment.reverse, segment.chemistry, 0, 0))}
                     reported = {0: ((pos, pos + 1), [(raw, raw + 1)])}
                     evidence = score.wrong_locus_evidence(segment, 0, affected, reported, fragment)

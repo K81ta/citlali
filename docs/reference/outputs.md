@@ -26,6 +26,10 @@ In `citlali.json`, `execution_summary` names output files relative to the report
 
 ## BAM tags
 
+The BAM MAPQ describes the genomic source of that record. The JSON histogram `mapping_summary.fragment_mapq` describes complete fragments. The two can differ when alternative placements agree on only part of a molecule. The count `mapping_summary.counts.search_limited` records fragments whose search reached a work limit, irrespective of MAPQ. A search limit alone does not withhold a methylation call.
+
+MAPQ is a heuristic estimate. CITLALI checks agreement on individual cytosines separately. MAPQ 20 is used when choosing a duplicate representative and classifying strands for QC. See [placement confidence](../how-it-works.md#interpret-placement-confidence) for the scoring and counting rules.
+
 BAM uses standard SAM flags, including `0x400` for duplicates and `0x800` for supplementary alignments. Split reads can have several records. **CITLALI does not write Bismark's `XM` tag.** Use the molecular tables for methylation calls.
 
 | Tag and SAM type | Meaning |

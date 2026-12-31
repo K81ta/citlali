@@ -176,15 +176,16 @@ class Reads(Files):
 
     def test_gains_by_evidence(self):
         citlali = self.write(
-            'c.sam', sam('clear', 0, 101, 21, '50M', 'ZT:i:0'), sam('limited', 0, 101, 20, '40M10S', 'ZT:i:0'),
+            'c.sam', sam('clear', 0, 101, 21, '50M', 'ZT:i:0'), sam('borderline', 0, 101, 20, '40M10S', 'ZT:i:0'),
             sam('tied', 0, 101, 0, '50M', 'ZT:i:1'), sam('other_source_tied', 0, 101, 40, '50M', 'ZT:i:1'),
-            sam('shared', 0, 101, 60, '50M', 'ZT:i:0'),
+            sam('shared', 0, 101, 60, '50M', 'ZT:i:0'), sam('no_score', 0, 101, 255),
             sam('lost', **UNMAPPED))
         baseline = self.write('b.sam', sam('shared'), sam('lost'))
         report = evaluate.gains_report([citlali], [baseline])
-        self.assertEqual(report['gained'], {'clear': 2, 'ambiguous': 1, 'search_limited_proxy': 1})
+        self.assertEqual(report['gained'], {'clear': 2, 'ambiguous': 1, 'mapq_1_to_20': 1, 'unavailable': 1})
         self.assertEqual(report['gained_by_alignment'], {
-            'ambiguous/full_length': 1, 'clear/full_length': 2, 'search_limited_proxy/soft_clipped': 1})
+            'ambiguous/full_length': 1, 'clear/full_length': 2, 'mapq_1_to_20/soft_clipped': 1,
+            'unavailable/full_length': 1})
         self.assertEqual((report['lost'], report['reads']['clear']), (1, 3))
 
 
@@ -313,13 +314,13 @@ class PolyG(Files):
 
     def test_confident_placements(self):
         tail = 'ACTATCATTACTATCATTACACT' + 'G' * 16
-        r1 = self.fastq('r1.fq', [(n, tail, 'I') for n in 'abcd'])
+        r1 = self.fastq('r1.fq', [(n, tail, 'I') for n in 'abcde'])
         mapped = self.write('m.sam', sam('a', 0, 101, 0), sam('b', 0, 101, 19), sam('c', 0, 101, 20),
-                            sam('d', 0, 101, 40, '50M', 'ZT:i:1'))
+                            sam('d', 0, 101, 40, '50M', 'ZT:i:1'), sam('e', 0, 101, 255))
         report = evaluate.polyg_report([r1], [mapped])
         self.assertEqual(report['R1']['mapped_fraction'], {'with_tail': 1, 'without_tail': None})
-        self.assertEqual(report['R1']['confident_mapped_fraction'], {'with_tail': 0.5, 'without_tail': None})
-        self.assertEqual(report['confident_rule'], 'primary record has MAPQ >= 20')
+        self.assertEqual(report['R1']['confident_mapped_fraction'], {'with_tail': 0.4, 'without_tail': None})
+        self.assertEqual(report['confident_rule'], 'primary record has 20 <= MAPQ < 255')
 
     def test_unmatched_names_are_refused(self):
         r1 = self.fastq('r1.fq', [('a', 'ACGT', 'I')])

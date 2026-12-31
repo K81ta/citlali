@@ -6,7 +6,7 @@ CITLALI treats a read pair as two observations of a physical DNA fragment. Place
 
 A DNA insert can be shorter than one read, long enough for partial overlap, or long enough to leave an unsequenced gap. CITLALI examines the reads for adapter sequence and agreement between mates in opposite orientations. This helps identify the template sequence and, when the evidence allows, its physical length.
 
-For a short insert, the sequence after the fragment boundary is excluded from the genomic evidence. In an overlap, both observations retain their original base qualities and read positions. For separated mates, the reference can help place the two ends together, but the missing interval has no observed bases. CITLALI makes no methylation calls in that gap from this pair.
+For a short insert, the sequence after the fragment boundary is excluded from the genomic evidence. In an overlap, both observations retain their original base qualities and read positions. When the reads do not meet, the length of the intervening DNA is unknown. Its possible extent constrains where the two ends can lie. The unobserved interval contributes no sequence score, deletion penalty or methylation calls.
 
 Single-end analysis uses the same distinction between observed sequence and physical extent. An adapter can reveal the far end of a short insert even when only one read is available.
 
@@ -16,11 +16,31 @@ In bisulfite sequencing, an unmethylated cytosine generally appears as T after c
 
 CITLALI uses conversion-neutral comparisons when looking for placements. For the relevant strand, C and T can support the same reference cytosine, or G and A the corresponding reverse-strand observation. The library orientation limits which strand interpretations are possible. Ordinary DNA mapping uses the original alphabet without this allowance.
 
-Conversion also makes some genomic sequences harder to distinguish. CITLALI evaluates competing locations and the agreement of the mates. A mapped fragment can still have a tie or carry little evidence for a particular position. The BAM records where sequence was placed. Methylation calling requires sufficient support for the individual bases used.
+In non-directional mode the original conversion is unknown. Each candidate uses one conversion in fragment order, including across a change of genomic origin. A change of reference strand can therefore change the comparison on the reference. Switching a C to a T in the input can affect the competing interpretation, even when both bases are equivalent under the true conversion.
+
+## Find and compare fragment placements
+
+CITLALI selects short sequence keys across the observed parts of the fragment. The index gives the ordered positions of each key. An isolated key can occur at many copies of a repeat. Two keys from opposite ends may fit together at just one copy.
+
+The mapper considers key frequency and base quality across the fragment. It matches lists of positions on the same contig using the allowed orientation and distance between the ends. A key from either end can identify a range of positions to examine for the other. An overlap inferred from the reads can also be checked against placements with a different physical length.
+
+Before limiting the number of placements to verify, the mapper considers nearby partners and partners from a different genomic region. It charges for a change of origin in both candidate selection and final scoring. The two ends of a proposal compete together for space. The mapper reassesses partners using the measured sequence matches before allocating the more expensive gapped alignments.
+
+For frequent keys, the mapper searches compatible windows directly. It also samples the highest-priority list still unread for each observed span and strand. Sampling is deterministic. In a non-directional library, the two original conversions have separate limits on index lookups and initial candidates. When no part of a fragment supplies a matching index key, the fragment remains unmapped. This also applies to very short DNA sequences on small references.
+
+The mapper scores the original observations along the proposed fragment path. Both measurements in an overlap inform the score. A shared sequence variant or gap is charged once. When a fragment has pieces from different genomic regions, its score includes the cost of changing origin.
+
+## Interpret placement confidence
+
+The search is heuristic. The mapper can skip positions in long lists and limit how many paths it aligns. MAPQ describes support for the selected placement relative to alternatives actually evaluated. An unvisited position supplies no competing score. A high MAPQ can still accompany a missed alternative, especially in repeated sequence. Changing the order of contigs in a reference can change which copies of a frequent key are sampled.
+
+The score difference to the best competing placement is measured in half a natural-log unit per point. The mapper multiplies this difference by approximately 2.17 to estimate MAPQ, with a ceiling of 60 and a further limit from the number of aligned physical columns. A tie between distinct placements gives zero. Without an observed competitor the support ceiling applies. These heuristic estimates can overstate confidence, particularly for short or split fragments.
+
+For methylation, a source needs at least 20 aligned physical columns. The mapper checks which original read cycles support the same reference cytosine and strand across all competitors fewer than six points behind the winning fragment. Two placements can agree on one part of the molecule and disagree on another. This allows a supported part to contribute even if the complete placement is ambiguous. Applying a uniform MAPQ threshold to the BAM can give different counts.
 
 ## Account for split fragments
 
-A library molecule can join pieces from separate genomic regions. Chimeric products are a particular concern in random-primed PBAT libraries. When the evidence supports separate origins, CITLALI can place pieces independently. A read split across regions can produce a primary alignment and supplementary alignments.
+A library molecule can join pieces from separate genomic regions. Chimeric products are a particular concern in random-primed PBAT libraries. A placement with several origins competes with continuous placements of the same fragment. A read split across regions can produce a primary alignment and supplementary alignments.
 
 Only supported sequence contributes to methylation. A split read does not establish physical continuity in the genome. For example, two pieces aligning to different chromosomes in a PBAT library can reflect library preparation. A reported split alone is insufficient evidence for a structural variant.
 
@@ -43,6 +63,7 @@ With filtering enabled, a failing representative loses all methylation calls, in
 ## Scope and limitations
 
 - **Read technology.** CITLALI is designed for short Illumina reads and a linear reference. PacBio and Oxford Nanopore long reads, including direct modified-base signals, are outside its scope.
+- **Length of the observed sequence.** For a continuous span longer than 384 bases, the mapper checks successive tiles at the same offset from the reference. It cannot place an internal gap or a change of origin within that span. This limit applies to an individual observed span, including a reconstructed overlap. The unsequenced interval between separated reads does not count toward it.
 - **Molecule identity.** Matching coordinates are a proxy for a common origin. Independent molecules can have the same endpoints, especially after restriction digestion or when only one end is known. Retaining every fragment can instead overcount PCR copies.
 - **Genetic variation.** There is no built-in site-level SNP genotyping. A C-to-T variant can resemble conversion, and a variant can remove a reference CpG. Consider independent genotype information when interpreting differences between individuals.
 - **Mapping bias.** Conversion-neutral placement reduces one source of bias. Repeats, short pieces and mixed orientations can still change which molecules are recovered. Compare depth and callable sites across groups alongside methylation estimates.

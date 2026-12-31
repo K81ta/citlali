@@ -1,7 +1,7 @@
 //! Score a physical alignment against the original observations. Discovery
 //! can use a consensus, but its choice of a representative base is immaterial
 //! here. Each aligned observation earns two units before column losses.
-use super::{banded_sw, pipeline::COSTS, residual, verify};
+use super::{banded_sw, pipeline::COSTS, residual, verify, Arm, GenomicOrientation};
 use crate::fragment::FragmentEvidenceView;
 use crate::fragment_record::{AlignedOp, AlignedSource, AnalysisMode, ChemistryComparison};
 use crate::input::ReadRole;
@@ -83,48 +83,12 @@ fn allowed_bases(ctx: MapperRunContext<'_>, chemistry: ChemistryComparison, pos:
     mask
 }
 
-mod proof;
-use super::{Arm, GenomicOrientation};
-pub(super) use proof::Column;
-pub(super) use proof::Profile;
-
-pub(super) fn physical(arm: Arm) -> ChemistryComparison {
-    use ChemistryComparison::*;
-    match (arm.orientation, arm.chemistry) {
-        (GenomicOrientation::Reverse, C2T) => G2A,
-        (GenomicOrientation::Reverse, G2A) => C2T,
-        (_, c) => c,
-    }
-}
-
-pub(super) fn shared_bound(perfect: [i32; 2], limits: [i32; 2]) -> i32 {
-    (limits[0] + perfect[1]).min(limits[1] + perfect[0])
-}
-
-pub(super) fn split_ceiling(perfect: [i32; 2], fixed: i32, global: i32, disruption: i32) -> i32 {
-    shared_bound(perfect, [perfect[0] - global - disruption, fixed])
-}
-
 // A regular high-quality agreement costs the same as the representative.
 // Store only the exceptions while choosing that representative.
 struct Correction {
     offset: u32,
     representative: (u8, u8),
     other: (u8, u8),
-}
-
-impl Correction {
-    fn column(&self, chemistry: ChemistryComparison) -> Column {
-        // U reverses to A. Relax its forward set to include T as well.
-        let obs = |(b, q)| Observation::new(if b == b'U' { b'T' } else { b }, q, chemistry);
-        Column::new(
-            obs(self.representative),
-            Some(obs(self.other)),
-            3,
-            chemistry,
-            false,
-        )
-    }
 }
 
 pub(super) struct Joint {
@@ -205,56 +169,30 @@ impl Joint {
             .sum()
     }
 
-    fn baseline(&self, chemistry: ChemistryComparison) -> i32 {
-        self.corrections
-            .iter()
-            .map(|c| i32::from(c.column(chemistry).unavoidable))
-            .sum()
-    }
-
-    pub(super) fn split_limit(&self, ctx: MapperRunContext<'_>) -> i32 {
-        use ChemistryComparison::*;
-        let loss = |chem| {
-            self.corrections
-                .iter()
-                .map(|c| i32::from(c.column(chem).unavoidable.min(4)))
-                .sum::<i32>()
+    /// A disagreement can destroy every key in one representation.
+    /// Offer the second observation at the very same physical offsets.
+    pub(super) fn alternate(
+        &self,
+        arm: Arm,
+        bases: &[u8],
+        phred: &[u8],
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        let chemistry = arm.original_conversion();
+        let different = |c: &Correction| {
+            verify::accepted(c.representative.0, chemistry)
+                != verify::accepted(c.other.0, chemistry)
+                && matches!(c.other.0, b'A' | b'C' | b'G' | b'T')
         };
-        let prepaid = match ctx.mode {
-            AnalysisMode::Dna => loss(Dna),
-            AnalysisMode::MethDirectional => loss(C2T),
-            AnalysisMode::MethPbat => loss(G2A),
-            AnalysisMode::Meth => loss(C2T).min(loss(G2A)),
-        };
-        self.perfect() - residual::global_split(ctx.mode, ctx.reference.base_count()) - prepaid
-    }
-
-    pub(super) fn adjust(&self, bases: &[u8], arm: Arm, neutral: bool, extra: &mut [u8]) {
-        let chemistry = physical(arm);
-        for site in &self.corrections {
-            extra[site.offset as usize] = site.column(chemistry).extra;
+        if !self.corrections.iter().any(different) {
+            return None;
         }
-        if neutral || !self.canonical {
-            for (i, (&b, cost)) in bases.iter().zip(extra).enumerate() {
-                if !matches!(b, b'A' | b'C' | b'G' | b'T' | b'U')
-                    || (neutral
-                        && matches!(
-                            (chemistry, b),
-                            (ChemistryComparison::C2T, b'A')
-                                | (ChemistryComparison::G2A, b'T' | b'U')
-                        )
-                        && Column::context(bases, i, chemistry) == 0)
-                {
-                    *cost = 0;
-                }
-            }
+        let mut bases = bases.to_vec();
+        let mut phred = phred.to_vec();
+        for c in self.corrections.iter().filter(|c| different(c)) {
+            bases[c.offset as usize] = c.other.0;
+            phred[c.offset as usize] = c.other.1;
         }
-    }
-
-    pub(super) fn fill(&self, arm: Arm, columns: &mut [Column]) {
-        for site in &self.corrections {
-            columns[site.offset as usize].unavoidable = site.column(physical(arm)).unavoidable;
-        }
+        Some((bases, phred))
     }
 
     // Mapping masks are contiguous on each mate. The set of contributors
@@ -268,31 +206,6 @@ impl Joint {
         }
     }
 
-    // Exhaustion of the finite posting domain is distinct from an
-    // early certificate. In addition, guard alternative representatives
-    // which can change every key at the very same disagreement cost.
-    // A conditional opposite-conversion refund alone is not a second
-    // representative. Such refunds still relax every pending-key proof.
-    pub(super) fn aliases(&self, arm: Arm, keys: &[super::keys::Key]) -> bool {
-        let mut free = [false; super::MAX_BASES];
-        for site in &self.corrections {
-            let c = site.column(physical(arm));
-            if c.unavoidable > 0 && c.extra == 0 {
-                let offset = site.offset as usize;
-                let i = if arm.orientation == GenomicOrientation::Reverse {
-                    self.len - 1 - offset
-                } else {
-                    offset
-                };
-                free[i] = true;
-            }
-        }
-        !keys.is_empty()
-            && keys
-                .iter()
-                .all(|k| free[k.start()..k.dependency_end()].contains(&true))
-    }
-
     // Return the physical deficit against a perfect molecule. Replace
     // the representative loss exactly once at each exceptional column.
     pub(super) fn projection_loss(
@@ -300,14 +213,11 @@ impl Joint {
         ctx: MapperRunContext<'_>,
         arm: Arm,
         start: u64,
-        mut loss: i32,
-    ) -> i32 {
+        mut loss: [i32; 2],
+    ) -> [i32; 2] {
         debug_assert!(self.canonical);
         if self.corrections.is_empty() {
             return loss;
-        }
-        if loss == 0 {
-            return self.baseline(physical(arm));
         }
         let rev = arm.orientation == GenomicOrientation::Reverse;
         let get = |(b, q)| {
@@ -323,11 +233,13 @@ impl Joint {
         };
         for site in &self.corrections {
             let k = site.offset as usize;
-            let pos = start + if rev { self.len - 1 - k } else { k } as u64;
+            let offset = if rev { self.len - 1 - k } else { k };
+            let pos = start + offset as u64;
             let allowed = allowed_bases(ctx, arm.chemistry, pos);
             let a = get(site.representative);
-            loss += joint_loss(a, get(site.other), allowed, arm.chemistry)
-                - a.cost * i32::from(verify::accepted(a.base, arm.chemistry) & allowed == 0);
+            loss[usize::from(offset >= self.len / 2)] +=
+                joint_loss(a, get(site.other), allowed, arm.chemistry)
+                    - a.cost * i32::from(verify::accepted(a.base, arm.chemistry) & allowed == 0);
         }
         loss
     }
@@ -425,19 +337,19 @@ pub(super) fn score(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mapper::{engine::emit::fixed_score, mapq::MapqEvidence};
+    use crate::mapper::mapq::{fixed_score, MapqEvidence};
 
     #[test]
     fn a_shared_variant_and_a_disagreement_have_different_margins() {
         let obs = |b, q| Observation::new(b, q, ChemistryComparison::Dna);
         let margin = |a, b| {
             let loss = |allowed| joint_loss(a, b, allowed, ChemistryComparison::Dna);
-            MapqEvidence::new(fixed_score(-loss(1), 6), Some(fixed_score(-loss(2), 6)), 60)
+            MapqEvidence::new(fixed_score(-loss(1)), Some(fixed_score(-loss(2))), 60)
                 .mapq(loss(1) == loss(2))
         };
-        assert_eq!(margin(obs(b'A', 30), obs(b'A', 30)), 26);
+        assert_eq!(margin(obs(b'A', 30), obs(b'A', 30)), 17);
         assert_eq!(margin(obs(b'A', 30), obs(b'C', 30)), 0);
-        assert_eq!(margin(obs(b'A', 30), obs(b'C', 20)), 6);
+        assert_eq!(margin(obs(b'A', 30), obs(b'C', 20)), 4);
         assert_eq!(
             joint_loss(obs(b'N', 40), obs(b'A', 40), 1, ChemistryComparison::Dna),
             2

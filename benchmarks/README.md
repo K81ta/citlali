@@ -63,7 +63,9 @@ done
 - `equal_cost_alt` and `lower_cost_alt` compare a misplaced path's edit count with truth after conversion. Only the small-reference oracle checks all ungapped alternatives within `MAX_EDITS`, reporting `unique`, `tied` or `better_alt`.
 - `paralog_mu` compares methylated and unmethylated molecules across near-identical copies differing at a CpG versus TpG or CpA, with exact repeats as controls. Real-genome pairs are mined from existing sequence.
 - `--panels false_overlap_short` tests disjoint DNA reads whose repeated outer ends suggest a false overlap. It requires eligible direct repeats.
-- Use `--enlarge-budget` and `--inject-truth` only to diagnose losses. Inspect natural support without injected truth. In `stage_trace.jsonl.gz`, `mapping.placement.components` follows `report.segments` order. Check `marked_anchor_reasons`, `unmarked_anchor_support` and `periodic_competitor` together when examining unresolved competitors.
+- Use `--enlarge-budget` and `--inject-truth` only to diagnose losses. Inspect natural support without injected truth. In `stage_trace.jsonl.gz`, use `report.search_limited` and `mapping.primary_words` to inspect search limits. The best competing score in `report.mapq_evidence` comes from a different placement the mapper actually evaluated. A missing competitor means none was recorded within the search budget.
+- `mapping.primary_words.occurrences` sums the lengths of the posting lists. `nominated` counts distinct seed and position pairs admitted before merging projections. `probes` counts coordinate reads, including unsuccessful checks and rereads. Skipping a range in an ordered list can save many probes.
+- Each component of a placement witness describes a continuous aligned run and the corresponding original read offsets. All ranges are zero-based and half-open. A null mate interval means that mate contributes no bases to this run. Unsequenced spans, insertions and deletions never stand in for measured bases. Rescore older traces with the matching version of the scorer.
 
 ### External simulators
 

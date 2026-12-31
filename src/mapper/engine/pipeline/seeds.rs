@@ -1,0 +1,684 @@
+//! Gather the seed costs for the whole molecule before spending any posting
+//! or alignment budget. R2 is already in fragment order, so the two spans
+//! must agree on both comparison and orientation.
+use super::*;
+use crate::mapper::engine::keys::Keys;
+use crate::search::meth::TagRun;
+use std::collections::VecDeque;
+use std::ops::RangeInclusive;
+
+pub(super) fn capacity() -> usize {
+    scaled(192, 4)
+}
+
+pub(super) fn postings() -> usize {
+    scaled(2048, 4)
+}
+
+pub(super) fn samples() -> usize {
+    scaled(8192, 4)
+}
+
+pub(super) struct Seed {
+    part: usize,
+    arm: Arm,
+    key: u64,
+    weight: u32,
+    run: TagRun,
+    loaded: bool,
+    #[cfg(feature = "diagnostics")]
+    end: usize,
+}
+
+impl Seed {
+    fn priority(&self) -> (u32, usize, Reverse<u32>, usize) {
+        let n = self.run.range.len();
+        // One lost quality class is worth a factor of two in frequency.
+        (
+            n.ilog2() + 8 - self.weight,
+            n,
+            Reverse(self.weight),
+            self.run.read_offset,
+        )
+    }
+
+    fn vote(&self, start: i64, ctx: MapperRunContext<'_>) -> Anchor {
+        let x = (start + self.run.read_offset as i64) as u64;
+        let contig = ctx
+            .reference
+            .contigs()
+            .partition_point(|c| c.base_offset <= x)
+            - 1;
+        let information = (ctx.reference.base_count().max(1).ilog2() + 1)
+            .saturating_sub(self.run.range.len().ilog2())
+            .max(1);
+        Anchor {
+            start,
+            contig,
+            part: self.part,
+            arm: self.arm,
+            support: self.weight * information,
+            #[cfg(feature = "diagnostics")]
+            seed: Some([self.run.read_offset, self.end]),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Anchor {
+    pub(super) start: i64,
+    pub(super) contig: usize,
+    pub(super) part: usize,
+    pub(super) arm: Arm,
+    pub(super) support: u32,
+    #[cfg(feature = "diagnostics")]
+    pub(super) seed: Option<[usize; 2]>,
+}
+
+impl Anchor {
+    /// A clipped projection can start before its contig. Break ties using
+    /// the contig that supplied the seed, as the affine alignment does.
+    pub(super) fn location(
+        self,
+        reference: &CanonicalReference,
+    ) -> ([u8; 16], i64, u8, u8, &str, u64) {
+        let c = &reference.contigs()[self.contig];
+        (
+            c.m5,
+            self.start - c.base_offset as i64,
+            self.arm.orientation as u8,
+            self.arm.chemistry as u8,
+            &c.name,
+            c.base_length,
+        )
+    }
+
+    fn key(self) -> (u8, u8, usize, usize, i64) {
+        (
+            self.arm.orientation as u8,
+            self.arm.chemistry as u8,
+            self.contig,
+            self.part,
+            self.start,
+        )
+    }
+}
+
+impl Pipeline {
+    /// Batch directory and bucket prefetches. No start is selected in this
+    /// pass, including for the shortest or most unique observation.
+    pub(crate) fn search(
+        &mut self,
+        jobs: &mut [Job<'_>],
+        ctx: MapperRunContext<'_>,
+    ) -> SearchResult<()> {
+        let mut keys = Keys::default();
+        for job in &mut *jobs {
+            for (part, q) in job.parts.iter_mut().enumerate() {
+                for &policy in ctx.mode.comparisons() {
+                    for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
+                        if !ctx.mode.allows(policy, orientation) {
+                            continue;
+                        }
+                        let arm = Arm {
+                            orientation,
+                            chemistry: crate::mapper::record::chemistry_comparison(policy),
+                        };
+                        let index = search_index(ctx, arm);
+                        let mut collect = |read: &Prepared, offset: usize| {
+                            keys.prepare(arm, read.bases(), read.penalties());
+                            for &k in keys.items() {
+                                index.prefetch_dir(k.permuted);
+                                job.seeds.push(Seed {
+                                    part,
+                                    arm,
+                                    key: k.permuted,
+                                    weight: u32::from(k.quality),
+                                    run: TagRun {
+                                        read_offset: offset + k.start,
+                                        range: 0..0,
+                                    },
+                                    loaded: false,
+                                    #[cfg(feature = "diagnostics")]
+                                    end: offset + k.end,
+                                });
+                            }
+                        };
+                        let n = q.bases.len();
+                        if n <= MAX_BASES {
+                            let read = q.prepare(arm);
+                            collect(&read, 0);
+                            if let Some((bases, qualities)) = q
+                                .joint
+                                .as_ref()
+                                .and_then(|j| j.alternate(arm, &q.bases, &q.phred))
+                            {
+                                collect(&prepare_query(arm, &bases, &qualities, &COSTS), 0);
+                            }
+                            q.arms.push(read);
+                        } else {
+                            for (offset, tile) in q.tiles(arm) {
+                                collect(&tile, offset);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for seed in jobs.iter_mut().flat_map(|j| &mut j.seeds) {
+            let index = search_index(ctx, seed.arm);
+            seed.run.range = index.bucket_range(seed.key);
+            index.prefetch_bucket(&seed.run.range);
+        }
+        for job in jobs {
+            // Reversible overlap and the original end masks often share
+            // an entire key. Its tag interval is independent of the offset.
+            if job.open.is_some() {
+                job.seeds
+                    .sort_unstable_by_key(|s| (s.arm.chemistry as u8, s.key));
+            }
+            for group in job
+                .seeds
+                .chunk_by_mut(|a, b| a.arm.chemistry == b.arm.chemistry && a.key == b.key)
+            {
+                let seed = &group[0];
+                let index = search_index(ctx, seed.arm);
+                let range = index.isolate_tag_range(seed.run.range.clone(), index.tag(seed.key));
+                for seed in group {
+                    seed.run.range = range.clone();
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            if let Some(truth) = crate::diagnostics::TrueFragment::find(job.raw.r1().identity()) {
+                for q in &mut job.parts {
+                    q.inject(&truth, ctx);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// A positive distance is in reference order. Accept an overhang for a
+// shifted diagonal or a masked cycle. The actual aligned edges, not this
+// nomination window, enforce the gap limit.
+pub(super) fn distance(parts: &[Query], reverse: bool, gap: u64) -> RangeInclusive<i64> {
+    let wing = 2 * banded_sw::W as i64;
+    let n = parts[usize::from(reverse)].raw.len() as i64;
+    let far = gap.min(i64::MAX as u64) as i64;
+    let hi = far.saturating_add(n).saturating_add(wing);
+    if reverse {
+        -hi..=wing
+    } else {
+        -wing..=hi
+    }
+}
+
+/// A partner index only has meaning in the array being ranked. It must
+/// not travel with the selected anchor into the next round of scoring.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Partner {
+    pub(super) index: Option<usize>,
+    pub(super) value: u32,
+}
+
+fn mates(votes: &[Anchor], partners: &mut [Partner], parts: &[Query], offset: usize, gap: u64) {
+    if parts.len() < 2 {
+        return;
+    }
+    // Within a strand and contig the window moves monotonically. A deque
+    // supplies its strongest partner without enumerating a dense product.
+    let mut base = 0;
+    for group in votes.chunk_by(|x, y| x.arm == y.arm && x.contig == y.contig) {
+        let skip = group.partition_point(|a| a.part < offset);
+        let group = &group[skip..];
+        base += skip;
+        if group.is_empty() {
+            continue;
+        }
+        let pivot = group.partition_point(|a| a.part == offset);
+        let delta = distance(
+            parts,
+            group[0].arm.orientation == GenomicOrientation::Reverse,
+            gap,
+        );
+        let (left, right) = group.split_at(pivot);
+        let (lo, hi) = (*delta.start(), *delta.end());
+        let mut sweep =
+            |own: &[Anchor], other: &[Anchor], from: usize, first: usize, low: i64, high: i64| {
+                let mut active = VecDeque::<usize>::new();
+                let mut end = 0;
+                for (i, a) in own.iter().enumerate() {
+                    let min = a.start.saturating_add(low);
+                    let max = a.start.saturating_add(high);
+                    while end < other.len() && other[end].start <= max {
+                        while active
+                            .back()
+                            .is_some_and(|&i| other[i].support < other[end].support)
+                        {
+                            active.pop_back();
+                        }
+                        active.push_back(end);
+                        end += 1;
+                    }
+                    while active.front().is_some_and(|&i| other[i].start < min) {
+                        active.pop_front();
+                    }
+                    if let Some(&j) = active.front() {
+                        partners[from + i] = Partner {
+                            index: Some(first + j),
+                            value: other[j].support,
+                        };
+                    }
+                }
+            };
+        if !left.is_empty() && !right.is_empty() {
+            sweep(left, right, base, base + pivot, lo, hi);
+            sweep(right, left, base + pivot, base, -hi, -lo);
+        }
+        base += group.len();
+    }
+}
+
+/// One posting in each disjoint stratum, retaining the two endpoints.
+/// The SplitMix64 finalizer scatters phases of periodic repeats using
+/// only the stratum number. No sequence, strand or worker enters the mix.
+fn sample_offset(i: usize, total: usize, n: usize) -> usize {
+    if n == total || i == 0 {
+        return i;
+    }
+    if i + 1 == n {
+        return total - 1;
+    }
+    let boundary = |k: usize| (k as u128 * total as u128 / n as u128) as usize;
+    let start = boundary(i);
+    let width = boundary(i + 1) - start;
+    let mut z = i as u64;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    start + ((z as u128 * width as u128) >> 64) as usize
+}
+
+/// Join long lists in place. In particular, two repetitive ends do not
+/// require an independently successful nomination on either side.
+fn repetitive(
+    job: &Job<'_>,
+    seeds: &[Seed],
+    ctx: MapperRunContext<'_>,
+    gap: u64,
+    votes: &mut Vec<Anchor>,
+) -> SearchResult<usize> {
+    let mut groups: [[Vec<usize>; 3]; 2] = Default::default();
+    for (i, s) in seeds.iter().enumerate() {
+        let k = usize::from(s.arm.orientation == GenomicOrientation::Reverse);
+        groups[k][s.part].push(i);
+    }
+    let mut probes = 0;
+    let mut seen = Vec::new();
+    // A vote belongs to one seed at one start, regardless of how many
+    // partners rediscover the posting.
+    let mut offer = |votes: &mut Vec<Anchor>, id: usize, x: i64| {
+        let s = &seeds[id];
+        if s.loaded {
+            return;
+        }
+        if let Err(i) = seen.binary_search(&(id, x)) {
+            seen.insert(i, (id, x));
+            votes.push(s.vote(x, ctx));
+        }
+    };
+    let offset = job.parts.len() - job.separated().len();
+    let eligible = |row: &&[Vec<usize>; 3]| {
+        let pair = &row[offset..offset + 2];
+        pair.iter().all(|v| !v.is_empty()) && pair.iter().flatten().any(|&i| !seeds[i].loaded)
+    };
+    let classes = groups.iter().filter(eligible).count();
+    for row in groups.iter().filter(eligible) {
+        let (left, right) = (&row[offset], &row[offset + 1]);
+        // Reserve part of the budget for each allowed comparison. Visit
+        // successive pairs of rare keys together before the cross terms,
+        // so a damaged first key on both ends cannot hide the second pair.
+        let mut remaining = scaled(8192, 4) / classes;
+        let end = votes.len() + (capacity() + capacity() / 2) / classes;
+        let a0 = &seeds[left[0]];
+        let index = search_index(ctx, a0.arm);
+        let delta = distance(
+            job.separated(),
+            a0.arm.orientation == GenomicOrientation::Reverse,
+            gap,
+        );
+        let mut attempts = 0;
+        'pairs: for rank in 0..left.len().max(right.len()) {
+            let combinations =
+                std::iter::once((rank, rank)).chain((0..rank).flat_map(|k| [(rank, k), (k, rank)]));
+            for (l, r) in combinations {
+                let (Some(&i), Some(&j)) = (left.get(l), right.get(r)) else {
+                    continue;
+                };
+                let (a, b) = (&seeds[i], &seeds[j]);
+                if a.loaded && b.loaded {
+                    continue;
+                }
+                if remaining == 0 || votes.len() + 2 > end {
+                    break 'pairs;
+                }
+                let quantum = if attempts == 0 && left.len() > 1 && right.len() > 1 {
+                    remaining / 2
+                } else {
+                    remaining
+                };
+                let mut credit = quantum;
+                attempts += 1;
+                join::join(
+                    index,
+                    ctx.reference,
+                    [&a.run, &b.run],
+                    delta.clone(),
+                    &mut credit,
+                    |x, y| {
+                        offer(votes, i, x);
+                        offer(votes, j, y);
+                        votes.len() + 2 <= end
+                    },
+                )?;
+                probes += quantum - credit;
+                remaining -= quantum - credit;
+            }
+        }
+    }
+    // Sample the highest-priority run that is still unread. A short,
+    // complete run may support a different part of the same molecule.
+    // Give short runs their entire range and divide the remainder
+    // among longer ones. The two-span window join above has its own budget.
+    let mut lanes = groups
+        .iter()
+        .flatten()
+        .filter_map(|v| v.iter().copied().find(|&i| !seeds[i].loaded))
+        .collect::<Vec<_>>();
+    lanes.sort_unstable_by_key(|&i| (seeds[i].run.range.len(), i));
+    let mut remaining = samples();
+    let count = lanes.len();
+    let mut available = lanes
+        .iter()
+        .map(|&i| seeds[i].run.range.len())
+        .sum::<usize>();
+    available = available.min(remaining);
+    votes.reserve_exact(available);
+    for (k, id) in lanes.into_iter().enumerate() {
+        let seed = &seeds[id];
+        let index = search_index(ctx, seed.arm);
+        let n = seed.run.range.len().min(remaining / (count - k));
+        for i in 0..n {
+            let offset = sample_offset(i, seed.run.range.len(), n);
+            let x = index.projected_at(seed.run.range.start + offset, seed.run.read_offset)?;
+            if seen.binary_search(&(id, x)).is_err() {
+                votes.push(seed.vote(x, ctx));
+            }
+        }
+        remaining -= n;
+        probes += n;
+    }
+    Ok(probes)
+}
+
+impl Job<'_> {
+    /// The same fragment can also use two sources. Its best such partner
+    /// is common to every projection of a span in the same conversion.
+    /// Price the change of source once, just as in the final product.
+    pub(super) fn consider_splits(
+        &self,
+        ctx: MapperRunContext<'_>,
+        partners: &mut [Partner],
+        at: impl Fn(usize) -> (Anchor, u32),
+    ) {
+        if self.separated().len() != 2 {
+            return;
+        }
+        let first = self.parts.len() - 2;
+        let cost = residual::global_split(ctx.mode, ctx.reference.base_count()) as u32;
+        let mut best = [[Partner::default(); 3]; 3];
+        for i in 0..partners.len() {
+            let (a, score) = at(i);
+            if a.part < first || score <= cost {
+                continue;
+            }
+            let other = first + 1 - (a.part - first);
+            let slot = &mut best[other][a.arm.original_conversion() as usize];
+            let value = score - cost;
+            let key = |x: Anchor| x.location(ctx.reference);
+            if value > slot.value
+                || (value == slot.value && slot.index.is_some_and(|j| key(a) < key(at(j).0)))
+            {
+                *slot = Partner {
+                    index: Some(i),
+                    value,
+                };
+            }
+        }
+        for (i, partner) in partners.iter_mut().enumerate() {
+            let a = at(i).0;
+            let split = best[a.part][a.arm.original_conversion() as usize];
+            if split.value > partner.value {
+                *partner = split;
+            }
+        }
+    }
+
+    pub(super) fn nominate(
+        &mut self,
+        ctx: MapperRunContext<'_>,
+        gap: u64,
+        events: &mut Events,
+    ) -> SearchResult<()> {
+        let mut seeds = std::mem::take(&mut self.seeds);
+        #[cfg(feature = "diagnostics")]
+        let words = seeds.len();
+        seeds.retain(|s| !s.run.range.is_empty());
+        // In shared sequence both representations often select the same
+        // key. Retain its most reliable occurrence once.
+        seeds.sort_unstable_by_key(|s| {
+            (
+                s.arm.orientation as u8,
+                s.arm.chemistry as u8,
+                s.part,
+                s.run.read_offset,
+                s.key,
+                Reverse(s.weight),
+            )
+        });
+        seeds.dedup_by(|a, b| {
+            a.arm == b.arm
+                && a.part == b.part
+                && a.run.read_offset == b.run.read_offset
+                && a.key == b.key
+        });
+        seeds.sort_unstable_by_key(|s| {
+            (
+                s.arm.original_conversion() as u8,
+                s.priority(),
+                s.arm.orientation as u8,
+                s.arm.chemistry as u8,
+                s.part,
+                s.key,
+            )
+        });
+        // Each original conversion has the same posting and nomination
+        // budget. A key present only in the opposite conversion cannot
+        // change which occurrences we read, even in a dense repeat.
+        let occurrences = seeds.iter().map(|s| s.run.range.len()).sum::<usize>();
+        let mut nominated = 0;
+        let mut _probes = 0;
+        for group in
+            seeds.chunk_by_mut(|a, b| a.arm.original_conversion() == b.arm.original_conversion())
+        {
+            let mut votes = Vec::new();
+            let mut remaining = postings();
+            for s in &mut *group {
+                let n = s.run.range.len();
+                if n > remaining {
+                    continue;
+                }
+                s.loaded = true;
+                remaining -= n;
+                let index = search_index(ctx, s.arm);
+                for i in s.run.range.clone() {
+                    votes.push(s.vote(index.projected_at(i, s.run.read_offset)?, ctx));
+                }
+            }
+            _probes += votes.len();
+            if group.iter().any(|s| !s.loaded) {
+                events.long_postings = true;
+                _probes += repetitive(self, group, ctx, gap, &mut votes)?;
+            }
+            nominated += votes.len();
+            self.select(ctx, gap, events, votes);
+        }
+        self.limited |= nominated < occurrences;
+        #[cfg(feature = "diagnostics")]
+        crate::diagnostics::words(
+            [words, occurrences, nominated, _probes],
+            nominated < occurrences,
+        );
+        #[cfg(feature = "diagnostics")]
+        for (part, q) in self.parts.iter_mut().enumerate() {
+            q.injected.retain(|a| {
+                if self.anchors.iter().any(|v| {
+                    v.part == part
+                        && v.arm == a.arm
+                        && v.start == a.start
+                        && v.contig == a.contig as usize
+                }) {
+                    return false;
+                }
+                self.anchors.push(Anchor {
+                    start: a.start,
+                    contig: a.contig as usize,
+                    arm: a.arm,
+                    part,
+                    support: 0,
+                    seed: None,
+                });
+                true
+            });
+        }
+        for a in &self.anchors {
+            if let Ok(start) = u64::try_from(a.start) {
+                ctx.reference.prefetch(start);
+            }
+        }
+        Ok(())
+    }
+
+    fn select(
+        &mut self,
+        ctx: MapperRunContext<'_>,
+        gap: u64,
+        events: &mut Events,
+        mut votes: Vec<Anchor>,
+    ) {
+        votes.sort_unstable_by_key(|v| v.key());
+        votes.dedup_by(|a, b| {
+            if a.key() != b.key() {
+                return false;
+            }
+            b.support = b.support.saturating_add(a.support);
+            true
+        });
+        if votes.len() > capacity() {
+            self.rank_dense(ctx, &mut votes);
+        }
+        let mut partners = vec![Partner::default(); votes.len()];
+        mates(
+            &votes,
+            &mut partners,
+            self.separated(),
+            self.parts.len() - self.separated().len(),
+            gap,
+        );
+        events.joined |= partners.iter().any(|p| p.index.is_some());
+        if votes.len() > capacity() {
+            self.limited = true;
+            #[cfg(feature = "diagnostics")]
+            crate::diagnostics::anchor_budget_reached();
+            // Admit both endpoints of a proposal atomically. Affine
+            // scheduling will recompute partners from the measured scores.
+            self.consider_splits(ctx, &mut partners, |i| (votes[i], votes[i].support));
+            let mut order = (0..votes.len()).collect::<Vec<_>>();
+            let strength = |i: usize| {
+                let a = votes[i];
+                let b = partners[i].value;
+                (
+                    Reverse(a.support.saturating_add(b)),
+                    Reverse(a.support.min(b)),
+                )
+            };
+            let location = |i: usize| {
+                let a = votes[i];
+                (a.location(ctx.reference), a.part, i)
+            };
+            let compare = |&i: &usize, &j: &usize| {
+                strength(i)
+                    .cmp(&strength(j))
+                    .then_with(|| location(i).cmp(&location(j)))
+            };
+            let mut kept = vec![false; votes.len()];
+            let end = self.anchors.len() + capacity();
+            // The index tie-break makes the order total. A two-end proposal
+            // may not fit the last slot, so keep the tail available.
+            order.select_nth_unstable_by(capacity(), compare);
+            let (head, tail) = order.split_at_mut(capacity());
+            for batch in [head, tail] {
+                batch.sort_unstable_by(compare);
+                for &i in batch.iter() {
+                    let ids = [Some(i), partners[i].index];
+                    let add = ids.iter().flatten().filter(|&&k| !kept[k]).count();
+                    if self.anchors.len() + add > end {
+                        continue;
+                    }
+                    for k in ids.into_iter().flatten() {
+                        if !kept[k] {
+                            kept[k] = true;
+                            self.anchors.push(votes[k]);
+                        }
+                    }
+                    if self.anchors.len() == end {
+                        return;
+                    }
+                }
+            }
+        } else {
+            self.anchors.extend(votes);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sample_offset;
+
+    #[test]
+    fn strata_cover_every_phase_without_overlap_or_resampling() {
+        for n in [1, 2, 3, 101, 8192] {
+            for total in [n, n + 1, n * 2 + 1, n * 31, usize::MAX] {
+                let boundary = |i: usize| (i as u128 * total as u128 / n as u128) as usize;
+                for i in 0..n {
+                    let offset = sample_offset(i, total, n);
+                    assert!((boundary(i)..boundary(i + 1)).contains(&offset));
+                    if n == total {
+                        assert_eq!(offset, i);
+                    }
+                }
+            }
+        }
+        for period in [2, 3, 4, 7, 31] {
+            let mut counts = vec![0; period];
+            for i in 0..8192 {
+                counts[sample_offset(i, 8192 * period, 8192) % period] += 1;
+            }
+            for count in counts {
+                assert!(count > 8192 / period / 2 && count < 8192 / period * 2);
+            }
+        }
+    }
+}

@@ -569,6 +569,55 @@ fn paired_coverage(reference: &[u8], left: &[u8], right: &[u8]) -> Vec<(usize, u
     on_original(read_coverage(root))
 }
 
+#[test]
+fn repeated_ends_identify_one_fragment_without_observing_its_middle() {
+    let temp = tempfile::tempdir().unwrap();
+    let left = with_cpgs(11072, 85, &[25]);
+    let right = with_cpgs(20764, 79, &[50]);
+    // Each end has hundreds of identical placements. Only the last contig
+    // contains both. Nothing in either read supports the CpGs between them.
+    let middle = b"CG".repeat(500);
+    let template = [left.as_slice(), &middle, &right].concat();
+    let reference = temp.path().join("ref");
+    prepare_reference(
+        temp.path(),
+        &[
+            ("left", &left.repeat(512)),
+            ("right", &right.repeat(512)),
+            ("original", &template),
+        ],
+    );
+    for direction in ["directional", "pbat", "non-directional"] {
+        for m in [false, true] {
+            let dir = temp.path().join(format!("{direction}-{m}"));
+            fs::create_dir(&dir).unwrap();
+            let paths = [dir.join("r1.fq"), dir.join("r2.fq")];
+            let paths = paths.each_ref().map(|path| path.as_path());
+            let a = convert(&left, m);
+            let b = sequence::reverse_complement(&convert(&right, m));
+            let mut reads = [a.as_slice(), b.as_slice()];
+            if direction == "pbat" {
+                reads.reverse();
+            }
+            workflow::write_pair(paths, reads);
+            cli::assert_success(&workflow::run_read(
+                "meth",
+                &reference,
+                paths,
+                &dir.join("out"),
+                &["-d", direction, "--adapter", "none"],
+            ));
+            let expected =
+                [25, left.len() + middle.len() + 50].map(|i| (i, u64::from(m), u64::from(!m)));
+            assert_eq!(
+                on_original(read_coverage(&dir)),
+                expected,
+                "{direction}, M={m}"
+            );
+        }
+    }
+}
+
 fn run_pair(root: &Path, reference: &[u8], left: &[u8], right_read: &[u8]) {
     prepare_reference(root, &[("original", reference)]);
     let reads = [root.join("r1.fq"), root.join("r2.fq")];
@@ -730,15 +779,14 @@ fn mate_rescue_keeps_nearby_conversion_equivalent_r2_copies() {
 }
 
 #[test]
-fn single_snp_in_a_large_repeat_leaves_search_limited() {
+fn a_distinguishing_snp_in_a_repeat_can_win_despite_the_search_budget() {
     use citlali::{
         fragment_record::artifact::ArtifactReader, reference::CanonicalReference,
         runtime::memory::Capacity,
     };
 
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    // Keys starting at offsets 30 and 50 both span the SNP at offset 50.
+    // The variant is informative in either methylation state. Other keys have
+    // many identical hits, but the unvisited copies supply no measured rival.
     let mut repeat = with_cpgs(98312351, 100, &[23, 72]);
     repeat[50] = b'A';
     let mut target = repeat.clone();
@@ -749,20 +797,31 @@ fn single_snp_in_a_large_repeat_leaves_search_limited() {
         .map(|name| (name.as_str(), repeat.as_slice()))
         .collect();
     contigs.push(("T", &target));
-    run_single(root, &contigs, &convert(&target, true));
-    let reference = CanonicalReference::open(&root.join("ref")).unwrap();
-    let memory = Capacity::new(16 << 20).unwrap();
-    let mut reader = ArtifactReader::open(
-        &root.join("out/mapping.citlali-fragments"),
-        &reference,
-        &memory,
-    )
-    .unwrap();
-    let record = reader.next_record().unwrap().unwrap();
-    assert!(!record.sources.is_empty());
-    assert!(record.mapq < 20, "MAPQ {}", record.mapq);
-    assert!(record.search_limited);
-    assert!(read_coverage(root).is_empty());
+    for methylated in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        run_single(root, &contigs, &convert(&target, methylated));
+        let reference = CanonicalReference::open(&root.join("ref")).unwrap();
+        let memory = Capacity::new(16 << 20).unwrap();
+        let mut reader = ArtifactReader::open(
+            &root.join("out/mapping.citlali-fragments"),
+            &reference,
+            &memory,
+        )
+        .unwrap();
+        let record = reader.next_record().unwrap().unwrap();
+        assert_eq!(record.sources.len(), 1);
+        // One high-quality substitution separates these placements by four
+        // nats. Both CpGs remain outside the disputed score window.
+        assert_eq!(record.mapq, 17);
+        assert_eq!(record.sources[0].mapq, record.mapq);
+        assert!(record.search_limited);
+        let (m, u) = if methylated { (1, 0) } else { (0, 1) };
+        assert_eq!(
+            read_coverage(root),
+            [("T".into(), 23, m, u), ("T".into(), 72, m, u)]
+        );
+    }
 }
 
 fn rescued_r2(
@@ -815,9 +874,11 @@ fn symmetric_rescue_preserves_the_converted_leader_in_either_order() {
         .filter_map(|(i, (a, b))| (a != b).then_some(i))
         .collect();
     assert_eq!(differences, [10, 19]);
+    // Both copies are measured. Two high-quality substitutions give a
+    // score lead of 16 (eight nats), so the observed competitor limits MAPQ to 34.
     for molecule in [read, exact] {
-        assert!(rescued_r2(molecule, &[exact, rival], 0, 60).is_empty());
-        assert!(rescued_r2(molecule, &[rival, exact], 1, 60).is_empty());
+        assert!(rescued_r2(molecule, &[exact, rival], 0, 34).is_empty());
+        assert!(rescued_r2(molecule, &[rival, exact], 1, 34).is_empty());
     }
 }
 

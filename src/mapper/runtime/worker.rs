@@ -3,8 +3,7 @@
 use super::*;
 use crate::fragment::OverlapScratch;
 use crate::mapper::engine::{
-    pipeline::{Job, Pipeline},
-    ring::RING_SLOTS,
+    pipeline::{Job, Pipeline, BATCH_SLOTS},
     stats::{Counts, Events, Stats},
 };
 
@@ -102,7 +101,7 @@ impl MappingWorkers<'_> {
                 limit_bytes: self.capacity.limit_bytes(),
             });
         }
-        let slots = batch.len().min(RING_SLOTS).min(fitting);
+        let slots = batch.len().min(BATCH_SLOTS).min(fitting);
         scratch.peak = scratch.peak.max(fixed + slots * slot);
         #[cfg(test)]
         super::tests::admission::workspace(scratch.peak);

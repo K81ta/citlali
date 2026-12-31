@@ -162,15 +162,17 @@ fn ordered(sources: &[AlignedSource], length: usize) -> bool {
 /// share observations. Do this before allocating a path in a product.
 #[inline]
 pub(super) fn possible(left: &Hypothesis, right: &Hypothesis) -> bool {
-    if left.sources.len() > 1 && right.sources.len() > 1 {
-        return true;
-    }
-    let (a, b) = (left.sources.last().unwrap(), &right.sources[0]);
-    a.contig_id == b.contig_id
-        && a.orientation == b.orientation
-        && a.chemistry == b.chemistry
-        && a.intervals[0].reference_start < b.intervals.last().unwrap().reference_end()
-        && b.intervals[0].reference_start < a.intervals.last().unwrap().reference_end()
+    let (a, b) = (&left.sources, &right.sources);
+    let minimum = if a.len() > 1 && b.len() > 1 { 2 } else { 1 };
+    (minimum..=a.len().min(b.len())).any(|k| {
+        a[a.len() - k..].iter().zip(b).all(|(a, b)| {
+            a.contig_id == b.contig_id
+                && a.orientation == b.orientation
+                && a.chemistry == b.chemistry
+                && a.intervals[0].reference_start < b.intervals.last().unwrap().reference_end()
+                && b.intervals[0].reference_start < a.intervals.last().unwrap().reference_end()
+        })
+    })
 }
 
 pub(super) fn merge(left: &Hypothesis, right: &Hypothesis) -> Option<(usize, Vec<AlignedSource>)> {

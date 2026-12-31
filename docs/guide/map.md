@@ -72,7 +72,9 @@ For alternating R1 and R2 records, replace both input options with `--interleave
 
 Post-bisulfite adaptor tagging (PBAT) can leave random-primer sequence at the beginning of each mate. Use `-d pbat` when R1 comes from complementary strands (CTOT or CTOB). Check whether the protocol includes further amplification that changes this expectation.
 
-Measure the affected 5′ lengths separately with [calibration](read-ends.md#calibrate-a-pbat-library). Call the R1 length **A** and the R2 length **B**. For a short insert, R1 can read the primer associated with R2 at the far end, and vice versa. The symmetric pattern is `--trim A,B --trim-3p B,A --end-3p fragment`.
+Measure the affected 5′ lengths separately with [calibration](read-ends.md#calibrate-a-pbat-library). Call the R1 length **A** and the R2 length **B**. If only the read starts are affected, use the original FASTQs with `--trim A,B`. CITLALI can use the original ends to infer fragment length before excluding the primer bases from alignment and counting. Cutting both starts off the FASTQs in advance can make the mates appear to extend beyond the opposite ends of a short insert.
+
+If the library also contains copied primer sequence, R1 can read the primer associated with R2 at the far end, and vice versa. When this effect is visible at the physical ends, use `--trim A,B --trim-3p B,A --end-3p fragment`.
 
 Set the shell variables `A` and `B` to your measured integer lengths before running this command.
 

@@ -14,10 +14,6 @@ const MATCH: i16 = 2;
 const OPEN: i16 = 8;
 pub(super) const GAP_OPEN: i32 = OPEN as i32;
 
-/// A deletion costs at least OPEN. An insertion also loses a match.
-pub(super) fn competitive(perfect: i32, best: i32) -> bool {
-    perfect.saturating_sub(GAP_OPEN) > best.saturating_sub(6)
-}
 const EXTEND: i16 = 2;
 
 // Match reward covers at most one gap base. With M matches, I insertions
@@ -31,24 +27,27 @@ pub(super) fn max_ops(n: usize) -> usize {
 // are from nonnegative values with at most a byte of penalty.
 const _: () = assert!(MAX_BASES * MATCH as usize <= i16::MAX as usize);
 
-/// One-based alphabet digits. Zero denotes padding. Ambiguous query and
-/// reference bases must mismatch even when both are ambiguous.
+/// A reference symbol can admit more than one query symbol at a CpG.
+/// Zero denotes padding. Ambiguous query and reference bases use disjoint
+/// bits so two unknowns are still a mismatch.
 #[inline]
 pub(super) const fn convert(b: u8, chemistry: ChemistryComparison) -> u8 {
     if matches!(chemistry, ChemistryComparison::Dna) {
         return match b {
             b'A' => 1,
             b'C' => 2,
-            b'G' => 3,
-            b'T' => 4,
-            _ => 5,
+            b'G' => 4,
+            b'T' => 8,
+            _ => 16,
         };
     }
+    // Keep the uncollapsed C or G in bit zero, so adding an allowed
+    // conversion does not change the primary symbol used by short words.
     match (chemistry, b) {
-        (_, b'A') | (ChemistryComparison::G2A, b'G') => 1,
-        (ChemistryComparison::C2T, b'G') | (ChemistryComparison::G2A, b'C') => 2,
-        (_, b'T') | (ChemistryComparison::C2T, b'C') => 3,
-        _ => 5,
+        (ChemistryComparison::C2T, b'G') | (ChemistryComparison::G2A, b'C') => 1,
+        (_, b'A') | (ChemistryComparison::G2A, b'G') => 2,
+        (_, b'T') | (ChemistryComparison::C2T, b'C') => 4,
+        _ => 16,
     }
 }
 
@@ -68,7 +67,7 @@ impl Profile {
         };
         for (dest, &b) in result.q[W..].iter_mut().zip(query.bases()) {
             let code = convert(b, query.arm.chemistry);
-            *dest = if code == 5 { 6 } else { code };
+            *dest = if code == 16 { 32 } else { code };
         }
         result.costs[W..W + len].copy_from_slice(query.penalties());
         result
@@ -196,16 +195,12 @@ impl<'a> Band<'a> {
         &padded[..len]
     }
 
-    /// Scores below the inclusive floor may return zero.
     #[inline]
-    pub(super) fn score(&self, floor: i32) -> i32 {
-        if floor > 2 * self.profile.len as i32 {
-            return 0;
-        }
+    pub(super) fn score(&self) -> i32 {
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
             // SAFETY: the CPU feature is checked at runtime.
-            return i32::from(unsafe { self.avx2(floor.max(0) as i16) });
+            return i32::from(unsafe { self.avx2() });
         }
         i32::from(self.scalar::<false>(&mut []).score)
     }
@@ -240,7 +235,7 @@ impl<'a> Band<'a> {
                 let diag = if ALTERNATE && h[d] == 0 && (i != rows.start || d == W) {
                     0
                 } else {
-                    h[d] + MATCH - if r == q { 0 } else { cost }
+                    h[d] + MATCH - if r & q != 0 { 0 } else { cost }
                 };
                 let u = h[d + 1] - OPEN;
                 let ue = up[d + 1] - EXTEND;
@@ -308,7 +303,7 @@ impl<'a> Band<'a> {
         let mut start = 0;
         for (i, &q) in self.profile.bases().iter().enumerate() {
             let r = reference[W + i];
-            let cost = if q == r {
+            let cost = if q & r != 0 {
                 0
             } else {
                 i32::from(self.profile.costs[W + i])
@@ -420,7 +415,10 @@ impl<'a> Band<'a> {
                 // SAFETY: the checked slice spans the entire unaligned load.
                 let r = _mm256_cvtepu8_epi16(unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) });
                 let valid = gt(r, zero);
-                let penalty = _mm256_andnot_si256(_mm256_cmpeq_epi16(r, splat(q)), splat(cost));
+                let penalty = _mm256_and_si256(
+                    _mm256_cmpeq_epi16(_mm256_and_si256(r, splat(q)), zero),
+                    splat(cost),
+                );
                 let diag = sub(_mm256_add_epi16(h[block], splat(MATCH)), penalty);
                 let u = sub(shift(h[block], h[block + 1]), splat(OPEN));
                 let ue = sub(shift(up[block], up[block + 1]), splat(EXTEND));
@@ -507,7 +505,7 @@ impl<'a> Band<'a> {
             }
             // No vertical predecessor at the right edge.
             let r = i16::from(reference[i + 32]);
-            let diag = edge + MATCH - if q == r { 0 } else { cost };
+            let diag = edge + MATCH - if q & r != 0 { 0 } else { cost };
             let carry = _mm256_extract_epi16::<15>(carry) as i16;
             edge = if r == 0 { 0 } else { diag.max(carry) };
             row[32] = if edge == 0 {
@@ -534,7 +532,7 @@ impl<'a> Band<'a> {
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn avx2(&self, floor: i16) -> i16 {
+    unsafe fn avx2(&self) -> i16 {
         use std::arch::x86_64::*;
         let zero = _mm256_setzero_si256();
         let open = _mm256_set1_epi16(OPEN);
@@ -575,7 +573,8 @@ impl<'a> Band<'a> {
             let step = |at, r, diag, up, left| {
                 let q = load(&p.q, at);
                 let penalties = load(&p.costs, at);
-                let cost = _mm256_andnot_si256(_mm256_cmpeq_epi16(q, r), penalties);
+                let cost =
+                    _mm256_and_si256(_mm256_cmpeq_epi16(_mm256_and_si256(q, r), zero), penalties);
                 let valid = _mm256_cmpgt_epi16(_mm256_min_epi16(q, r), zero);
                 let diag = _mm256_subs_epu16(_mm256_add_epi16(diag, reward), cost);
                 let h = _mm256_max_epi16(diag, _mm256_max_epi16(up, left));
@@ -606,17 +605,6 @@ impl<'a> Band<'a> {
                 _mm256_max_epi16(best, _mm256_and_si256(edge, edge_mask)),
                 _mm256_max_epi16(even, odd),
             );
-            // The next anti-diagonal starts at padded row a+1. Even
-            // the leftmost lane can earn at most MATCH per remaining
-            // row. A gap cannot increase this upper bound.
-            if a % 16 == 15 {
-                let required = floor - (p.len + W - a - 1) as i16 * MATCH;
-                if _mm256_movemask_epi8(_mm256_cmpgt_epi16(best, _mm256_set1_epi16(required - 1)))
-                    == 0
-                {
-                    return 0;
-                }
-            }
         }
         let mut lanes = [0i16; W];
         // SAFETY: lanes holds exactly one unaligned 256-bit vector.
@@ -671,11 +659,8 @@ mod tests {
                 let band = Band::new(&profile, &reference[lo..len - hi], W as isize - lo as isize);
                 let expected = band.scalar::<false>(&mut []).score;
                 // SAFETY: checked AVX2 support above.
-                assert_eq!(unsafe { band.avx2(0) }, expected, "n={n}, lo={lo}, hi={hi}");
-                for floor in [expected, expected + 1, n as i16] {
-                    let score = band.score(i32::from(floor));
-                    assert!(score == i32::from(expected) || (score == 0 && expected < floor));
-                }
+                assert_eq!(unsafe { band.avx2() }, expected, "n={n}, lo={lo}, hi={hi}");
+                assert_eq!(band.score(), i32::from(expected));
             }
         }
     }
@@ -737,7 +722,7 @@ mod tests {
                 }
                 _ => {
                     for base in &mut reference {
-                        *base = (next() % 5 + 1) as u8;
+                        *base = [1, 2, 4, 8, 16, 3, 5][next() % 7];
                     }
                 }
             }
@@ -784,7 +769,7 @@ mod tests {
         let band = Band::new(&profile, &reference, shift);
         let expected = band.scalar::<false>(&mut []).score;
         assert_eq!(
-            band.score(0),
+            band.score(),
             i32::from(expected),
             "n={}, m={}, shift={shift}",
             raw.len(),
@@ -806,7 +791,7 @@ mod tests {
                 match op {
                     AlignedOp::Match { .. } => {
                         total += MATCH;
-                        if profile.bases()[i] != reference[j] {
+                        if profile.bases()[i] & reference[j] == 0 {
                             total -= i16::from(costs[i]);
                         }
                         i += 1;

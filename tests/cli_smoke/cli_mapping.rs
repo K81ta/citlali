@@ -1623,53 +1623,57 @@ fn a_junction_that_can_shift_lowers_neither_the_unique_piece_nor_admits_its_edge
     assert_eq!(&contigs[0][125..128], &contigs[1][100..103]);
     assert_eq!(&contigs[1][101..103], "CG");
     let fragment = [&contigs[0][90..128], &contigs[1][103..323]].concat();
-    let mut read: Vec<_> = (fragment.bytes().enumerate())
+    let original: Vec<_> = (fragment.bytes().enumerate())
         .map(|(i, base)| match base {
             b'C' if fragment.as_bytes().get(i + 1) != Some(&b'G') => b'T',
             _ => base,
         })
         .collect();
-    // Errors bring the weak piece close to the placement without it.
-    for i in [1, 4, 7, 10, 13, 16] {
-        read[i] = if read[i] == b'A' { b'T' } else { b'A' };
-    }
-    let path = dir.path().join("r1.fq");
-    let read = String::from_utf8(read).unwrap();
-    let quality = "I".repeat(read.len());
-    fs::write(&path, format!("@read\n{read}\n+\n{quality}\n")).unwrap();
-    let out = dir.path().join("out");
-    let result = Command::new(binary())
-        .args(["run", "meth", "--direction", "directional", "-r"])
-        .arg(&reference)
-        .arg("-1")
-        .arg(&path)
-        .arg("-o")
-        .arg(&out)
-        .args(["-t", "1", "-m", "256MiB"])
-        .output()
-        .unwrap();
-    cli::assert_success(&result);
-    let mut bam = noodles_bam::io::reader::Builder
-        .build_from_path(out.join("alignments.bam"))
-        .unwrap();
-    bam.read_header().unwrap();
-    let mapqs: Vec<_> = (bam.records().map(Result::unwrap))
-        .map(|record| {
-            let contig = record.reference_sequence_id().unwrap().unwrap();
-            (contig, record.mapping_quality().unwrap().get() >= 20)
-        })
-        .collect();
-    assert_eq!(mapqs, [(0, false), (1, true)]);
-    let mut coverage = String::new();
-    flate2::read::MultiGzDecoder::new(fs::File::open(out.join("methylation.cov.gz")).unwrap())
-        .read_to_string(&mut coverage)
-        .unwrap();
     let expected: String = (contigs[1].match_indices("CG"))
         .map(|(i, _)| i + 1)
         .filter(|position| (104..=323).contains(position))
         .map(|p| format!("unique\t{p}\t{p}\t100.000000\t1\t0\n"))
         .collect();
-    assert_eq!(coverage, expected);
+    // One substitution changes which path wins. Both close alternatives
+    // must withhold the disputed junction and retain the unique interior.
+    for (errors, expected_arms) in [(5, vec![(0, false), (1, true)]), (6, vec![(1, true)])] {
+        let mut read = original.clone();
+        for i in [1, 4, 7, 10, 13, 16].into_iter().take(errors) {
+            read[i] = if read[i] == b'A' { b'T' } else { b'A' };
+        }
+        let path = dir.path().join("r1.fq");
+        let read = String::from_utf8(read).unwrap();
+        let quality = "I".repeat(read.len());
+        fs::write(&path, format!("@read\n{read}\n+\n{quality}\n")).unwrap();
+        let out = dir.path().join(format!("out-{errors}"));
+        let result = Command::new(binary())
+            .args(["run", "meth", "--direction", "directional", "-r"])
+            .arg(&reference)
+            .arg("-1")
+            .arg(&path)
+            .arg("-o")
+            .arg(&out)
+            .args(["-t", "1", "-m", "256MiB"])
+            .output()
+            .unwrap();
+        cli::assert_success(&result);
+        let mut bam = noodles_bam::io::reader::Builder
+            .build_from_path(out.join("alignments.bam"))
+            .unwrap();
+        bam.read_header().unwrap();
+        let mapqs: Vec<_> = (bam.records().map(Result::unwrap))
+            .map(|record| {
+                let contig = record.reference_sequence_id().unwrap().unwrap();
+                (contig, record.mapping_quality().unwrap().get() >= 20)
+            })
+            .collect();
+        assert_eq!(mapqs, expected_arms);
+        let mut coverage = String::new();
+        flate2::read::MultiGzDecoder::new(fs::File::open(out.join("methylation.cov.gz")).unwrap())
+            .read_to_string(&mut coverage)
+            .unwrap();
+        assert_eq!(coverage, expected);
+    }
 }
 
 // Use the same reference stream as the Tier 1 winner tests.
@@ -1804,16 +1808,17 @@ fn winner_spacing_limits_the_saved_pair_after_reporting_clips() {
         let options = [&["-d", "directional"][..], extra].concat();
         run_winner_case(root, name, "meth", &options, gap)
     };
-    // Reporting clips extend the inner gap to 22 bp.
-    let equal = run("equal", 22, &[]);
+    // Four mismatches at each inner end leave 10 + 4 + 4 unobserved bases.
+    // Reporting must not trim another pair of matching bases from either end.
+    let equal = run("equal", 18, &[]);
     assert_eq!(equal.sources.len(), 1);
     let intervals = &equal.sources[0].intervals;
-    assert_eq!(intervals.first().unwrap().reference_end(), 194);
-    assert_eq!(intervals.last().unwrap().reference_start, 216);
-    let ignored = run("ignored", 22, &["--ignore", "0,10", "--ignore-3p", "10,0"]);
+    assert_eq!(intervals.first().unwrap().reference_end(), 196);
+    assert_eq!(intervals.last().unwrap().reference_start, 214);
+    let ignored = run("ignored", 18, &["--ignore", "0,10", "--ignore-3p", "10,0"]);
     assert_eq!(ignored.sources, equal.sources);
     // General search may choose different clips or separate the sources.
-    run("over", 21, &[]);
+    run("over", 17, &[]);
 }
 
 #[test]

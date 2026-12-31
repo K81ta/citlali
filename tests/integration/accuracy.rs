@@ -351,7 +351,7 @@ fn repeated_dna_pair_does_not_emit_confident_subperfect_singleton() {
         let id = rec.reference_sequence_id().unwrap().unwrap();
         assert_eq!(contigs[id], "b");
         assert!(rec.flags().is_properly_segmented());
-        assert_eq!(rec.mapping_quality().unwrap().get(), 26);
+        assert_eq!(rec.mapping_quality().unwrap().get(), 17);
         let start = if rec.flags().is_first_segment() {
             1
         } else {

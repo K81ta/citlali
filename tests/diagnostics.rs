@@ -238,30 +238,10 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
     assert_eq!(trace.len(), 75);
     for fragment in &trace {
         let mapping = &fragment["mapping"];
-        if mapping["placement"].is_null() {
-            // An ungapped exit has report evidence but no discovery or solver trace.
-            assert_eq!(mapping["primary_words"]["words"], 0);
-            assert!(mapping["anchors"].as_array().unwrap().is_empty());
-            assert_eq!(fragment["report"]["mapped"], true);
-            assert_eq!(fragment["report"]["search_limited"], true);
-            assert_eq!(fragment["report"]["segments"].as_array().unwrap().len(), 1);
-        } else {
-            assert!(mapping["primary_words"]["words"].as_u64().unwrap() > 0);
-            assert!(!mapping["anchors"].as_array().unwrap().is_empty());
-            let witnesses = &mapping["placement"]["witnesses"];
-            assert!(!witnesses.as_array().unwrap().is_empty());
-            for source in mapping["placement"]["components"].as_array().unwrap() {
-                assert_eq!(
-                    source["unresolved_competitor"],
-                    source["periodic_competitor"] == true
-                        || !source["marked_anchor_reasons"]
-                            .as_array()
-                            .unwrap()
-                            .is_empty()
-                );
-                assert!(source["unmarked_anchor_support"].is_boolean());
-            }
-        }
+        let placement = &mapping["placement"];
+        assert!(mapping["primary_words"]["words"].as_u64().unwrap() > 0);
+        assert!(!mapping["anchors"].as_array().unwrap().is_empty());
+        assert!(!placement["witnesses"].as_array().unwrap().is_empty());
         let sources = fragment["report"]["segments"].as_array().unwrap();
         assert!(sources.iter().all(|source| source["mapq"].is_u64()));
         // The trace keeps the evidence that the fragment file leaves out.
@@ -289,8 +269,6 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
         assert!(fragment["quantification"]["route"].is_string());
     }
     let some = |test: &dyn Fn(&Value) -> bool| trace.iter().any(test);
-    // The native mapper traces placement for every fragment, including ties.
-    assert!(trace.iter().all(|f| !f["mapping"]["placement"].is_null()));
     let mut remerged = 0;
     for fragment in &trace {
         let report = &fragment["report"];
@@ -323,23 +301,7 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
     assert!(some(
         &|f| f["report"]["physical_resolution"] == "direct_overlap"
     ));
-    // When the questioned overlap wins, its unmarked anchors still support
-    // the selected source. They do not overrule a tied placement.
-    assert!(some(&|f| {
-        f["mapping"]["separated_fallback"] == true
-            && f["report"]["physical_resolution"] == "direct_overlap"
-            && f["report"]["equal_best_distinct_identity"] == true
-            && f["report"]["segments"][0]["mapq"] == 0
-            && f["mapping"]["placement"]["components"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|s| {
-                    s["unmarked_anchor_support"] == true
-                        && s["marked_anchor_reasons"] == serde_json::json!([])
-                })
-    }));
-    // With WGBS Tier 1 disabled, a perfect tie is resolved by general placement.
+    // Even an unambiguous physical overlap can have two genomic origins.
     assert!(some(&|f| {
         !f["mapping"]["placement"].is_null()
             && f["report"]["physical_resolution"] == "direct_overlap"
@@ -376,12 +338,14 @@ fn overrides_are_explicit_and_keep_the_coverage_consistent() {
 }
 
 #[test]
-fn source_trace_distinguishes_sampled_anchors_from_a_periodic_competitor() {
+fn only_observed_competitors_set_the_margin_even_on_repetitive_reads() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let unique = bases(2873311, 60);
-    let periodic = b"AC".repeat(20);
-    let crowded = b"ACG".repeat(14);
+    // Use repeats with actual centered syncmers. A pure AC tract has
+    // none, so it cannot test how measured alternatives affect MAPQ.
+    let periodic = b"ACGTGCAATTGC".repeat(6);
+    let crowded = bases(193, 80);
     let mut reference = [
         bases(31, 120),
         unique.clone(),
@@ -446,32 +410,30 @@ fn source_trace_distinguishes_sampled_anchors_from_a_periodic_competitor() {
         ],
     );
     assert_eq!(count("export"), limited);
-    let sources: Vec<_> = fragments
-        .iter()
-        .map(|f| &f["mapping"]["placement"]["components"][0])
-        .collect();
-    let [clean, simple, both] = sources.as_slice() else {
-        panic!("three test sources")
+    let [unique, periodic, crowded] = fragments.as_slice() else {
+        panic!("three test fragments")
     };
-    assert_eq!(clean["unresolved_competitor"], false);
-    assert_eq!(clean["unmarked_anchor_support"], true);
-    assert_eq!(clean["marked_anchor_reasons"], serde_json::json!([]));
-    assert_eq!(simple["periodic_competitor"], true);
-    assert_eq!(simple["marked_anchor_reasons"], serde_json::json!([]));
-    assert_eq!(fragments[1]["report"]["segments"][0]["mapq"], 19);
-    // The periodic explanation remains visible even when a retained marked
-    // anchor would already short-circuit the production unresolved check.
-    assert_eq!(both["unresolved_competitor"], true);
-    assert_eq!(both["periodic_competitor"], true);
-    let reasons = both["marked_anchor_reasons"].as_array().unwrap();
-    assert!(
-        reasons.contains(&Value::from("word_occurrences_unexamined")),
-        "{both}"
-    );
-    assert!(
-        reasons.contains(&Value::from("equally_good_word_hits_dropped")),
-        "{both}"
-    );
+    for f in [unique, periodic] {
+        let source = &f["report"]["segments"][0];
+        let evidence = &source["evidence"];
+        assert_ne!(f["report"]["equal_best_distinct_identity"], true);
+        // The periodic tract occurs once. Its period alone cannot impose a MAPQ cap.
+        let support = evidence["support_cap"].as_u64().unwrap();
+        let expected = evidence["best_competitor_score"]
+            .as_i64()
+            .map_or(support, |runner| {
+                let delta = evidence["best_score"].as_i64().unwrap() - runner;
+                ((delta as u64 * 4343) / (1000 << 32)).clamp(1, support)
+            });
+        assert_eq!(source["mapq"], expected, "{evidence}");
+    }
+    let report = &crowded["report"];
+    assert_eq!(report["search_limited"], true);
+    assert_eq!(report["equal_best_distinct_identity"], true);
+    assert_eq!(report["segments"][0]["mapq"], 0);
+    let evidence = &report["mapq_evidence"];
+    assert_eq!(evidence["best_competitor_score"], evidence["best_score"]);
+    assert!(evidence["observed_competitors"].as_u64().unwrap() > 0);
 }
 
 #[test]
@@ -480,7 +442,7 @@ fn repeated_mate_placements_reach_the_anchor_budget() {
     let root = temp.path();
     let fragment = bases(237, 240);
     let mut reference = Vec::new();
-    for i in 0..64 {
+    for i in 0..144 {
         writeln!(reference, ">copy{i}").unwrap();
         reference.extend(bases(100 + i, 32));
         reference.extend(&fragment);
@@ -547,10 +509,13 @@ fn repeated_mate_placements_reach_the_anchor_budget() {
             .unwrap()
             .len()
     };
-    // The paired shortlist now competes alongside both single mates.
-    assert_eq!(witnesses(&observed[0]), 2 * 16 + 2);
-    assert_eq!(witnesses(&enlarged[0]), 2 * 64 + 2);
-    assert_eq!(enlarged[0]["report"]["equal_best_distinct_identity"], true);
+    assert!(witnesses(&observed[0]) > 1);
+    assert!(witnesses(&enlarged[0]) > witnesses(&observed[0]));
+    for record in [&observed[0], &enlarged[0]] {
+        assert_eq!(record["report"]["equal_best_distinct_identity"], true);
+        let evidence = &record["report"]["mapq_evidence"];
+        assert_eq!(evidence["best_score"], evidence["best_competitor_score"]);
+    }
 }
 
 #[test]

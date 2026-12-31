@@ -218,10 +218,16 @@ def main():
     )
     (out / 'manifest.json').write_text(json.dumps(manifest, indent=1) + '\n')
     (out / 'breakdown.json').write_text(json.dumps(breakdown, indent=1) + '\n')
+    # The executable may have been built from a different tree than the one running this script.
+    mapping_edits = ' with local changes' if manifest['uncommitted_changes'] else ''
+    scoring_edits = ' with local changes' if current_dirty else ''
+    binary = manifest['versions'].get('citlali-bench-diag sha256')
     (out / 'breakdown.md').write_text(
-        f'# Placement breakdown: {manifest["reference"]["name"]}\n\n'
-        f'Runs of revision `{manifest["revision"]}`, scored at `{manifest["scoring_revision"]}`, split '
-        f'`{args.split}`, adapter `{args.adapter}`, seed {args.seed}, {args.pairs:,} fragments per panel. '
+        f'# Placement on {manifest["reference"]["name"]}\n\n'
+        f'Mapping checkout `{manifest["revision"]}`{mapping_edits}. '
+        f'Scoring checkout `{current_revision}`{scoring_edits}.\n\n'
+        + (f'Diagnostic binary SHA-256 `{binary}`\n\n' if binary else '')
+        + f'Split `{args.split}`, adapter `{args.adapter}`, seed {args.seed}, {args.pairs:,} fragments per panel. '
         'Every cell is count / denominator.\n\n'
         + ('The exhaustive oracle covers the small reference, ungapped placements, within MAX_EDITS. '
            if args.exhaustive else '')

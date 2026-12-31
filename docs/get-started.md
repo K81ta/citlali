@@ -24,7 +24,7 @@ Open `results/example/citlali.html` in a browser or [view the completed example 
 
 | Measure | Expected result |
 | --- | ---: |
-| Mapped | 99.9% |
+| Mapped | 100.0% |
 | Duplicates | 14.4% |
 | CpG methylation | 67.9% |
 | CHH methylation | 0.55% |
@@ -32,9 +32,9 @@ Open `results/example/citlali.html` in a browser or [view the completed example 
 
 ## Follow the counts
 
-**Mapping.** CITLALI mapped 7,995 of 8,000 fragments and left 5 unmapped. A pair contributes one fragment to this total even if one mate has no alignment.
+**Mapping.** CITLALI mapped 7,996 of 8,000 fragments and left 4 unmapped. The report rounds 99.95% to 100.0%. A pair contributes one fragment to this total even if one mate has no alignment.
 
-**Duplicate marking.** All 61 fragments with tied placements lacked a shared location for grouping. The run marked 1,139 duplicates among 7,934 eligible fragments, leaving 6,795 groups. Divide by the eligible count to reproduce the displayed duplicate percentage.
+**Duplicate marking.** All 61 fragments with tied placements lacked a shared location for grouping. The run marked 1,139 duplicates among 7,935 eligible fragments, leaving 6,796 groups. Divide by the eligible count to reproduce the displayed duplicate percentage.
 
 **Methylation.** The groups contributed 5,808 methylated and 2,745 unmethylated CpG calls. A single fragment can span several CpGs. If both mates cover the same cytosine, they still contribute at most one call there. The overall percentage weights each call equally. Averaging site percentages would give a different weight to sparsely covered sites.
 

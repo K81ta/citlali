@@ -30,7 +30,7 @@ CLASSES = ('correct', 'microhomology_equivalent', 'equal_cost_alt', 'lower_cost_
 RIGHT, ALT, WRONG = CLASSES[:2], CLASSES[2:4], CLASSES[4:6]
 OUTCOMES = ('complete_correct', 'partial_recovery', 'any_tie_no_wrong', 'any_wrong', 'all_unmapped')
 ORACLE_CLASSES = ('unique', 'tied', 'better_alt')
-MAPQ_BINS = ((0, 0), (1, 9), (10, 19), (20, 29), (30, 59), (60, 255))
+MAPQ_BINS = ((0, 0), (1, 9), (10, 19), (20, 29), (30, 59), (60, 60), (61, 254), (255, 255))
 # A truth segment shorter than this is not expected to be found.
 MIN_SEGMENT = 20
 # Mates further apart than this were placed as two segments.
@@ -63,7 +63,7 @@ SECTIONS = {
         'Wrong units by MAPQ',
         'Wrong units, of the units with a placed base in that MAPQ bin. A unit has the MAPQ of its own record: '
         'the wrong one if it is wrong, else the one with most of its bases. `wrong_at_mapq20` pools every unit '
-        'with MAPQ 20 or more.'),
+        'with MAPQ 20–254. MAPQ 255 means quality unavailable.'),
     'wrong_loci_at_mapq20': (
         'Which locus was reported for wrong units at MAPQ ≥ 20?',
         'Of all admitted mate/source units, as in `wrong_at_mapq20`. A wrong record disjoint from the '
@@ -85,9 +85,8 @@ SECTIONS = {
         'Of the different-locus units in this scope. For each offending mate/source BAM record, compare its '
         'aligned reference interval with where score-matched retained witnesses put the same raw interval. '
         'If fewer than half of the raw offsets are covered, count the interval as unplaced. Otherwise at least '
-        'half of the BAM reference interval is needed to count as the same locus. If even the outer bound falls '
-        'short, the locus is different; if only the outer bound reaches half, it is unknown. Mixed means '
-        'records or witnesses disagree. Bounds use the affine gap band and express spans, not individual alignments. '
+        'half of the BAM reference interval is needed to count as the same locus. Each aligned run uses its '
+        'actual raw offsets, excluding gaps. Mixed means records or witnesses disagree. '
         '`search_limited` is fragment-wide and can overlap other classes.')
         for scope, label in (('whole_read', 'whole-read'), ('partial_read', 'partial-read'))},
     'fragments_majority': (
@@ -121,28 +120,24 @@ SECTIONS = {
         'true one of the two was found.'),
     'limits': (
         'Stage 2: search limits',
-        'Of all fragments. `search_limited` is the limit flag used for the reported placement. The cause counts '
-        'cover both searches if an overlap was checked against the separated mates, including the losing search. '
-        '`limited_anchor_budget` counts a seed or anchor budget reached in either search. `maximal_flank_drop` is not flagged as '
-        'limited by the mapper. `rescue_added_anchors`: a mate was searched beside the other one, and anchors '
-        'were added. Causes can overlap.'),
+        'Of all fragments. Seed and anchor counts indicate where the search reached a budget. '
+        'These flags may overlap. They measure effort independently of competitor scores. '
+        '`rescue_added_anchors` indicates that mapping beside a mate produced a new placement.'),
     'words': (
-        'Stage 2: occurrences of the searched words',
-        'Of all occurrences of the searched words. `true_truncation`: never examined. `flank_rejected`: '
-        'ruled out by the right flank, not a search limit. `maximal_flank_dropped`: examined but below the best or minimum '
-        'flank score. `below_minimum_flank`: the part of these below the minimum flank score.'),
+        'Stage 2: seed occurrences and index probes',
+        'Distinct seed-position pairs nominated before merging projections, of all occurrences of the queried '
+        'seeds. Probes include rereads and unsuccessful coordinate checks. A join can skip a whole range.'),
     'ranking': (
         'Stage 3: refinement and ranking',
         'Best rank of a candidate that covers at least half of each truth segment, of the fragments with such a '
-        'segment. `lost_after_discovery`: anchors existed for every segment, but no such candidate was kept (at '
-        'most 32, or 128 with the enlarged budget; repeats with more equal copies end here). `not_discovered`: a '
-        'segment had no anchor, not even an injected one.'),
+        'segment. `lost_after_discovery` means that every segment had anchors but no such candidate appeared '
+        'in the final competition. `not_discovered` means that a segment had no anchor.'),
     'reporting': ('Stage 4: reporting', 'Of the mapped fragments.'),
     'mapq': ('Stage 4: MAPQ', 'Selected genomic sources by their own MAPQ, as in the BAM.'),
     'mapq_limited': ('Stage 4: MAPQ of limited searches', 'Sources of fragments with `search_limited`, by MAPQ.'),
     'masked': (
         'Stage 4: finalizer masks',
-        'Aligned read bases withheld from calling, of all physical bases of the mapped fragments.'),
+        'Physical columns withheld solely because methylation retention cannot resolve a converted-sequence tie, of all physical bases of mapped fragments.'),
     'acceptance': (
         'Stage 5: acceptance',
         'Raw observations of the quantified fragments by the rule that accepted them.'),
@@ -369,7 +364,7 @@ def classify_units(truth, result):
             verdicts[unit] = 'unmapped', None, 0, 0, 0
             continue
         deciding = Counter(mapq for label, mapq in bases if label in kind)
-        mapq = deciding.most_common(1)[0][0] if kind == RIGHT else max(deciding)
+        mapq = deciding.most_common(1)[0][0] if kind == RIGHT else max((q for q in deciding if q != 255), default=255)
         verdicts[unit] = (max(kind, key=lambda c: labels[c]), mapq, 1 - labels['unmapped'] / len(bases),
                           sum(labels[c] for c in WRONG), sum(labels[c] for c in RIGHT))
     return verdicts
@@ -404,9 +399,15 @@ def structure(truth, alignments):
     return all(covered), bool(covered[0] & covered[1]), split
 
 
+def mapq20(mapq):
+    return mapq is not None and 20 <= mapq < 255
+
+
 def mapq_bin(mapq):
+    if mapq == 255:
+        return 'unavailable'
     low, high = next(b for b in MAPQ_BINS if b[0] <= mapq <= b[1])
-    return str(low) if low == high or low == 60 else f'{low}-{high}'
+    return str(low) if low == high else f'{low}-{high}'
 
 
 BIN_NAMES = tuple(mapq_bin(low) for low, _ in MAPQ_BINS)
@@ -441,7 +442,7 @@ def score_placement(truths, alignments):
             units['right_clipped'] += verdict in RIGHT and placed < 1
             units['right_mostly_clipped'] += verdict in RIGHT and placed < 0.5
             if mapq is not None:
-                for group in (f'MAPQ {mapq_bin(mapq)}', *(['wrong_at_mapq20'] if mapq >= 20 else [])):
+                for group in (f'MAPQ {mapq_bin(mapq)}', *(['wrong_at_mapq20'] if mapq20(mapq) else [])):
                     admitted[group] += 1
                     wrong_units[group] += verdict in WRONG
         both, overlap, split = structure(truth, records)
@@ -509,8 +510,8 @@ def score_exhaustive(truths, details, reference):
             units = [unit for (_, i), unit in details[name].items() if i == index]
             counts[kind, suffixes[outcome(units)]] += 1
             counts[kind, 'touched_right'] += touched_right(units)
-            counts[kind, 'wrong_mapq20'] += any(v in WRONG and mapq >= 20 for v, mapq, *_ in units)
-            counts[kind, 'mapq20'] += any((mapq or 0) >= 20 for _, mapq, *_ in units)
+            counts[kind, 'wrong_mapq20'] += any(v in WRONG and mapq20(mapq) for v, mapq, *_ in units)
+            counts[kind, 'mapq20'] += any(mapq20(mapq) for _, mapq, *_ in units)
     return {'exhaustive': table(labels, (*ORACLE_CLASSES, 'not_evaluated'), labels.total())} | {
         f'exhaustive_{kind}': {f'{kind}_{n}': [counts[kind, n], labels[kind]] for n in names}
         for kind in ORACLE_CLASSES}
@@ -582,7 +583,7 @@ def wrong_unit_loci(truth, labels, placed, wrong_units):
         extents = merge(seen[unit])
         kinds, affected, reported = set(), {}, {}
         for rec, record in records[unit].items():
-            wrong = {q: (pos, a) for q, pos, label, a in record if label in WRONG and a[4] >= 20}
+            wrong = {q: (pos, a) for q, pos, label, a in record if label in WRONG and mapq20(a[4])}
             if not wrong:
                 continue
             affected.update(wrong)
@@ -594,51 +595,25 @@ def wrong_unit_loci(truth, labels, placed, wrong_units):
         yield unit, kind, affected, reported, mate_placed_bases[mate]
 
 
-def reference_span_bounds(component, mate, read, first, last):
-    """Guaranteed inner and possible outer spans of this raw mate slice, not an exact traceback."""
-    n, m = component['query_length'], component['end'] - component['start']
-    ins, delete = component['gap_band']
-
-    def boundary(raw):
-        q = read['component_offset'] + raw - read['start']
-        # Both paths consume the full component; only internal boundaries can move.
-        if q == 0 or q == n:
-            return (0, 0) if q == 0 else (m, m)
-        return max(0, q - ins), min(m, q + delete)
-
-    low, high = boundary(first)
-    end_low, end_high = boundary(last)
-    reverse = (component['orientation'] == '-') != bool(mate)
-    origin = component['end'] if reverse else component['start']
-
-    def oriented(a, b):
-        return (origin - b, origin - a) if reverse else (origin + a, origin + b)
-
-    return oriented(high, end_low) if high < end_low else None, oriented(low, end_high)
-
-
 def project_witness(witness, mate, raw_intervals):
-    """Project only the relevant raw mate intervals, including slices of a joint component."""
+    """Project raw mate intervals through exact, ungapped runs of a fragment placement."""
     projected = []
     for component in witness['components']:
         if (read := component['reads'][mate]) is None:
             continue
+        reverse = (component['orientation'] == '-') != bool(mate)
         for a, b in raw_intervals:
             first, last = max(a, read['start']), min(b, read['end'])
             if first < last:
-                inner, outer = reference_span_bounds(component, mate, read, first, last)
-                projected.append((component, (first, last), inner, outer))
+                start = (component['end'] - (last - read['start']) if reverse else
+                         component['start'] + first - read['start'])
+                projected.append((component, (first, last), (start, start + last - first)))
     return projected
 
 
 def half_overlap(candidates, target):
-    """True if mandated, false if impossible, or None when the gap band straddles half."""
-    denominator = sum(b - a for a, b in target)
-    inner = merge(inner for _, _, inner, _ in candidates if inner is not None)
-    outer = merge(outer for _, _, _, outer in candidates)
-    if 2 * shared(target, inner) >= denominator:
-        return True
-    return None if 2 * shared(target, outer) >= denominator else False
+    covered = merge(ref for _, _, ref in candidates)
+    return 2 * shared(target, covered) >= sum(b - a for a, b in target)
 
 
 def same_route(component, contig, reverse, comparison):
@@ -657,7 +632,7 @@ def mate_competitor_locus(witness, mate, affected, reported):
             continue
         comparable = [p for p in projected if same_route(p[0], *routes[record])]
         same = half_overlap(comparable, (ref,))
-        states.add('same_as_bam' if same else 'unknown_mate_locus' if same is None else 'different_from_bam')
+        states.add('same_as_bam' if same else 'different_from_bam')
     return next(iter(states)) if len(states) == 1 else 'mixed_mate_locus'
 
 
@@ -681,7 +656,7 @@ def wrong_locus_evidence(segment, mate, affected, reported, fragment):
         support.add(half_overlap(in_region, seen))
         if rank > 1 and witness['score'] == target:
             kinds[rank] = mate_competitor_locus(witness, mate, affected, reported)
-    stage = ('retained_true_span' if True in support else 'ranked_support_unknown' if None in support else
+    stage = ('retained_true_span' if True in support else
              'anchor_no_ranked_span' if any(on_segment(a, segment, seen) for a in mapping['anchors'])
              else 'no_anchor_or_ranked_span')
     options = set(kinds.values())
@@ -715,7 +690,7 @@ def score_wrong_loci(truths, alignments, details, trace, admitted, case_rows=Non
     traces = {f['name']: f for f in trace}
     loci, stages, rivals, off_locus = Counter(), defaultdict(Counter), defaultdict(Counter), Counter()
     for name, units in details.items():
-        wrong = {u for u, (label, mapq, *_) in units.items() if label in WRONG and mapq >= 20}
+        wrong = {u for u, (label, mapq, *_) in units.items() if label in WRONG and mapq20(mapq)}
         if not wrong:
             continue
         truth = truths[name]
@@ -745,9 +720,9 @@ def score_wrong_loci(truths, alignments, details, trace, admitted, case_rows=Non
     result = {'wrong_loci_at_mapq20': table(loci, ('local_alignment', 'different_locus', 'ambiguous_locus'), admitted)}
     for scope in ('whole_read', 'partial_read'):
         result[f'wrong_locus_search_evidence_{scope}'] = table(stages[scope], ('no_anchor_or_ranked_span',
-            'anchor_no_ranked_span', 'retained_true_span', 'ranked_support_unknown', 'trace_unavailable'), off_locus[scope])
+            'anchor_no_ranked_span', 'retained_true_span', 'trace_unavailable'), off_locus[scope])
         result[f'wrong_locus_competitor_evidence_{scope}'] = table(rivals[scope], ('none', 'untraced_at_score',
-            'same_as_bam', 'unplaced', 'different_from_bam', 'mixed_mate_locus', 'unknown_mate_locus',
+            'same_as_bam', 'unplaced', 'different_from_bam', 'mixed_mate_locus',
             'trace_unavailable', 'search_limited'), off_locus[scope])
     return result
 
@@ -798,11 +773,9 @@ def score_stages(truths, trace, injected=False):
             found['truth_without_rival'] += complete and not rival
         words = mapping['primary_words']
         searched.update(words)
-        truncated = words['true_truncation_occurrences'] > 0
         limits['search_limited'] += report['search_limited']
-        limits['limited_true_truncation'] += truncated
-        limits['limited_anchor_budget'] += mapping['anchor_budget_reached'] or mapping['seed_limit_reached']
-        limits['maximal_flank_drop'] += words['maximal_flank_dropped_hits'] > 0
+        limits['limited_seed_budget'] += mapping['seed_limit_reached']
+        limits['limited_anchor_budget'] += mapping['anchor_budget_reached']
         limits['rescue_added_anchors'] += any(a['origin'] == 'rescue' for a in anchors)
         # 3. Ranking.
         if extents:
@@ -817,10 +790,7 @@ def score_stages(truths, trace, injected=False):
         if report['mapped']:
             mapped += 1
             evidence = report['mapq_evidence']
-            components = (mapping['placement'] or {}).get('components', ())
             reports['equal_best_distinct_identity'] += report['equal_best_distinct_identity']
-            reports['periodic_competitor'] += any(c['periodic_competitor'] for c in components)
-            reports['unresolved_competitor'] += any(c['unresolved_competitor'] for c in components)
             reports['competitor_absent'] += evidence['best_competitor_score'] is None
             bins = [mapq_bin(source['mapq']) for source in report['segments']]
             mapqs.update(bins)
@@ -841,19 +811,16 @@ def score_stages(truths, trace, injected=False):
                                    'post_injection_missing'), found_of['segments'])
         | ({} if injected else {'post_injection_missing': None})
         | table(found, ('rival_anchor', 'truth_without_rival'), found_of['rivals']),
-        'limits': table(limits, ('search_limited', 'limited_true_truncation',
-                                 'limited_anchor_budget', 'maximal_flank_drop', 'rescue_added_anchors'), total),
-        'words': {name: [searched[key], searched['occurrences']] for name, key in (
-            ('true_truncation', 'true_truncation_occurrences'), ('flank_rejected', 'flank_rejected_occurrences'),
-            ('maximal_flank_dropped', 'maximal_flank_dropped_hits'),
-            ('below_minimum_flank', 'below_minimum_flank_hits'))},
+        'limits': table(limits, ('search_limited', 'limited_seed_budget', 'limited_anchor_budget',
+                                 'rescue_added_anchors'), total),
+        'words': {f'nominated_per_{key}': [searched['nominated'], searched[key]]
+                  for key in ('occurrences', 'probes')},
         'ranking': table(ranks, ('top_1', 'tied_with_top_1', 'top_2_to_32', 'below_32', 'lost_after_discovery',
                                  'not_discovered'), ranked),
-        'reporting': table(reports, ('equal_best_distinct_identity', 'periodic_competitor', 'unresolved_competitor',
-                                     'competitor_absent'), mapped),
+        'reporting': table(reports, ('equal_best_distinct_identity', 'competitor_absent'), mapped),
         'mapq': {f'MAPQ {b}': [mapqs[b], mapqs.total()] for b in BIN_NAMES},
         'mapq_limited': {f'MAPQ {b}': [limited_mapqs[b], limited_mapqs.total()] for b in BIN_NAMES},
-        'masked': table(masks, ('microhomology_shift', 'uncertain_extension', 'unanchored_tail'), atoms),
+        'masked': table(masks, ('state_dependent',), atoms),
         'routes': table(routes, ('complete', 'partial', 'unavailable', 'none'), total),
     }
     if acceptance:
@@ -981,8 +948,7 @@ def relocate(a, reads):
 
 
 # The fields of `mapping` in the stage trace, as `src/diagnostics.rs` writes them.
-MAPPING_FIELDS = {'primary_words', 'thinned_hits', 'seed_limit_reached', 'anchor_budget_reached', 'rescued_anchors', 'separated_fallback',
-                  'anchors', 'placement', 'masked_atoms'}
+MAPPING_FIELDS = {'primary_words', 'seed_limit_reached', 'anchor_budget_reached', 'anchors', 'placement', 'masked_atoms'}
 
 
 def check_trace(trace):
@@ -995,10 +961,12 @@ def check_trace(trace):
         placement = fragment['mapping']['placement'] or {}
         for witness in placement.get('witnesses', ()):
             for component in witness['components']:
-                if (not {'reads', 'query_length', 'gap_band'} <= component.keys()
-                        or len(component['reads']) != 2
-                        or any(read is not None and not {'start', 'end', 'component_offset'} <= read.keys()
-                               for read in component['reads'])):
+                reads = component.get('reads', ())
+                if (not {'start', 'end'} <= component.keys() or component['start'] >= component['end']
+                        or len(reads) != 2 or not any(reads)
+                        or any(read is not None and (set(read) != {'start', 'end'} or read['start'] < 0
+                               or read['end'] - read['start'] != component['end'] - component['start'])
+                               for read in reads)):
                     raise ValueError(f"the stage trace of {fragment['name']} lacks current mate span fields; "
                                      'rerun with the matching citlali-bench-diag')
 

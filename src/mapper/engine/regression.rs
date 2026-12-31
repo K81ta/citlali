@@ -648,7 +648,7 @@ fn physical_overlap_does_not_change_the_observation_ceiling() {
             .unwrap();
         assert_eq!(
             captured.evidence().fragment.unwrap().best_score,
-            super::emit::fixed_score(600, 6)
+            crate::mapper::mapq::fixed_score(600)
         );
         assert_eq!(
             captured.as_record().sources[0].reference_range(),
@@ -683,7 +683,7 @@ fn adapter_evidence_excludes_readthrough_from_the_common_mask() {
         let expected = if confirmed { repeat.len() } else { left.len() };
         assert_eq!(
             record.evidence().fragment.unwrap().best_score,
-            super::emit::fixed_score(4 * expected as i32, 6)
+            crate::mapper::mapq::fixed_score(4 * expected as i32)
         );
         assert_eq!(
             record.as_record().physical.fragment_length,
@@ -721,9 +721,7 @@ fn single_observations_match_verified_scores_including_cpg_refunds() {
         }
         let q = verify::Prepared::new(arm, query, &quality, &COSTS);
         let offset = ctx.reference.contigs()[1].base_offset;
-        let verify::Outcome::Complete(ev) = q.verify(ctx.reference, offset as i64, u32::MAX) else {
-            panic!()
-        };
+        let ev = q.verify(ctx.reference, offset as i64).unwrap();
         let expected = if mode == AnalysisMode::Meth {
             residual::neutral_score(&q, offset as i64, &ev, ctx.reference)
         } else {
@@ -835,7 +833,7 @@ fn overlapping_paths_pay_once_for_each_physical_event() {
 }
 
 #[test]
-fn coextensive_mates_cannot_resolve_a_tie_by_pairing_different_copies() {
+fn full_read_overlap_cannot_suppress_a_better_observed_separated_pair() {
     let a = random(150);
     let mut b = a.clone();
     b[75] = if a[75] == b'C' { b'A' } else { b'C' };
@@ -853,12 +851,15 @@ fn coextensive_mates_cannot_resolve_a_tie_by_pairing_different_copies() {
     )
     .unwrap();
     assert_eq!(records.len(), 1);
-    assert_eq!(records[0].mapq, 0);
-    assert_eq!(records[0].sources.len(), 1);
+    let record = &records[0];
+    assert_eq!(record.physical.fragment_length, None);
+    assert_eq!(record.sources.len(), 1);
+    assert_eq!(record.sources[0].reference_range(), 0..400);
+    assert!(record.mapq > 0);
 }
 
 #[test]
-fn gapped_overlap_reopens_a_clean_pair_on_another_contig() {
+fn gapped_overlap_competes_with_a_clean_pair_on_another_contig() {
     let bases = random(400);
     let merged = &bases[..187];
     let left = &merged[..100];
@@ -880,7 +881,7 @@ fn gapped_overlap_reopens_a_clean_pair_on_another_contig() {
     let mut events = Events::default();
     let captured = pipeline.finish(job, ctx, 1000, &mut events).unwrap();
     let record = captured.as_record();
-    assert!(events.reopen);
+    assert!(events.alternative_geometry);
     assert_eq!(record.sources.len(), 1);
     let source = &record.sources[0];
     assert_eq!(source.contig_id, 2);
@@ -888,7 +889,147 @@ fn gapped_overlap_reopens_a_clean_pair_on_another_contig() {
     assert_eq!(source.reference_range(), 0..365);
     assert_eq!(
         captured.evidence().fragment.unwrap().best_score,
-        super::emit::fixed_score(400, 6)
+        crate::mapper::mapq::fixed_score(400)
     );
-    assert_eq!(record.mapq, 60);
+    // The measured gapped overlap trails the clean pair by nine nats.
+    assert_eq!(record.mapq, 39);
+}
+
+#[test]
+fn a_shorter_alignment_on_the_same_diagonal_still_disputes_the_last_cycle() {
+    let dna = random(80);
+    let f = Fixture::new(&dna);
+    let mut read = dna[10..60].to_vec();
+    read[49] = crate::output::complement_base(read[49]);
+    let path = f.dir.path().join("read.fq");
+    let mut quality = [b'I'; 50];
+    quality[49] = b'+';
+    fs::write(
+        &path,
+        [b"@read\n".as_slice(), &read, b"\n+\n", &quality, b"\n"].concat(),
+    )
+    .unwrap();
+    run_captured_records(
+        vec![FastqInput::single(path)],
+        f.context(AnalysisMode::Dna),
+        config(),
+        |placed| {
+            let record = placed.as_record();
+            assert_eq!(record.mapq, 8);
+            let source = &record.sources[0];
+            assert_eq!(source.reference_range(), 10..60);
+            assert_eq!(
+                source.acceptance,
+                Some(crate::fragment_record::BaseAcceptance::Shared(
+                    std::iter::once(10..59).collect()
+                ))
+            );
+            Ok(())
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn separated_repeat_lists_have_a_unique_joint_placement_in_both_orders() {
+    let raw = random(160);
+    let mut filler = Vec::new();
+    for (side, arm) in [&raw[..75], &raw[85..]].into_iter().enumerate() {
+        for i in 0..320 {
+            filler.extend(format!("\n>copy_{side}_{i}\n").bytes());
+            filler.extend(arm);
+        }
+    }
+    for last in [true, false] {
+        let mut genome = vec![b'N'];
+        if last {
+            genome.extend_from_slice(&filler);
+        }
+        genome.extend_from_slice(b"\n>truth\n");
+        genome.extend_from_slice(&raw);
+        if !last {
+            genome.extend_from_slice(&filler);
+        }
+        let f = Fixture::new(&genome);
+        for mode in [
+            AnalysisMode::Dna,
+            AnalysisMode::MethDirectional,
+            AnalysisMode::MethPbat,
+        ] {
+            for rev in [false, true] {
+                let template = if rev { rc(&raw) } else { raw.clone() };
+                let batch = adapter_pair(&template[..75], &rc(&template[85..]));
+                let fragment = batch.fragment(0).unwrap();
+                let ctx = f.context(mode);
+                let interpretation = if mode == AnalysisMode::Dna {
+                    ctx.interpreter.interpret(fragment)
+                } else {
+                    ctx.interpreter.interpret_meth(fragment)
+                };
+                let mut job = Job::new(fragment, interpretation);
+                let mut pipeline = Pipeline::default();
+                pipeline
+                    .search(std::slice::from_mut(&mut job), ctx)
+                    .unwrap();
+                let mut events = Events::default();
+                let placement = pipeline.finish(job, ctx, 10, &mut events).unwrap();
+                let record = placement.as_record();
+                assert!(events.long_postings && events.joined && record.search_limited);
+                assert_eq!(record.sources.len(), 1);
+                let src = &record.sources[0];
+                assert_eq!(f.reference.contigs()[src.contig_id as usize].name, "truth");
+                assert_eq!(src.reference_range(), 0..160);
+                assert_eq!(src.intervals.len(), 2);
+                assert!(src.intervals.iter().all(|i| i.is_match() && i.length == 75));
+                assert_eq!(placement.evidence().fragment.unwrap().aligned_atoms, 150);
+                assert!(!record.equal_best_distinct_identity);
+                assert!(record.mapq >= 20);
+            }
+        }
+    }
+}
+
+#[test]
+fn directional_and_pbat_decisions_are_invariant_to_conversion_through_a_junction() {
+    let genome = random(720);
+    let f = Fixture::new(&genome);
+    for (mode, from, to) in [
+        (AnalysisMode::MethDirectional, b'C', b'T'),
+        (AnalysisMode::MethPbat, b'G', b'A'),
+    ] {
+        let ctx = f.context(mode);
+        for template in [
+            &genome[50..230],
+            &genome[50..330],
+            &[&genome[50..125], &genome[480..585]].concat()[..],
+        ] {
+            let outcomes = [from, to].map(|state| {
+                let read = template
+                    .iter()
+                    .map(|&x| if x == from { state } else { x })
+                    .collect::<Vec<_>>();
+                let batch = adapter_pair(&read[..110], &rc(&read[read.len() - 110..]));
+                let raw = batch.fragment(0).unwrap();
+                let mut job = Job::new(raw, ctx.interpreter.interpret_meth(raw));
+                let mut pipeline = Pipeline::default();
+                pipeline
+                    .search(std::slice::from_mut(&mut job), ctx)
+                    .unwrap();
+                let placed = pipeline
+                    .finish(job, ctx, 1000, &mut Events::default())
+                    .unwrap();
+                let r = placed.as_record();
+                assert!(!r.sources.is_empty());
+                (
+                    r.sources.clone(),
+                    r.physical,
+                    r.mapq,
+                    r.equal_best_distinct_identity,
+                    r.search_limited,
+                    placed.evidence().fragment,
+                )
+            });
+            assert_eq!(outcomes[0], outcomes[1], "{mode:?}");
+        }
+    }
 }

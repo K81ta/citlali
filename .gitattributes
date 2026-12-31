@@ -3,3 +3,4 @@ src/report/assets/echarts.min.js text eol=lf
 src/report/assets/echarts-entry.js text eol=lf
 src/report/assets/*-LICENSE text eol=lf
 src/report/assets/*-NOTICE text eol=lf
+docs/assets/examples/directional-wgbs.html text eol=lf

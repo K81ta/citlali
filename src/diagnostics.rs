@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -133,13 +134,8 @@ struct FragmentTrace {
 #[derive(Default, Serialize)]
 struct MappingTrace {
     primary_words: WordCounts,
-    /// Hits of repeated words left out by per-word thinning, without a limit flag.
-    thinned_hits: u64,
     seed_limit_reached: bool,
     anchor_budget_reached: bool,
-    rescued_anchors: usize,
-    /// A raw overlap was questioned and the separated mates were searched too.
-    separated_fallback: bool,
     anchors: Vec<AnchorTrace>,
     placement: Option<PlacementTrace>,
     masked_atoms: MaskCounts,
@@ -149,37 +145,31 @@ struct MappingTrace {
 struct WordCounts {
     words: u64,
     occurrences: u64,
-    /// Located by no one: available after the flank search but not examined.
-    true_truncation_occurrences: u64,
-    /// Outside the exact right-flank range used to narrow the list.
-    flank_rejected_occurrences: u64,
-    /// Examined but below the highest or minimum flank score.
-    maximal_flank_dropped_hits: u64,
-    /// The part of the dropped hits below the minimum flank score.
-    below_minimum_flank_hits: u64,
+    /// Distinct (seed, position) nominations before grouping by projection.
+    nominated: u64,
+    /// Index coordinate reads, including repeated reads and unsuccessful probes.
+    probes: u64,
 }
 
 impl WordCounts {
     fn add(&mut self, other: &Self) {
         self.words += other.words;
         self.occurrences += other.occurrences;
-        self.true_truncation_occurrences += other.true_truncation_occurrences;
-        self.flank_rejected_occurrences += other.flank_rejected_occurrences;
-        self.maximal_flank_dropped_hits += other.maximal_flank_dropped_hits;
-        self.below_minimum_flank_hits += other.below_minimum_flank_hits;
+        self.nominated += other.nominated;
+        self.probes += other.probes;
     }
 }
 
-/// Record one arm's syncmer probes, including runs omitted at the repeat cap.
-pub(crate) fn words([words, occurrences, examined]: [usize; 3], overflow: bool) {
+/// Joint discovery can skip whole ranges without inspecting every row.
+pub(crate) fn words([words, occurrences, nominated, probes]: [usize; 4], limited: bool) {
     mapping(|trace| {
         trace.primary_words.add(&WordCounts {
             words: words as u64,
             occurrences: occurrences as u64,
-            true_truncation_occurrences: (occurrences - examined) as u64,
-            ..Default::default()
+            nominated: nominated as u64,
+            probes: probes as u64,
         });
-        trace.seed_limit_reached |= overflow;
+        trace.seed_limit_reached |= limited;
     });
 }
 
@@ -201,12 +191,9 @@ pub(crate) struct AnchorTrace {
     pub(crate) contig: &'static str,
     pub(crate) support_reference_start: u64,
     pub(crate) support_reference_end: u64,
-    pub(crate) physical_start: usize,
-    pub(crate) physical_end: usize,
-    pub(crate) mate: u8,
+    pub(crate) reads: [Option<Range<u64>>; 2],
     pub(crate) orientation: char,
     pub(crate) comparison: &'static str,
-    pub(crate) subsampled: bool,
 }
 
 pub(crate) fn anchors(anchors: Vec<AnchorTrace>) {
@@ -222,18 +209,14 @@ pub(crate) fn rescued(source: &AlignedSource, role: ReadRole) {
             return;
         };
         let span = ranges.fold(first, |a, b| a.start.min(b.start)..a.end.max(b.end));
-        trace.rescued_anchors += 1;
         trace.anchors.push(AnchorTrace {
             origin: AnchorOrigin::Rescue,
             contig: contig_name(source.contig_id),
             support_reference_start: source.intervals[0].reference_start,
             support_reference_end: source.intervals.last().unwrap().reference_end(),
-            physical_start: span.start as usize,
-            physical_end: span.end as usize,
-            mate: role.index() as u8 + 1,
+            reads: ReadRole::ALL.map(|r| (r == role).then(|| span.clone())),
             orientation: strand(source.orientation),
             comparison: chemistry_name(source.chemistry),
-            subsampled: false,
         });
     });
 }
@@ -264,8 +247,6 @@ pub(crate) struct PlacementTrace {
     pub(crate) scheduled_relations: usize,
     pub(crate) selected_relation: Option<String>,
     pub(crate) witnesses: Vec<WitnessTrace>,
-    /// Per selected source, in fragment order.
-    pub(crate) components: Vec<ComponentTrace>,
 }
 
 #[derive(Serialize)]
@@ -282,52 +263,25 @@ pub(crate) struct SpanTrace {
     end: u64,
     orientation: char,
     comparison: &'static str,
-    /// Physical query length and the affine bounds on total inserted/deleted bases.
-    query_length: usize,
-    gap_band: [usize; 2],
-    /// Raw query intervals in R1, R2 order for this witness's physical relation.
-    reads: [Option<WitnessReadTrace>; 2],
-}
-
-#[derive(Serialize)]
-pub(crate) struct WitnessReadTrace {
-    pub(crate) start: usize,
-    pub(crate) end: usize,
-    /// Offset of the first raw base in the component, in this mate's read direction.
-    pub(crate) component_offset: usize,
+    /// Raw cycles covered by this ungapped run, in R1 and R2 order.
+    reads: [Option<Range<u64>>; 2],
 }
 
 impl SpanTrace {
-    pub(crate) fn new(
-        source: &AlignedSource,
-        query_length: usize,
-        gap_band: [usize; 2],
-        reads: [Option<WitnessReadTrace>; 2],
-    ) -> Self {
+    pub(crate) fn new(source: &AlignedSource, run: &AlignedInterval) -> Self {
         Self {
             contig: contig_name(source.contig_id),
-            start: source.intervals[0].reference_start,
-            end: source.intervals.last().unwrap().reference_end(),
+            start: run.reference_start,
+            end: run.reference_end(),
             orientation: strand(source.orientation),
             comparison: chemistry_name(source.chemistry),
-            query_length,
-            gap_band,
-            reads,
+            reads: ReadRole::ALL.map(|r| run.read_range(r, source.orientation.reverses(r))),
         }
     }
 }
 
-#[derive(Serialize)]
-pub(crate) struct ComponentTrace {
-    pub(crate) unresolved_competitor: bool,
-    /// Immediate discovery limits on the retained anchors supporting this source.
-    pub(crate) marked_anchor_reasons: Vec<&'static str>,
-    pub(crate) unmarked_anchor_support: bool,
-    pub(crate) periodic_competitor: bool,
-}
-
-/// Search sizes of one physical interpretation. A fragment searched again
-/// with its mates separated adds them up.
+/// Number of retained projections, those on a shared span, and the
+/// physical interpretations considered for this fragment.
 pub(crate) fn searched([domains, overlap_domains, scheduled_relations]: [usize; 3]) {
     mapping(|trace| {
         let placement = trace.placement.get_or_insert_default();
@@ -337,7 +291,7 @@ pub(crate) fn searched([domains, overlap_domains, scheduled_relations]: [usize; 
     });
 }
 
-/// The witnesses that all searches of the fragment left.
+/// Selected placement and the competing placements used to compute MAPQ.
 pub(crate) fn placement(build: impl FnOnce() -> PlacementTrace) {
     mapping(|trace| {
         let value = build();
@@ -347,23 +301,8 @@ pub(crate) fn placement(build: impl FnOnce() -> PlacementTrace) {
     });
 }
 
-pub(crate) fn separated_fallback() {
-    mapping(|trace| trace.separated_fallback = true);
-}
-
-pub(crate) fn components(value: Vec<ComponentTrace>) {
-    mapping(|trace| {
-        if let Some(placement) = &mut trace.placement {
-            placement.components = value;
-        }
-    });
-}
-
 #[derive(Default, Clone, Copy, Serialize)]
 struct MaskCounts {
-    microhomology_shift: u64,
-    uncertain_extension: u64,
-    unanchored_tail: u64,
     state_dependent: u64,
 }
 
@@ -922,8 +861,6 @@ fn summarize<'a>(fragments: impl Iterator<Item = &'a FragmentTrace>) -> Value {
     for f in fragments {
         let m = &f.mapping;
         words.add(&m.primary_words);
-        let truncated = m.primary_words.true_truncation_occurrences > 0;
-        let dropped = m.primary_words.maximal_flank_dropped_hits > 0;
         let report = f.report.as_ref();
         let limited = report.is_some_and(|r| r.search_limited);
         for (name, yes) in [
@@ -934,11 +871,12 @@ fn summarize<'a>(fragments: impl Iterator<Item = &'a FragmentTrace>) -> Value {
                 report.is_some_and(|r| r.equal_best_distinct_identity),
             ),
             ("search_limited", limited),
-            ("limited_with_true_truncation", limited && truncated),
             ("limited_by_anchor_budget", m.anchor_budget_reached),
-            ("unflagged_maximal_flank_drop", !limited && dropped),
             ("seed_limit_reached", m.seed_limit_reached),
-            ("rescue_added_anchors", m.rescued_anchors > 0),
+            (
+                "rescue_added_anchors",
+                m.anchors.iter().any(|a| a.origin == AnchorOrigin::Rescue),
+            ),
             (
                 "injected_anchors",
                 m.anchors.iter().any(|a| a.origin == AnchorOrigin::Injected),
@@ -952,9 +890,6 @@ fn summarize<'a>(fragments: impl Iterator<Item = &'a FragmentTrace>) -> Value {
         *routes
             .entry(f.quantification.route.unwrap_or("none"))
             .or_default() += 1;
-        masks.microhomology_shift += m.masked_atoms.microhomology_shift;
-        masks.uncertain_extension += m.masked_atoms.uncertain_extension;
-        masks.unanchored_tail += m.masked_atoms.unanchored_tail;
         masks.state_dependent += m.masked_atoms.state_dependent;
         let a = &f.quantification.acceptance;
         acceptance.no_close_competitor += a.no_close_competitor;

@@ -1,39 +1,29 @@
-//! Exclude distant affine competitors without assuming they retain a seed.
-//! Both conversions, including opposite CpG refunds, preserve purine class.
-//! A block absent from every diagonal in the band must pay for a mismatch,
-//! a gap inside the block, or a clipped end. Allow a different shift and
-//! chemistry for every block. Even contig-crossing matches are harmless.
+//! Screen an affine alignment by following all diagonals in its band.
+//! Each bit represents one possible shift. An interval that exhausts all
+//! shifts costs a substitution, a gap or a clipped end. A new interval may
+//! start on any diagonal, so the screen can underestimate the true loss.
 use super::*;
 
-const STRIDE: usize = 10;
-const GROUP: usize = 3 * STRIDE;
-const WIDTH: usize = 9;
-// An end clip intersecting k blocks loses at least 4k rewards
-// of two points each, even without charging an opening.
+// Pack 64 reference bases at a time, with room for every shift and for
+// either nibble of the first byte. Advance by a whole number of bytes.
+const GROUP: usize = 64 - 2 * banded_sw::W - 2;
+// A clip reaching the first or last interior base loses at least four
+// matches, worth eight points, even without a clip-opening penalty.
 const EDGE: usize = 3;
-const _: () = assert!(GROUP + 2 * banded_sw::W < 64);
-
-#[derive(Clone, Copy, Default)]
-struct Block {
-    pyrimidines: [u64; WIDTH],
-    cost: i32,
-}
 
 pub(super) struct Blocks<'a> {
     read: &'a Prepared,
+    mode: AnalysisMode,
     codes: [u8; MAX_BASES],
-    groups: [[Block; 3]; MAX_BASES.div_ceil(GROUP)],
-    len: usize,
 }
 
 impl<'a> Blocks<'a> {
-    pub(super) fn new(query: &'a Prepared) -> Self {
+    pub(super) fn new(query: &'a Prepared, mode: AnalysisMode) -> Self {
         let bases = query.bases();
         let mut result = Self {
             read: query,
+            mode,
             codes: [0; MAX_BASES],
-            groups: [[Block::default(); 3]; MAX_BASES.div_ceil(GROUP)],
-            len: 0,
         };
         for (dest, &base) in result.codes.iter_mut().zip(bases) {
             *dest = match base {
@@ -44,26 +34,6 @@ impl<'a> Blocks<'a> {
                 _ => 0,
             };
         }
-        for (i, block) in result.groups.iter_mut().flatten().enumerate() {
-            let start = EDGE + i * STRIDE;
-            let end = start + WIDTH;
-            if end + EDGE > bases.len() {
-                break;
-            }
-            block.cost = banded_sw::GAP_OPEN;
-            for (j, &b) in bases[start..end].iter().enumerate() {
-                block.pyrimidines[j] = match b {
-                    b'A' | b'G' => 0,
-                    b'C' | b'T' => u64::MAX,
-                    _ => {
-                        block.cost = 0;
-                        break;
-                    }
-                };
-                block.cost = block.cost.min(i32::from(query.penalties()[start + j]));
-            }
-            result.len = i / 3 + 1;
-        }
         result
     }
 
@@ -72,8 +42,13 @@ impl<'a> Blocks<'a> {
         let Ok(first) = usize::try_from(start + EDGE as i64 - banded_sw::W as i64) else {
             return 0;
         };
-        let bytes = reference.packed_bases();
-        let Some(window) = bytes.get(first / 2..first / 2 + self.len * (GROUP / 2) + 17) else {
+        let n = self.read.bases().len();
+        if n < 2 * EDGE + 4 {
+            return 0;
+        }
+        let groups = (n - 2 * EDGE).div_ceil(GROUP);
+        let bytes = (groups - 1) * (GROUP / 2) + 32;
+        let Some(window) = reference.packed_bases().get(first / 2..first / 2 + bytes) else {
             return 0;
         };
         #[cfg(target_arch = "x86_64")]
@@ -94,61 +69,36 @@ impl<'a> Blocks<'a> {
 
     #[inline(always)]
     fn scan(&self, bytes: &[u8], phase: usize, target: i32, pack: impl Fn(u64) -> u64) -> i32 {
-        let mut loss = 0;
-        for (i, group) in self.groups[..self.len].iter().enumerate() {
-            let words = bytes[i * (GROUP / 2)..].first_chunk::<32>().unwrap();
-            let mut purines = 0;
-            for &bytes in words.as_chunks::<8>().0 {
-                let word = u64::from_be_bytes(bytes);
-                if !CanonicalReference::definite(word) {
-                    return loss;
-                }
-                purines = (purines << 16) | pack(word);
-            }
-            for (k, b) in group.iter().enumerate() {
-                let bits = purines << (phase + k * STRIDE);
-                let mut matches = u64::MAX << (63 - 2 * banded_sw::W);
-                for (j, &mask) in b.pyrimidines.iter().enumerate() {
-                    matches &= (bits << j) ^ mask;
-                }
-                // One deleted run can break only one block. An inserted
-                // run spanning k >= 2 blocks consumes at least 2k-1 bases
-                // (one spacer between blocks), costing 6+4(2k-1) >= 8k.
-                if matches == 0 {
-                    loss += b.cost;
-                }
-            }
-            if loss >= target {
-                return loss;
-            }
-        }
-        if self.len > 0 {
-            loss = loss.max(self.greedy(bytes, phase, target, pack));
-        }
-        loss
-    }
-
-    // When fixed blocks are inconclusive, keep a bit per possible
-    // diagonal for each alphabet. Reset both sets as soon as no single
-    // diagonal can span the current interval. Adjacent intervals each
-    // charge at most seven: an insertion crossing their boundary costs
-    // >= 6 + 4*2. Each additional interval consumes >= four more bases.
-    #[inline(always)]
-    fn greedy(&self, bytes: &[u8], phase: usize, target: i32, pack: impl Fn(u64) -> u64) -> i32 {
+        // Adjacent intervals can share an insertion. Two inserted
+        // bases cost 6 + 4*2, so charge at most seven per interval.
+        // Every further interval consumes at least four more bases.
         let mut loss = 0;
         let mut cost = 7;
         let mut remaining = 0;
         let all = u64::MAX << (63 - 2 * banded_sw::W);
-        let mut matches = all;
-        let mut opposite = all;
-        let bases = self.read.bases();
-        let end = (bases.len() - EDGE).min(EDGE + self.len * GROUP);
+        let both = matches!(self.mode, AnalysisMode::Meth | AnalysisMode::Dna);
+        let first = if both || self.read.arm.chemistry == ChemistryComparison::C2T {
+            all
+        } else {
+            0
+        };
+        let second = if both || self.read.arm.chemistry == ChemistryComparison::G2A {
+            all
+        } else {
+            0
+        };
+        let mut matches = first;
+        let mut opposite = second;
+        let end = self.read.bases().len() - EDGE;
         for (i, chunk) in self.codes[EDGE..end].chunks(GROUP).enumerate() {
             let words = bytes[i * (GROUP / 2)..].first_chunk::<32>().unwrap();
             let mut purines = 0;
             let mut weak = 0;
             for &bytes in words.as_chunks::<8>().0 {
                 let w = u64::from_be_bytes(bytes);
+                if !CanonicalReference::definite(w) {
+                    return loss;
+                }
                 purines = (purines << 16) | pack(w);
                 weak = (weak << 16)
                     | pack((w & 0x1111_1111_1111_1111) | ((w >> 3) & 0x1111_1111_1111_1111));
@@ -163,9 +113,6 @@ impl<'a> Blocks<'a> {
                 !purines,
                 g,
                 !purines,
-                0,
-                0,
-                0,
             ];
             let other = [
                 u64::MAX,
@@ -173,12 +120,9 @@ impl<'a> Blocks<'a> {
                 c,
                 purines,
                 !purines & (weak | (g << 1) | 1),
-                0,
-                0,
-                0,
             ];
             for (k, &b) in chunk.iter().enumerate() {
-                let code = usize::from(b & 7);
+                let code = usize::from(b);
                 matches &= options[code] << (k + phase);
                 opposite &= other[code] << (k + phase);
                 cost = cost.min(self.read.penalties()[EDGE + i * GROUP + k]);
@@ -187,8 +131,8 @@ impl<'a> Blocks<'a> {
                     loss += i32::from(cost);
                     remaining = 0;
                     cost = 7;
-                    matches = all;
-                    opposite = all;
+                    matches = first;
+                    opposite = second;
                 }
             }
             if loss >= target {
@@ -264,6 +208,30 @@ mod tests {
     }
 
     #[test]
+    fn partial_groups_bound_the_best_alignment_on_both_packing_phases() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("idx");
+        let fasta = dir.path().join("ref.fa");
+        let genome = TEMPLATE.repeat(4);
+        std::fs::write(&fasta, [b">ref\n", &genome[..], b"\n"].concat()).unwrap();
+        crate::reference::test_support::prepare_reference_base(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let mut bases = genome[32..32 + MAX_BASES].to_vec();
+        for pair in bases.chunks_mut(13) {
+            pair[0] = crate::output::complement_base(pair[0]);
+        }
+        for n in [9, 10, 35, 36, 37, 65, 66, 67, 100, 125, 150, MAX_BASES] {
+            let query = read(&bases[..n], &vec![40; n]);
+            let blocks = Blocks::new(&query, AnalysisMode::MethDirectional);
+            for start in [32, 33] {
+                let exact = oracle(&query, &reference, start, ChemistryComparison::C2T);
+                let loss = blocks.loss(&reference, start as i64, i32::MAX);
+                assert!(loss <= exact, "length {n}, start {start}, {loss} > {exact}");
+            }
+        }
+    }
+
+    #[test]
     fn all_binary_reference_cores_and_every_affine_path_bound_both_alphabets() {
         let mut genome = Vec::new();
         for bits in 0..256 {
@@ -290,7 +258,7 @@ mod tests {
         let unrelated = read(&[b'A'; 90], &quality);
         let mut force = false;
         for query in [&shifted, &deleted, &unrelated] {
-            let blocks = Blocks::new(query);
+            let blocks = Blocks::new(query, AnalysisMode::Meth);
             for bits in 0..256 {
                 let start = (bits * TEMPLATE.len() + 17 + bits % 16) as u64;
                 let exact = [ChemistryComparison::C2T, ChemistryComparison::G2A]
@@ -318,11 +286,16 @@ mod tests {
         // inside the band, despite not following the nominated start.
         let x = 256 * TEMPLATE.len() as u64 + 24;
         let clean = read(&TEMPLATE[70..140], &[40; 70]);
-        assert_eq!(Blocks::new(&clean).loss(&reference, 63, 18), 0);
+        assert_eq!(
+            Blocks::new(&clean, AnalysisMode::Meth).loss(&reference, 63, 18),
+            0
+        );
         assert_eq!(
             oracle(&deleted, &reference, x, ChemistryComparison::C2T),
             16
         );
-        assert!(Blocks::new(&deleted).loss(&reference, x as i64, i32::MAX) <= 16);
+        assert!(
+            Blocks::new(&deleted, AnalysisMode::Meth).loss(&reference, x as i64, i32::MAX) <= 16
+        );
     }
 }

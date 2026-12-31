@@ -129,8 +129,8 @@ pub(crate) struct FragmentInterpretation {
 }
 
 impl FragmentInterpretation {
-    /// The DNA mapper verifies this overlap before accepting it.
-    /// The original open geometry remains available for fallback.
+    /// Evaluate this possible DNA overlap alongside placements for which
+    /// the physical length is still unknown.
     pub(crate) fn take_provisional_dna(&mut self) -> Option<usize> {
         self.provisional_dna.take()
     }

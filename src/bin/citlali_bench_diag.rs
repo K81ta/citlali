@@ -45,7 +45,7 @@ struct Arguments {
     threads: Option<String>,
     #[arg(short = 'm', long = "mem")]
     memory: Option<String>,
-    /// Raise the postings, anchor, rescue and witness limits. Diagnostic only.
+    /// Expand the budgets for index probes, projections and alignment. Diagnostic only.
     #[arg(long)]
     enlarge_budget: bool,
     /// Offer the true loci of this table as extra anchors. Diagnostic only.

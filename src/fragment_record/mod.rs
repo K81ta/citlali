@@ -47,8 +47,7 @@ impl MappingState {
     }
 }
 
-/// The lowest MAPQ, and the lowest number of supporting bases, that methylation
-/// calls and common BAM filters accept.
+/// Source MAPQ used for choosing a duplicate representative and for strand QC.
 pub(crate) const MIN_CORRESPONDENCE_QUALITY: u8 = 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,7 +219,8 @@ pub struct FragmentRecord<B = Vec<u8>> {
     pub physical: PhysicalFragmentFacts,
     /// Whether another placement has the same score as the selected one.
     pub equal_best_distinct_identity: bool,
-    /// Whether discovery left a limit that applies to this fragment’s placement confidence.
+    /// Discovery reached a work limit. Only evaluated placements contribute
+    /// competing scores, so this flag is independent of the reported MAPQ.
     pub search_limited: bool,
     /// The confidence in the placement as a whole. BAM records have that of their source.
     pub mapq: u8,
@@ -339,8 +339,8 @@ impl FragmentRecord {
 }
 
 impl<B: std::ops::Deref<Target = [u8]>> FragmentRecord<B> {
-    /// Whether a genomic source reaches the MAPQ that methylation calls and
-    /// common BAM filters require.
+    /// Prefer a member with a confident source when selecting a representative.
+    /// Agreement on individual cytosines is checked separately.
     pub(crate) fn has_confident_source(&self) -> bool {
         (self.sources.iter()).any(|source| source.mapq >= MIN_CORRESPONDENCE_QUALITY)
     }
