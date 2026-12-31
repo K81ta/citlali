@@ -618,6 +618,44 @@ mod tests {
     }
 
     #[test]
+    fn unpaired_ranking_depends_on_surviving_paths_not_input_layout() {
+        let mut best = TEMPLATE[..75].to_vec();
+        best[31] = b'A';
+        let mut rival = best.clone();
+        rival[31] = b'G';
+        let masked = reads(
+            &best,
+            &[b'N'; 75],
+            &(0..75).map(|i| (i, 0)).collect::<Vec<_>>(),
+        );
+        let novel = reads(
+            &best,
+            &TEMPLATE[85..].iter().rev().copied().collect::<Vec<_>>(),
+            &[],
+        );
+        for copies in [witnesses() - 1, witnesses()] {
+            let mut fasta = best.clone();
+            for i in 0..copies {
+                fasta.extend(format!("\n>copy{i}\n").bytes());
+                fasta.extend(&rival);
+            }
+            with_reference(&fasta, |ctx| {
+                for (input, count) in [(&masked, 1), (&novel, 2)] {
+                    let raw = input.fragment(0).unwrap();
+                    let mut job = Job::new(raw, ctx.interpreter.interpret_meth(raw));
+                    assert_eq!(job.parts.len(), count);
+                    let mut pipe = Pipeline::default();
+                    pipe.search(std::slice::from_mut(&mut job), ctx).unwrap();
+                    let record = pipe.finish(job, ctx, 500, &mut Events::default()).unwrap();
+                    let r = record.as_record();
+                    assert_eq!(r.sources.len(), 1);
+                    assert_eq!(r.mapq, if copies < witnesses() { 26 } else { 16 });
+                }
+            });
+        }
+    }
+
+    #[test]
     fn a_clip_must_improve_the_physical_path_on_its_own_diagonal() {
         let n = 90;
         let mut seq = TEMPLATE[..n].to_vec();

@@ -1050,9 +1050,12 @@ impl Choices {
         } else {
             (a, &parts[0])
         };
-        // No pair to scope the exclusions to. Include either side's
-        // fragment bounds before assigning per-source split limits.
-        single.unseen = single.unseen.max(affine_bounds[0]).max(affine_bounds[1]);
+        // No join consumed the projections outside the materialized
+        // prefix. Rank the surviving end as a standalone query, keeping
+        // measured exclusions separate from either side's trace bounds.
+        single.limit_single();
+        let bound = single.unseen.max(affine_bounds[0]).max(affine_bounds[1]);
+        single.set_bound(q, bound);
         single.bound_split_pieces(q, ctx);
         single.certified = false;
         single
@@ -1122,12 +1125,21 @@ impl Choices {
 
     fn rank(&mut self, reference: &CanonicalReference) {
         self.hits.sort_by(|a, b| emit::compare(reference, a, b));
+        self.limit_single();
+    }
+
+    // The two sorted lists share the materialized projection prefix.
+    // Beyond it, the best discarded path can come from either list.
+    fn limit_single(&mut self) {
+        if let Some(p) = self.projections.get(witnesses()) {
+            self.omitted = self.omitted.max(Some(i32::from(p.score)));
+        }
         if self.hits.len() > witnesses() {
             self.omitted = self.omitted.max(Some(self.hits[witnesses()].score));
-            self.unseen = self.unseen.max(self.omitted);
             self.hits.truncate(witnesses());
             self.path_bytes = self.hits.iter().map(Hypothesis::path_bytes).sum();
         }
+        self.unseen = self.unseen.max(self.omitted);
     }
     fn compact_traces(
         &mut self,
