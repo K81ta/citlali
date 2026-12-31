@@ -93,6 +93,8 @@ fn anchors(q: &Query, ctx: MapperRunContext<'_>) -> Vec<Anchor> {
     let contigs = ctx.reference.contigs();
     let mut out = Vec::new();
     for a in &q.arms {
+        let mut profile =
+            (ctx.mode == AnalysisMode::Meth).then(|| NeutralProfile::new(&a.read, ctx.reference));
         for c in &a.candidates {
             let x = c.projected_start;
             let Some(id) = contigs
@@ -101,7 +103,9 @@ fn anchors(q: &Query, ctx: MapperRunContext<'_>) -> Vec<Anchor> {
             else {
                 continue;
             };
-            let score = if ctx.mode == AnalysisMode::Meth {
+            let score = if let Some([score, _]) = profile.as_mut().and_then(|p| p.score(x, 24)) {
+                score
+            } else if ctx.mode == AnalysisMode::Meth {
                 let Outcome::Complete(ev) = a.read.verify(ctx.reference, x, u32::MAX) else {
                     continue;
                 };
@@ -186,23 +190,38 @@ fn collect(s: &mut Search, ctx: MapperRunContext<'_>, mut starts: Vec<i64>) {
     s.candidates
         .retain(|c| c.state != State::Pruned || starts.binary_search(&c.projected_start).is_err());
     let mut best = s.loss();
+    let mut cursor = crate::search::ContigCursor::new(ctx.reference);
+    let len = s.read.bases().len() as u64;
     for start in starts {
         if known.binary_search(&start).is_ok() {
             continue;
         }
-        let (score, state) = match s.read.verify(ctx.reference, start, u32::MAX) {
-            Outcome::Complete(_) if ctx.mode == AnalysisMode::Meth => (0, State::Pending),
-            Outcome::Complete(ev) => {
-                let loss = ev.cost as i32;
-                if best.is_none_or(|b| b > loss) {
-                    s.decision.residual = loss != 0;
-                    s.decision.winner = Some((start, ev));
-                    best = Some(loss);
+        // Neutral ranking consumes both alphabets together. Only the
+        // contig boundary is needed to distinguish a partial diagonal.
+        let (score, state) = if ctx.mode == AnalysisMode::Meth {
+            let inside = start >= 0 && cursor.locate(start as u64, len).is_some();
+            (
+                0,
+                if inside {
+                    State::Pending
+                } else {
+                    State::OutsideContig
+                },
+            )
+        } else {
+            match s.read.verify(ctx.reference, start, u32::MAX) {
+                Outcome::Complete(ev) => {
+                    let loss = ev.cost as i32;
+                    if best.is_none_or(|b| b > loss) {
+                        s.decision.residual = loss != 0;
+                        s.decision.winner = Some((start, ev));
+                        best = Some(loss);
+                    }
+                    (-loss, State::Scored)
                 }
-                (-loss, State::Scored)
+                Outcome::OutsideContig => (0, State::OutsideContig),
+                Outcome::OverLimit => unreachable!(),
             }
-            Outcome::OutsideContig => (0, State::OutsideContig),
-            Outcome::OverLimit => unreachable!(),
         };
         s.candidates.push(Candidate {
             projected_start: start,
@@ -216,34 +235,13 @@ fn collect(s: &mut Search, ctx: MapperRunContext<'_>, mut starts: Vec<i64>) {
 
 fn full(s: &mut Search, ctx: MapperRunContext<'_>, share: usize) -> SearchResult<()> {
     s.price(ctx, true);
-    let index = search_index(ctx, s.read.arm);
-    let mut starts = Vec::new();
-    for (i, run) in &s.runs {
-        if run.len() > share.saturating_sub(s.continued) {
-            break;
-        }
-        let k = s.keys[*i].start();
-        // A whole diagonal, even when fully examined, does not certify
-        // the short arm of an independently placed junction.
-        if !run.is_empty() {
-            s.split_pruned |= 1 << *i;
-        }
-        for pos in run.clone() {
-            starts.push(index.projected_at(pos, k)?);
-        }
-        s.continued += run.len();
-        s.keys[*i].status = if run.is_empty() {
-            Status::BrokenZeroHits
-        } else {
-            Status::ExaminedComplete
-        };
-    }
-    s.runs
-        .retain(|(i, _)| s.keys[*i].status == Status::CappedRepeat);
-    collect(s, ctx, starts);
+    // Use the same cursor and split accounting as proof refinement.
+    // A nonempty list is not a pruning event. At the discovery floor
+    // neutral verification keeps every in-contig start for flank ranking.
+    let plan = RepeatPlan::affordable(&s.runs, share.saturating_sub(s.continued));
+    let mut quota = plan.cost;
+    s.consume(ctx, &plan, 24, &mut quota)?;
     s.decision.certificate.certified = false;
-    s.decision.capped = !s.runs.is_empty();
-    s.decision.repeat_count = s.runs.first().map_or(0, |(_, r)| r.len());
     s.decision.rescue.uncertain = s.decision.capped;
     s.decision.rescue.exhausted = s.decision.capped;
     s.update_representative_loss(ctx);
@@ -340,7 +338,7 @@ fn query_mate(
     debug_assert!(s.continued <= share);
     #[cfg(feature = "diagnostics")]
     {
-        s.decision.words[2] += s.continued + charged.min(probes);
+        s.decision.words[2] += charged;
     }
     collect(s, ctx, starts);
     Ok(())
@@ -370,7 +368,14 @@ pub(in super::super) fn coordinate(
         }
     }
     // Freeze both sets before spending either direction's private credit.
-    let [left, right] = [&*a, &*b].map(|q| anchors(q, ctx));
+    let for_mate = |q: &Query, mate: &Query| {
+        if mate.arms.iter().any(active) {
+            anchors(q, ctx)
+        } else {
+            Vec::new()
+        }
+    };
+    let [left, right] = [for_mate(a, b), for_mate(b, a)];
     for (side, first, other) in [(a, true, right), (b, false, left)] {
         for s in &mut side.arms {
             if active(s) {
@@ -509,6 +514,71 @@ mod tests {
                 .unseen
                 .is_some());
         }
+    }
+
+    #[test]
+    fn discovery_and_refinement_share_the_cursor_but_not_the_proof_budget() {
+        use super::super::super::tests::{pair, TEMPLATE};
+        use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
+        use crate::search::{SearchIndex, SearchSpace};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("index");
+        let fasta = dir.path().join("ref.fa");
+        std::fs::write(
+            &fasta,
+            [b">repeat\n".as_slice(), &TEMPLATE.repeat(100), b"\n"].concat(),
+        )
+        .unwrap();
+        crate::reference::prepare_reference(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let indexes = SearchSpace::ALL.map(|s| SearchIndex::open(&root, s, &reference).unwrap());
+        let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+        let ctx = MapperRunContext {
+            reference: &reference,
+            index: &indexes,
+            mode: AnalysisMode::Meth,
+            interpreter,
+        };
+        let batch = pair(TEMPLATE, 75, &[]);
+        let raw = batch.fragment(0).unwrap();
+        let mut job = Job::new(raw, interpreter.interpret_meth(raw));
+        Pipeline::default()
+            .search(std::slice::from_mut(&mut job), ctx)
+            .unwrap();
+        let q = &mut job.parts[0];
+        q.arms.retain(|s| {
+            s.read.arm.orientation == GenomicOrientation::Forward
+                && s.read.arm.chemistry == ChemistryComparison::C2T
+        });
+        let s = &mut q.arms[0];
+        s.price(ctx, true);
+        let first = s.runs[0].1.len();
+        assert!(first > 0 && s.runs.len() > 1);
+        full(s, ctx, first).unwrap();
+        assert_eq!(s.continued, first);
+        assert_eq!(s.split_pruned, 0);
+        assert!(s.decision.capped);
+        assert_eq!(s.candidates.len(), first);
+        assert!(s.candidates.iter().all(|c| c.state == State::Pending));
+        let rest = s.runs.iter().map(|(_, r)| r.len()).sum::<usize>();
+        q.coordinated = true;
+        let mut quota = rest;
+        let mut budget = rest;
+        q.refine(
+            ctx,
+            [q.perfect(); 2],
+            q.perfect(),
+            true,
+            &mut budget,
+            &mut quota,
+        )
+        .unwrap();
+        assert_eq!(budget, 0);
+        let s = &q.arms[0];
+        assert_eq!(s.continued, first + rest);
+        assert!(s.runs.is_empty() && !s.decision.capped);
+        assert_eq!(s.split_pruned, 0);
+        assert_eq!(s.candidates.len(), first);
     }
 
     #[test]
