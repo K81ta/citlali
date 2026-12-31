@@ -548,7 +548,8 @@ fn mask_insertions(record: &FragmentRecord<&[u8]>, source: &mut AlignedSource) {
     {
         return;
     }
-    let mut columns = Vec::new();
+    let count = source.intervals.iter().map(|i| i.length as usize).sum();
+    let mut columns = Vec::with_capacity(count);
     for run in &source.intervals {
         for offset in 0..run.length {
             columns.push(AlignedInterval {

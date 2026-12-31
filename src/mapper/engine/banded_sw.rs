@@ -19,6 +19,14 @@ pub(super) fn competitive(perfect: i32, best: i32) -> bool {
     perfect.saturating_sub(GAP_OPEN) > best.saturating_sub(6)
 }
 const EXTEND: i16 = 2;
+
+// Match reward covers at most one gap base. With M matches, I insertions
+// and D deletions, I + D <= M <= n - I. The band gives D - I <= 2W.
+// Hence 3D <= n + 4W and at most n + D operations can be emitted.
+pub(super) fn max_ops(n: usize) -> usize {
+    const _: () = assert!(MATCH <= EXTEND && EXTEND <= OPEN);
+    n + (n + 4 * W) / 3
+}
 // Local scores never exceed the score of a perfect query. All subtractions
 // are from nonnegative values with at most a byte of penalty.
 const _: () = assert!(MAX_BASES * MATCH as usize <= i16::MAX as usize);
@@ -136,6 +144,7 @@ pub(super) fn alternate_start(
     }
     let projected = (hit.reference.start - first) as isize - hit.read.start as isize;
     let band = Band::new(profile, &window, projected);
+    scratch.reserve_exact((profile.len * WIDTH).saturating_sub(scratch.len()));
     scratch.resize(profile.len * WIDTH, 0);
     // A clipped query starts below row zero. The preceding row must stop
     // traceback even when this buffer still holds a previous alignment.
@@ -319,6 +328,7 @@ impl<'a> Band<'a> {
                 });
             }
         }
+        scratch.reserve_exact((self.profile.len * WIDTH).saturating_sub(scratch.len()));
         scratch.resize(self.profile.len * WIDTH, 0);
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {

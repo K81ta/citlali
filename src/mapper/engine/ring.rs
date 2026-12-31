@@ -468,6 +468,11 @@ impl Ring {
                 }
             }
         }
+        // A retry has at most two reads. Larger batches only need the
+        // additional heaps while searching, never during placement.
+        for slot in self.slots.iter_mut().take(reads.len()).skip(2) {
+            *slot = Slot::default();
+        }
         Ok(())
     }
 }

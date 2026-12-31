@@ -1,6 +1,27 @@
 //! Exact product ranking for both refinement and final capture.
 use super::*;
 
+type Boundary = (u32, u8, bool);
+
+pub(super) fn workspace_bytes(projections: usize) -> usize {
+    let rows = projections + 2 * mate_limit();
+    let sweep = rows * (size_of::<u32>() + 2 * size_of::<Boundary>() + size_of::<u8>())
+        + (rows.div_ceil(64) + 1) * size_of::<u64>();
+    let known = mate_limit() * size_of::<(Group, u64, u64, Raw)>() + projections * size_of::<u32>();
+    let mapped = 2 * (2 * witnesses() + 1) * size_of::<usize>();
+    rows * size_of::<End>()
+        + witnesses().pow(2)
+        + 4 * size_of::<[bool; 2]>()
+        + sweep.max(known).max(mapped + pricing_bytes())
+}
+
+pub(super) fn pricing_bytes() -> usize {
+    let extra = 2 * witnesses() + 1;
+    2 * extra
+        * (size_of::<Hypothesis>() + size_of::<AlignedSource>() + 3 * size_of::<AlignedInterval>())
+        + 4 * (mate_limit() + extra) * size_of::<bool>()
+}
+
 pub(super) struct Pricing {
     pub(super) extra: [Vec<Hypothesis>; 2],
     pub(super) guards_a: Vec<bool>,
@@ -109,7 +130,8 @@ impl Job<'_> {
         let score = |i: usize, j: usize| views[0][i].score + views[1][j].score;
         // A real intersection is considered before either guard is applied.
         // The start-event sweep visits each overlapping pair exactly once.
-        let mut attempts = views.each_ref().map(|row| vec![0usize; row.len()]);
+        debug_assert!(u8::try_from(keep).is_ok());
+        let mut attempts = views.each_ref().map(|row| vec![0u8; row.len()]);
         let mut skipped = None;
         // Price the independent leaders first. The weakest legal disjoint
         // score pays the global opening. An overlap instead needs its
@@ -128,8 +150,8 @@ impl Job<'_> {
             // A shared mismatch or gap can be refunded once. The sum
             // of the two marginal scores is therefore not a safe cutoff.
             let upper = fragment::shared_bound(p, [x.score, y.score]);
-            if attempts[0][i] == keep
-                || attempts[1][j] == keep
+            if usize::from(attempts[0][i]) == keep
+                || usize::from(attempts[1][j]) == keep
                 || ((i, j) != (0, 0) && incumbent.is_some_and(|s| upper <= s - STABLE))
             {
                 skipped = skipped.max(Some(upper));
@@ -168,30 +190,36 @@ impl Job<'_> {
         if leaders_overlap {
             overlap_pair(0, 0);
         }
-        let mut events = Vec::new();
+        let mut events: Vec<Boundary> = Vec::with_capacity(2 * (views[0].len() + views[1].len()));
         for (side, row) in views.iter().enumerate() {
-            for (idx, h) in row.iter().enumerate() {
-                events.push((h.group, h.lo, true, side, idx));
-                events.push((h.group, h.hi, false, side, idx));
+            for idx in 0..row.len() {
+                for start in [true, false] {
+                    events.push((idx as u32, side as u8, start));
+                }
             }
         }
-        events.sort_unstable();
-        let mut open = [BTreeSet::new(), BTreeSet::new()];
-        for (_, _, start, side, id) in events {
+        events.sort_unstable_by_key(|&(idx, side, start)| {
+            let h = views[side as usize][idx as usize];
+            (h.group, if start { h.lo } else { h.hi }, start, side, idx)
+        });
+        let mut open = views.each_ref().map(|row| Active::new(row.len()));
+        for (idx, side, start) in events {
+            let (side, id) = (side as usize, idx as usize);
             let h = views[side][id];
-            let key = (Reverse(h.score), id);
             if !start {
-                open[side].remove(&key);
+                open[side].set(id, false);
                 continue;
             }
+            open[side].set(id, true);
             let mut other = open[1 - side].iter();
-            for &(_, k) in other.by_ref().take(keep) {
+            for k in other.by_ref().take(keep) {
                 let (i, j) = if side == 0 { (id, k) } else { (k, id) };
                 if (i, j) != (0, 0) && !(views[0][i].split && views[1][j].split) {
                     overlap_pair(i, j);
                 }
             }
-            if let Some(&(Reverse(next), _)) = other.next() {
+            if let Some(k) = other.next() {
+                let next = views[1 - side][k].score;
                 let u = if side == 0 {
                     [h.score, next]
                 } else {
@@ -199,20 +227,16 @@ impl Job<'_> {
                 };
                 unresolved = unresolved.max(Some(fragment::shared_bound(p, u)));
             }
-            open[side].insert(key);
         }
-        let split_b: Vec<_> = views[1]
-            .iter()
-            .enumerate()
-            .filter(|(_, h)| h.split)
-            .collect();
+        drop(open);
+        let split_b = views[1].iter().enumerate().filter(|(_, h)| h.split);
         for (i, _) in views[0].iter().enumerate().filter(|(_, h)| h.split) {
-            for &(j, _) in split_b.iter().take(keep) {
+            for (j, _) in split_b.clone().take(keep) {
                 if (i, j) != (0, 0) {
                     overlap_pair(i, j);
                 }
             }
-            if split_b.len() > keep {
+            if split_b.clone().nth(keep).is_some() {
                 unresolved = Some(p[0] + p[1]);
             }
         }
@@ -223,23 +247,24 @@ impl Job<'_> {
             for reverse in [false, true] {
                 let side = usize::from(reverse);
                 let (left, right) = &edges[side];
-                let mut window = BTreeSet::new();
+                let mut window = Active::new(views[1 - side].len());
                 let (mut begin, mut end) = (0, 0);
-                for &(group, e, row) in left {
+                let edge = |i: usize| views[1 - side][right[i] as usize].left();
+                for &row in left {
+                    let row = row as usize;
+                    let (group, e) = views[side][row].right();
                     let top = e.saturating_add(gap);
-                    while end < right.len() && (right[end].0, right[end].1) <= (group, top) {
-                        let k = right[end].2;
-                        window.insert((Reverse(views[1 - side][k].score), k));
+                    while end < right.len() && edge(end) <= (group, top) {
+                        window.set(right[end] as usize, true);
                         end += 1;
                     }
-                    while begin < end && (right[begin].0, right[begin].1) < (group, e) {
-                        let k = right[begin].2;
-                        window.remove(&(Reverse(views[1 - side][k].score), k));
+                    while begin < end && edge(begin) < (group, e) {
+                        window.set(right[begin] as usize, false);
                         begin += 1;
                     }
                     // Two consecutive peeks give the exact row tail even
                     // when its best column is excluded by the winner.
-                    for (rank, &(_, col)) in window.iter().take(keep + 2).enumerate() {
+                    for (rank, col) in window.iter().take(keep + 2).enumerate() {
                         let (i, j) = if reverse { (col, row) } else { (row, col) };
                         let x = views[0][i];
                         let y = views[1][j];
@@ -253,7 +278,7 @@ impl Job<'_> {
                             boundary = boundary.max(Some(base));
                         }
                         if rank == keep
-                            && window.len() > keep + 2
+                            && window.len > keep + 2
                             && (guards.primary != [false; 2] || guards.uncertain != [false; 2])
                         {
                             unresolved = unresolved.max(Some(base));
@@ -305,22 +330,25 @@ impl Job<'_> {
         }
         // Allocate paths only for retained indices and the two exclusion
         // keys. The other endpoints never need aligned intervals.
-        let mut mapped = [BTreeMap::new(), BTreeMap::new()];
+        drop(edges);
+        drop(attempts);
+        let mut mapped = [Vec::with_capacity(keep + 1), Vec::with_capacity(keep + 1)];
         // Materialization belongs to this pricing pass. A restart must
         // not consume traceback slots for these reconstructible copies.
         let choices = [a, b];
-        let mut extra = [Vec::new(), Vec::new()];
+        let mut extra = [Vec::with_capacity(keep + 1), Vec::with_capacity(keep + 1)];
         let mut assign = |side: usize, id: usize| {
-            *mapped[side].entry(id).or_insert_with(|| {
-                let h = views[side][id];
-                let c = &choices[side];
-                if let Some(index) = h.index {
-                    return index;
-                }
-                let hit = h.build(&self.parts[side], reference);
-                extra[side].push(hit);
-                c.hits.len() + extra[side].len() - 1
-            })
+            let h = views[side][id];
+            let c = &choices[side];
+            if (h.index as usize) < c.hits.len() {
+                return h.index as usize;
+            }
+            if let Some(k) = mapped[side].iter().position(|&i| i == id) {
+                return c.hits.len() + k;
+            }
+            mapped[side].push(id);
+            extra[side].push(h.build(c, &self.parts[side], reference));
+            c.hits.len() + extra[side].len() - 1
         };
         for (_, i, j, _) in pairs.iter_mut() {
             *i = assign(0, *i);
@@ -362,9 +390,47 @@ impl Job<'_> {
     }
 }
 
-use std::collections::{BTreeMap, BTreeSet};
 type Group = (u64, GenomicOrientation, u8);
-type Event = (Group, u64, usize);
+// Rows are sorted by decreasing score. Iterating live row indices in
+// ascending order is exactly the (Reverse(score), index) sweep order.
+struct Active {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl Active {
+    fn new(n: usize) -> Self {
+        Self {
+            words: vec![0; n.div_ceil(64)],
+            len: 0,
+        }
+    }
+    fn set(&mut self, id: usize, active: bool) {
+        let bit = 1 << (id % 64);
+        let word = &mut self.words[id / 64];
+        if active {
+            *word |= bit;
+            self.len += 1;
+        } else {
+            *word &= !bit;
+            self.len -= 1;
+        }
+    }
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        let words = if self.len == 0 { &[][..] } else { &self.words };
+        words.iter().enumerate().flat_map(|(i, &word)| {
+            let mut bits = word;
+            std::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
+                }
+                let next = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                Some(i * 64 + next)
+            })
+        })
+    }
+}
 
 #[derive(Clone, Copy)]
 struct End {
@@ -374,8 +440,8 @@ struct End {
     score: i32,
     inner: bool,
     split: bool,
-    index: Option<usize>,
-    projection: Option<Projection>,
+    // Index in hits followed by projections. Also the stable tie break.
+    index: u32,
 }
 enum Resolved<'a> {
     Cached(&'a Hypothesis),
@@ -390,8 +456,14 @@ impl AsRef<Hypothesis> for Resolved<'_> {
     }
 }
 impl End {
-    fn build(self, q: &Query, reference: &CanonicalReference) -> Hypothesis {
-        let p = self.projection.unwrap();
+    fn left(self) -> (Group, u64) {
+        (self.group, self.lo)
+    }
+    fn right(self) -> (Group, u64) {
+        (self.group, self.hi)
+    }
+    fn build(self, c: &Choices, q: &Query, reference: &CanonicalReference) -> Hypothesis {
+        let p = c.projections[self.index as usize - c.hits.len()];
         let s = p.source(q, reference).unwrap();
         Hypothesis::new(self.score, vec![s])
     }
@@ -401,16 +473,16 @@ impl End {
         q: &Query,
         reference: &CanonicalReference,
     ) -> Resolved<'a> {
-        match self.index {
-            Some(i) => Resolved::Cached(&c.hits[i]),
-            None => Resolved::New(self.build(q, reference)),
+        match c.hits.get(self.index as usize) {
+            Some(h) => Resolved::Cached(h),
+            None => Resolved::New(self.build(c, q, reference)),
         }
     }
 }
 
 fn ends(c: &Choices, q: &Query, role: ReadRole, reference: &CanonicalReference) -> Vec<End> {
     let mut row = Vec::with_capacity(c.hits.len() + c.projections.len());
-    let mut known = BTreeSet::new();
+    let mut known = Vec::with_capacity(c.hits.len());
     for (index, h) in c.hits.iter().enumerate() {
         let s = if role == ReadRole::R1 {
             h.sources.last().unwrap()
@@ -421,7 +493,7 @@ fn ends(c: &Choices, q: &Query, role: ReadRole, reference: &CanonicalReference) 
         let lo = s.intervals[0].reference_start;
         let hi = s.intervals.last().unwrap().reference_end();
         if h.sources.len() == 1 && s.intervals.len() == 1 && s.intervals[0].is_match() {
-            known.insert((group, lo, hi, s.intervals[0].read_start));
+            known.push((group, lo, hi, s.intervals[0].read_start));
         }
         row.push(End {
             group,
@@ -430,11 +502,24 @@ fn ends(c: &Choices, q: &Query, role: ReadRole, reference: &CanonicalReference) 
             score: h.score,
             inner: inner_clip(h, q, role),
             split: h.sources.len() > 1,
-            index: Some(index),
-            projection: None,
+            index: index as u32,
         });
     }
-    for &p in &c.projections {
+    known.sort_unstable();
+    // For separate reads the raw offset fixes the left trim and length
+    // fixes the right trim. Keep the first projection of each identity,
+    // even when a different score separated duplicates in the ranking.
+    let key = |i: u32| {
+        let p = c.projections[i as usize];
+        (p.start, p.arm.orientation, p.arm.chemistry as u8, p.trim)
+    };
+    let count = u32::try_from(c.projections.len()).expect("bounded projection count");
+    let mut indices: Vec<_> = (0..count).collect();
+    indices.sort_unstable_by_key(|&i| (key(i), i));
+    indices.dedup_by_key(|i| key(*i));
+    for i in indices {
+        let i = i as usize;
+        let p = c.projections[i];
         let left = usize::from(p.trim.max(0) as u8);
         let right = usize::from((-p.trim).max(0) as u8);
         let start = p.start as u64 + left as u64;
@@ -449,7 +534,7 @@ fn ends(c: &Choices, q: &Query, role: ReadRole, reference: &CanonicalReference) 
         } else {
             q.raw.len() - 1 - left
         }];
-        if !known.insert((group, lo, hi, raw)) {
+        if known.binary_search(&(group, lo, hi, raw)).is_ok() {
             continue;
         }
         let inner = len >= 24
@@ -465,11 +550,10 @@ fn ends(c: &Choices, q: &Query, role: ReadRole, reference: &CanonicalReference) 
             score: i32::from(p.score),
             inner,
             split: false,
-            index: None,
-            projection: Some(p),
+            index: u32::try_from(c.hits.len() + i).expect("bounded projection index"),
         });
     }
-    row.sort_by_key(|h| {
+    row.sort_unstable_by_key(|h| {
         let contig = &reference.contigs()[h.group.0 as usize];
         (
             Reverse(h.score),
@@ -480,21 +564,28 @@ fn ends(c: &Choices, q: &Query, role: ReadRole, reference: &CanonicalReference) 
             &contig.name,
             contig.base_length,
             h.hi,
+            h.index,
         )
     });
     row
 }
 
-type Edges = (Vec<Event>, Vec<Event>);
+type Edges = (Vec<u32>, Vec<u32>);
 fn ordered_edges(views: &[Vec<End>; 2], side: usize) -> Edges {
     let events = |m: usize| {
-        let mut v = views[m]
-            .iter()
-            .enumerate()
-            .filter(|(_, h)| usize::from(h.group.1 == GenomicOrientation::Reverse) == side)
-            .map(|(i, h)| (h.group, if m == side { h.hi } else { h.lo }, i))
-            .collect::<Vec<_>>();
-        v.sort_unstable();
+        let selected = || {
+            views[m]
+                .iter()
+                .enumerate()
+                .filter(|(_, h)| usize::from(h.group.1 == GenomicOrientation::Reverse) == side)
+                .map(|(i, _)| i as u32)
+        };
+        let mut v = Vec::with_capacity(selected().count());
+        v.extend(selected());
+        v.sort_unstable_by_key(|&i| {
+            let h = views[m][i as usize];
+            (if m == side { h.right() } else { h.left() }, i)
+        });
         v
     };
     (events(side), events(1 - side))
@@ -515,24 +606,25 @@ impl Guards {
     ) -> Self {
         let mut count = 0u128;
         for (side, (left, right)) in edges.iter().enumerate() {
-            let leaders = |m: usize, list: &[Event]| {
-                list.iter()
-                    .copied()
-                    .filter(|&(_, _, i)| v[m][i].score == v[m][0].score)
-                    .collect::<Vec<_>>()
-            };
-            let left = leaders(side, left);
-            let right = leaders(1 - side, right);
-            let (mut lo, mut hi) = (0, 0);
-            for (g, e, _) in left {
-                while lo < right.len() && (right[lo].0, right[lo].1) < (g, e) {
-                    lo += 1;
+            let leaders = |m: usize, i: u32| v[m][i as usize].score == v[m][0].score;
+            let mut lo = right
+                .iter()
+                .copied()
+                .filter(|&i| leaders(1 - side, i))
+                .map(|i| v[1 - side][i as usize].left())
+                .peekable();
+            let mut hi = lo.clone();
+            let mut before = 0;
+            let mut through = 0;
+            for &i in left.iter().filter(|&&i| leaders(side, i)) {
+                let (g, e) = v[side][i as usize].right();
+                while lo.next_if(|&x| x < (g, e)).is_some() {
+                    before += 1;
                 }
-                hi = hi.max(lo);
-                while hi < right.len() && (right[hi].0, right[hi].1) <= (g, e.saturating_add(gap)) {
-                    hi += 1;
+                while hi.next_if(|&x| x <= (g, e.saturating_add(gap))).is_some() {
+                    through += 1;
                 }
-                count += (hi - lo) as u128;
+                count += through - before;
             }
         }
         let leaders = v
@@ -647,8 +739,58 @@ mod tests {
             score: 80,
             inner,
             split: false,
-            index: None,
-            projection: None,
+            index: 0,
+        }
+    }
+
+    #[test]
+    fn active_rows_follow_score_order_across_words() {
+        let mut rows = Active::new(133);
+        for id in [132, 63, 64, 0, 1, 127, 65] {
+            rows.set(id, true);
+        }
+        for id in [64, 0, 127] {
+            rows.set(id, false);
+        }
+        assert_eq!(rows.len, 4);
+        assert_eq!(rows.iter().collect::<Vec<_>>(), [1, 63, 65, 132]);
+    }
+
+    #[test]
+    fn a_cached_match_wins_its_identity_and_precedes_tied_projections() {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("ref.fa");
+        let root = dir.path().join("ref");
+        std::fs::write(&fasta, [b">ref\n".as_slice(), TEMPLATE, b"\n"].concat()).unwrap();
+        crate::reference::prepare_reference(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+        let batch = pair(TEMPLATE, 75, &[]);
+        let raw = batch.fragment(0).unwrap();
+        let job = Job::new(raw, interpreter.interpret_meth(raw));
+        for (q, role) in job.parts.iter().zip(ReadRole::ALL) {
+            // All three projections cover the same reference interval.
+            // Trimming opposite ends leaves different raw observations.
+            let cached = Projection::new(148, ARM, 3, -3);
+            let other = Projection::new(144, ARM, 0, 3);
+            let duplicate = Projection::new(140, ARM, 0, 3);
+            let c = Choices {
+                hits: vec![Hypothesis::new(
+                    144,
+                    vec![cached.source(q, &reference).unwrap()],
+                )],
+                projections: vec![cached, other, duplicate],
+                ..Default::default()
+            };
+            let row = ends(&c, q, role, &reference);
+            assert_eq!(
+                row.iter().map(|h| (h.index, h.score)).collect::<Vec<_>>(),
+                [(0, 144), (2, 144)]
+            );
+            assert_eq!(
+                row[1].build(&c, q, &reference).sources[0],
+                other.source(q, &reference).unwrap()
+            );
         }
     }
 

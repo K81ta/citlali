@@ -3,7 +3,7 @@
 //! order, even when the two arms switch genomic strand.
 use super::corridor::Hit;
 use super::verify::{Evidence, Prepared};
-use super::{Arm, ChemistryComparison, GenomicOrientation, MAX_BASES};
+use super::{Arm, ChemistryComparison, GenomicOrientation};
 use crate::fragment_record::{AlignedOp, AnalysisMode};
 
 use crate::reference::CanonicalReference;
@@ -170,7 +170,7 @@ fn orient(arm: Arm, len: usize, range: Range<usize>) -> Range<usize> {
 
 struct Profile {
     span: Range<usize>,
-    score: [i32; MAX_BASES + 1],
+    score: Box<[i32]>,
     max_prefix: Option<i32>,
     max_suffix: Option<i32>,
 }
@@ -179,7 +179,7 @@ impl Profile {
     fn new(d: &Diagonal<'_>, mode: AnalysisMode, reference: &CanonicalReference) -> Self {
         let mut p = Self {
             span: d.query.bases().len()..0,
-            score: [0; MAX_BASES + 1],
+            score: vec![0; d.query.bases().len() + 1].into_boxed_slice(),
             max_prefix: None,
             max_suffix: None,
         };
@@ -330,19 +330,23 @@ fn split_possible(end: usize, penalty: i32, top: i32) -> bool {
     2 * end as i32 - penalty >= top.saturating_sub(MARGIN)
 }
 
-fn limit() -> usize {
+pub(super) fn limit() -> usize {
     crate::mapper::policy::scaled(256, 4)
 }
 
+pub(super) fn resolution_bytes(length: usize) -> usize {
+    // A split partitions the read, a cloned affine trace holds exactly
+    // its own operation count. Only one of those shapes is present.
+    size_of::<Resolution>()
+        + (3 * size_of::<(Arm, Hit)>() + length * size_of::<AlignedOp>()).max(
+            size_of::<(Arm, Hit)>() + super::banded_sw::max_ops(length) * size_of::<AlignedOp>(),
+        )
+}
+
 pub(super) fn workspace_bytes(diagonals: usize, length: usize) -> usize {
-    // A split partitions one query into at most three disjoint pieces.
-    // A single affine trace has at most two operations per cycle plus
-    // the band width. Its clone holds exactly the operation count.
-    diagonals * size_of::<Profile>()
-        + limit()
-            * (2 * size_of::<Resolution>()
-                + 3 * size_of::<(Arm, Hit)>()
-                + (2 * length + 2 * super::banded_sw::W) * size_of::<AlignedOp>())
+    diagonals * (size_of::<Profile>() + (length + 1) * size_of::<i32>())
+        + limit() * resolution_bytes(length)
+        + limit() / 2 * size_of::<Resolution>()
 }
 
 pub(crate) fn resolve(
