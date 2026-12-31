@@ -124,11 +124,14 @@ impl Pipeline {
             let incumbent = best.max(consensus.unwrap_or(i32::MIN));
             // Preserve independent contenders even when consensus already
             // wins. They can still change which rescue windows are visited.
-            let skip = |own: &mut Choices, score: i32| {
+            let lead = own.hits.first().map(|h| h.score - MARGIN);
+            // Replay alone comes from compact_traces in independent rank
+            // order. Check that its witness prefix still dominates before
+            // skipping further ties, or they could fill the entire arena.
+            let replay_limit = lead.max(own.hits.get(witnesses() - 1).map(|h| h.score));
+            let skip = |own: &mut Choices, score: i32, limit: Option<i32>| {
                 let upper = score + p[1];
-                if upper <= incumbent - MARGIN
-                    && own.hits.first().is_some_and(|h| score <= h.score - MARGIN)
-                {
+                if upper <= incumbent - MARGIN && Some(score) <= limit {
                     own.trace_bound = own.trace_bound.max(Some(upper));
                     return true;
                 }
@@ -137,7 +140,7 @@ impl Pipeline {
             let mut batch = Choices::default();
             let admit = |own: &mut Choices, batch: &mut Choices| {
                 for hit in batch.hits.drain(..) {
-                    if own.hits.len() < 2 * witnesses() || !skip(own, hit.score) {
+                    if own.hits.len() < 2 * witnesses() || !skip(own, hit.score, lead) {
                         own.store(hit, mate_limit(), true);
                     }
                 }
@@ -146,7 +149,7 @@ impl Pipeline {
             };
             for (r, flipped) in std::mem::take(&mut own.pending) {
                 let score = r.score.max(flipped.unwrap_or(i32::MIN));
-                if skip(own, score) {
+                if skip(own, score, lead) {
                     continue;
                 }
                 Self::offer_resolution(q, ctx.reference, r, flipped, &mut batch);
@@ -155,7 +158,7 @@ impl Pipeline {
                 changed = true;
             }
             for d in std::mem::take(&mut own.replay) {
-                if skip(own, d.upper) {
+                if skip(own, d.upper, replay_limit) {
                     continue;
                 }
                 let read = &q.arms[d.origin.idx].read;
@@ -485,7 +488,7 @@ mod tests {
                 142,
                 vec![q.source(ctx.reference, arm, 85, 0..75, &[]).unwrap()],
             );
-            found[0].replay.push(Deferred {
+            let rival = Deferred {
                 origin: AffineOrigin {
                     idx,
                     start: 0,
@@ -493,12 +496,33 @@ mod tests {
                     high: true,
                 },
                 upper: 142,
-            });
+            };
+            found[0].replay.push(rival);
             assert!(pipe
                 .close_affine(&job, &mut found, ctx, 10, None, Some(300))
                 .is_none());
             assert_eq!(found[0].runner_score(), Some(142));
             assert!(!found[0].clear_lead());
+
+            // Once a full prefix already attests the tie, additional
+            // equally weak copies cannot change either decision.
+            for start in 1..=witnesses() {
+                found[0].offer(
+                    142,
+                    vec![q
+                        .source(ctx.reference, arm, start as u64, 0..75, &[])
+                        .unwrap()],
+                );
+            }
+            found[0]
+                .hits
+                .sort_by(|a, b| emit::compare(ctx.reference, a, b));
+            found[0].replay.push(rival);
+            assert_eq!(
+                pipe.close_affine(&job, &mut found, ctx, 10, None, Some(300)),
+                Some([Some(292); 2])
+            );
+            assert!(!found[0].blocked);
         });
     }
 
