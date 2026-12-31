@@ -17,6 +17,28 @@ pub(super) struct Trial {
     potential: i32,
 }
 
+impl Trial {
+    fn diagonal<'a>(
+        self,
+        job: &'a Job<'_>,
+        ctx: MapperRunContext<'_>,
+        a: seeds::Anchor,
+    ) -> Diagonal<'a> {
+        let query = &job.parts[a.part].arms[self.read];
+        let c = &ctx.reference.contigs()[a.contig];
+        Diagonal {
+            query,
+            projected_start: a.start,
+            evidence: query.partial(
+                ctx.reference,
+                a.start,
+                c.base_offset..c.base_offset + c.base_length,
+            ),
+            local: false,
+        }
+    }
+}
+
 impl Query {
     fn project(
         &self,
@@ -260,7 +282,7 @@ impl Job<'_> {
                 }
             }
         }
-        self.consider_splits(ctx, &mut partners, |i| {
+        self.consider_splits(ctx, gap, &mut partners, |i| {
             (anchors[trials[i].anchor], potential(i) as u32)
         });
         let full = spans.iter().map(Query::perfect).sum::<i32>().max(
@@ -338,10 +360,24 @@ impl Job<'_> {
         }
         // The index in work already expresses the complete tie-break.
         // Rank the flanks without rebuilding the genomic order on each pass.
-        let mut order = (0..work.len()).collect::<Vec<_>>();
+        let mut order: Vec<_> = work
+            .iter()
+            .enumerate()
+            .map(|(rank, &(i, _, _))| {
+                let t = trials[i];
+                let d = t.diagonal(self, ctx, anchors[t.anchor]);
+                (rank, residual::flank_scores(&d, ctx.mode, ctx.reference))
+            })
+            .collect();
         for side in [0, 1] {
-            order.sort_unstable_by_key(|&rank| (trials[work[rank].0].flank[side], rank));
-            for &rank in &order {
+            order.sort_unstable_by_key(|&(rank, scores)| {
+                (
+                    Reverse(scores[side]),
+                    trials[work[rank].0].flank[side],
+                    rank,
+                )
+            });
+            for &(rank, _) in &order {
                 admit(&mut selected, work[rank].0, bands() * (3 + side) / 4);
             }
         }
@@ -393,18 +429,7 @@ impl Pipeline {
                     found[m].offer_path(ctx, job.evidence(m), score, vec![source]);
                 }
             }
-            let c = &ctx.reference.contigs()[a.contig];
-            let ev = query.partial(
-                ctx.reference,
-                a.start,
-                c.base_offset..c.base_offset + c.base_length,
-            );
-            finalists[m].push(Diagonal {
-                query,
-                projected_start: a.start,
-                evidence: ev,
-                local: false,
-            });
+            finalists[m].push(t.diagonal(job, ctx, a));
         }
         for (m, q) in job.parts.iter().enumerate() {
             Self::resolve_into(q, ctx, job.evidence(m), &finalists[m], &mut found[m]);

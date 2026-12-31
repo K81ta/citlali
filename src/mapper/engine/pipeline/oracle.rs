@@ -223,7 +223,7 @@ fn disjoint_representatives_match_an_exhaustive_fragment_product() {
     let job = Job::new(raw, interpreter.interpret(raw));
     let evidence = FragmentEvidenceView::new(raw, &job.interpretation);
     let gap = 10;
-    let fee = residual::global_split(ctx.mode, reference.base_count());
+    let fee = residual::separated_cost(reference.base_count(), gap);
     for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
         let arm = Arm {
             orientation,

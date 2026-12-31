@@ -19,13 +19,15 @@ impl Pipeline {
         let paired = mates == 2;
         let arms = if mode == AnalysisMode::Meth { 4 } else { 2 };
         let n = bases.min(MAX_BASES);
-        // At most one key in four consecutive positions, and a second
-        // representation of a physical overlap may contribute its own keys.
+        // The centered syncmer spaces starts at least four bases apart.
+        // The two ends together span at most bases, as does each joint view.
         let spans = if paired { 3 } else { 1 };
         let keys = (bases / 4 + mates) * arms * spans;
+        let converted = mode != AnalysisMode::Dna;
+        let alternate = usize::from(paired && converted);
         let slot = size_of::<Job>()
             + spans.next_power_of_two() * size_of::<Query>()
-            + spans * 4 * size_of::<Prepared>()
+            + (spans + alternate) * 4 * size_of::<Prepared>()
             + bases * (size_of::<Raw>() + 2) * mates
             + keys.max(4).next_power_of_two() * size_of::<Seed>()
             + if paired {
@@ -37,24 +39,31 @@ impl Pipeline {
         let conversions = arms / 2;
         let anchors = seeds::capacity();
         let sampled = seeds::samples().min((base_count as usize).saturating_mul(arms * spans));
-        let scratch = (seeds::postings() + 2 * seeds::capacity() + sampled)
-            .max((seeds::postings() + 2 * seeds::capacity()).next_power_of_two());
+        let ordinary = seeds::postings() + 2 * anchors;
+        let extra = seeds::whole_limit(mode);
+        let scratch = (ordinary + extra + sampled).max(ordinary.next_power_of_two());
+        // The posting join groups indices by orientation and part. Each
+        // vector grows geometrically, including for arbitrarily long tiles.
+        let groups = (2 * keys + 4 * spans * 2) * size_of::<usize>();
         // A proposal and its partner live together only during selection.
         // Keep room for the window deque or the rank order and seen mask.
         let discovery = scratch
             * (size_of::<Anchor>() + size_of::<Partner>() + 2 * size_of::<usize>())
-            + 2 * anchors * conversions * size_of::<[usize; 4]>()
+            + groups
             + 2 * bases;
         let bands = align::bands();
         let trace = bands
             * (2 * Corridor::trace_bytes(n)
                 + size_of::<Hit>()
                 + size_of::<super::super::verify::Evidence>());
+        // schedule retains work, flank order and eligibility together.
         let plans = anchors
             * (size_of::<align::Trial>()
-                + size_of::<Anchor>()
                 + size_of::<Partner>()
-                + 4 * size_of::<usize>());
+                + size_of::<(usize, i32, i32)>()
+                + size_of::<(usize, [i32; 2])>()
+                + size_of::<bool>())
+            + bands * size_of::<usize>();
         let regular = size_of::<Hypothesis>() * 2
             + size_of::<AlignedSource>()
             + 3 * size_of::<AlignedInterval>();
@@ -76,7 +85,11 @@ impl Pipeline {
         } else {
             0
         };
+        // The selected anchors from every conversion stay live through
+        // assembly. Allow geometric growth of the shared vector.
+        let selected = 2 * anchors * conversions * size_of::<Anchor>();
         let work = conversions * retained
+            + selected
             + growth
             + discovery.max(resolve).max(reporting)
             + diagnostics(bases, anchors * conversions);

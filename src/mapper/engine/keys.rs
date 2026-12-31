@@ -7,7 +7,6 @@ use crate::search::meth::{for_each_key, symbol};
 pub(super) struct Key {
     pub(super) permuted: u64,
     pub(super) start: usize,
-    #[cfg(any(test, feature = "diagnostics"))]
     pub(super) end: usize,
     pub(super) quality: u8,
 }
@@ -27,7 +26,6 @@ impl Keys {
             let end = k.dependency_end();
             self.0.push(Key {
                 start: k.start,
-                #[cfg(any(test, feature = "diagnostics"))]
                 end,
                 permuted: k.permuted,
                 quality: *weights[k.start..end].iter().min().unwrap(),

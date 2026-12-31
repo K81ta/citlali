@@ -72,6 +72,7 @@ struct Query {
     phred: Vec<u8>,
     raw: Vec<Raw>,
     arms: Vec<Prepared>,
+    alternates: Vec<Prepared>,
     joint: Option<fragment::Joint>,
     #[cfg(feature = "diagnostics")]
     injected: Vec<trace::TruthAnchor>,

@@ -83,7 +83,7 @@ citlali export results/example/mapping.citlali-fragments -r refs/example \
   --emit coverage,merged-coverage -o results/recount
 ```
 
-The mapped count stays at 7,996. CpG calls fall from 8,553 to 8,270, of which 5,761 are methylated. The fraction rises to 69.7% because the excluded observations were predominantly unmethylated. Inspect how many calls you lose when choosing an exclusion. The goal is to remove a documented artifact, regardless of which way the percentage moves.
+The mapped count stays at 7,935. CpG calls fall from 8,553 to 8,270, of which 5,761 are methylated. The fraction rises to 69.7% because the excluded observations were predominantly unmethylated. Inspect how many calls you lose when choosing an exclusion. The goal is to remove a documented artifact, regardless of which way the percentage moves.
 
 ### Decide what to keep
 

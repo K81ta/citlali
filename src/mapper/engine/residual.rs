@@ -28,10 +28,27 @@ pub(crate) struct Diagonal<'a> {
     pub(crate) local: bool,
 }
 
+const LN_TWO: u64 = 2_977_044_472;
+// The same minimum evidence for a second origin applies on either side
+// of a sequenced junction and across an unobserved interval (Q32 nats).
+const MIN_ORIGIN_COST: u64 = 12 << 32;
+
+/// Given the first arm and conversion, an inward mate can start at up
+/// to gap + 1 distances. A separate source has both orientations across
+/// the reference. Charge their log ratio without a breakpoint penalty
+/// inside the unobserved interval. A small reference cannot on its own
+/// justify breaking a molecule. Round up to whole bits, then half-nats.
+pub(super) fn separated_cost(bases: u64, gap: u64) -> i32 {
+    let bases = bases.max(1);
+    let inward = gap.saturating_add(1).min(bases);
+    let choices = bases.saturating_mul(2).div_ceil(inward);
+    let bits = u64::from(u64::BITS - (choices - 1).leading_zeros());
+    (bits * LN_TWO).max(MIN_ORIGIN_COST).div_ceil(1 << 31) as i32
+}
+
 /// Charge the reference search, gap opening and junction in Q32 nats,
 /// rounding once into the engine's two units per match.
 pub(super) fn global_split(mode: AnalysisMode, bases: u64) -> i32 {
-    const LN_TWO: u64 = 2_977_044_472;
     let strands = if mode == AnalysisMode::Meth { 2 } else { 1 };
     let bits = u64::from(u64::BITS - bases.saturating_sub(1).leading_zeros()) + strands;
     let junction = if mode == AnalysisMode::Dna {
@@ -39,7 +56,7 @@ pub(super) fn global_split(mode: AnalysisMode, bases: u64) -> i32 {
     } else {
         LN_TWO
     };
-    ((bits * LN_TWO + (7 << 32)).max(12 << 32) + junction).div_ceil(1 << 31) as i32
+    ((bits * LN_TWO + (7 << 32)).max(MIN_ORIGIN_COST) + junction).div_ceil(1 << 31) as i32
 }
 
 fn bit(mask: &[u64], i: usize) -> bool {
@@ -122,54 +139,79 @@ struct Profile {
     max_suffix: Option<i32>,
 }
 
+/// Score the two possible sides of an observed junction in physical order.
+/// Scheduling needs only the maxima. The final split decision also retains
+/// the cumulative scores to compare compatible breakpoint positions.
+fn profile(
+    d: &Diagonal<'_>,
+    mode: AnalysisMode,
+    reference: &CanonicalReference,
+    score: &mut [i32],
+) -> (Range<usize>, Option<i32>, Option<i32>) {
+    let mut span = d.query.bases().len()..0;
+    let (mut max_prefix, mut max_suffix) = (None, None);
+    let len = d.query.bases().len();
+    let mut evidence = d.evidence;
+    if mode == AnalysisMode::Meth {
+        neutralize(d.query, d.projected_start, &mut evidence, reference);
+    }
+    for j in 0..len {
+        let i = orient(d.query.arm, len, j..j + 1).start;
+        if !bit(&d.evidence.outside, i) {
+            span.start = span.start.min(j);
+            span.end = j + 1;
+        }
+        let mismatch = bit(&evidence.mismatches, i);
+        score[j + 1] = score[j] + 2
+            - if mismatch {
+                i32::from(d.query.penalties()[i])
+            } else {
+                0
+            };
+    }
+    // Each breakpoint requires at least MIN_ARM bases and
+    // points on each side. Maximize independently, ignoring i <= j
+    // when checking each side for sufficient support.
+    if len >= 2 * MIN_ARM {
+        let last = len - MIN_ARM;
+        if span.start == 0 && span.end >= MIN_ARM {
+            max_prefix = score[MIN_ARM..=last.min(span.end)]
+                .iter()
+                .copied()
+                .max()
+                .filter(|&v| v >= MIN_ARM as i32);
+        }
+        if span.end == len && span.start <= last {
+            max_suffix = score[MIN_ARM.max(span.start)..=last]
+                .iter()
+                .min()
+                .map(|v| score[len] - v)
+                .filter(|&v| v >= MIN_ARM as i32);
+        }
+    }
+    (span, max_prefix, max_suffix)
+}
+
+pub(super) fn flank_scores(
+    d: &Diagonal<'_>,
+    mode: AnalysisMode,
+    reference: &CanonicalReference,
+) -> [i32; 2] {
+    let mut score = [0; super::MAX_BASES + 1];
+    let (_, left, right) = profile(d, mode, reference, &mut score);
+    [left.unwrap_or_default(), right.unwrap_or_default()]
+}
+
 impl Profile {
     fn new(d: &Diagonal<'_>, mode: AnalysisMode, reference: &CanonicalReference) -> Self {
-        let mut p = Self {
-            span: d.query.bases().len()..0,
-            score: vec![0; d.query.bases().len() + 1].into_boxed_slice(),
-            max_prefix: None,
-            max_suffix: None,
-        };
-        let len = d.query.bases().len();
-        let mut evidence = d.evidence;
-        if mode == AnalysisMode::Meth {
-            neutralize(d.query, d.projected_start, &mut evidence, reference);
+        let mut score = vec![0; d.query.bases().len() + 1].into_boxed_slice();
+        let (span, max_prefix, max_suffix) = profile(d, mode, reference, &mut score);
+        Self {
+            span,
+            score,
+            max_prefix,
+            max_suffix,
         }
-        for j in 0..len {
-            let i = orient(d.query.arm, len, j..j + 1).start;
-            if !bit(&d.evidence.outside, i) {
-                p.span.start = p.span.start.min(j);
-                p.span.end = j + 1;
-            }
-            let mismatch = bit(&evidence.mismatches, i);
-            p.score[j + 1] = p.score[j] + 2
-                - if mismatch {
-                    i32::from(d.query.penalties()[i])
-                } else {
-                    0
-                };
-        }
-        // Each breakpoint requires at least MIN_ARM bases and
-        // points on each side. Maximize independently, ignoring i <= j
-        // when checking each side for sufficient support.
-        if len >= 2 * MIN_ARM {
-            let last = len - MIN_ARM;
-            if p.span.start == 0 && p.span.end >= MIN_ARM {
-                p.max_prefix = p.score[MIN_ARM..=last.min(p.span.end)]
-                    .iter()
-                    .copied()
-                    .max()
-                    .filter(|&v| v >= MIN_ARM as i32);
-            }
-            if p.span.end == len && p.span.start <= last {
-                p.max_suffix = p.score[MIN_ARM.max(p.span.start)..=last]
-                    .iter()
-                    .min()
-                    .map(|v| p.score[len] - v)
-                    .filter(|&v| v >= MIN_ARM as i32);
-            }
-        }
-        p
     }
 
     fn valid(&self, r: Range<usize>) -> bool {
@@ -798,6 +840,16 @@ mod tests {
         );
         assert_eq!(result.pieces[0].1.read, 0..29);
         assert_eq!(result.pieces[1].1.read, 34..64);
+    }
+
+    #[test]
+    fn unobserved_intervals_charge_relative_search_with_a_common_origin_floor() {
+        assert_eq!(separated_cost(1, 0), 24);
+        assert_eq!(separated_cost(1 << 17, 1), 24);
+        assert_eq!(separated_cost((1 << 17) + 1, 1), 25);
+        assert_eq!(separated_cost(3_100_000_000, 1000), 32);
+        assert_eq!(separated_cost(3_100_000_000, 0), 46);
+        assert_eq!(separated_cost(3_100_000_000, u64::MAX), 24);
     }
 
     #[test]

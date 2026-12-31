@@ -182,7 +182,9 @@ fn a_change_of_source_preserves_conversion_in_fragment_order() {
         mode: AnalysisMode::Meth,
         interpreter,
     };
-    let perfect = 300 - residual::global_split(ctx.mode, reference.base_count());
+    // A change of origin across an unobserved interval costs the common
+    // minimum on this small reference, without a within-read junction.
+    let perfect = 300 - 24;
     for mixed in [false, true] {
         let template = TEMPLATE
             .iter()

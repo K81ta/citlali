@@ -56,7 +56,15 @@ fn tutorial_commands_give_the_documented_numbers() {
     let report: Value =
         serde_json::from_slice(&fs::read(results.join("citlali.json")).unwrap()).unwrap();
     let mapping = &report["mapping_summary"];
-    assert_eq!(mapping["mapped"], 7_996);
+    assert_eq!(mapping["mapped"], 7_935);
+    assert_eq!(mapping["unmapped"], 65);
+    let molecules = &report["execution_summary"]["molecule_summary"];
+    assert_eq!(molecules["eligible_fragments"], mapping["mapped"]);
+    assert_eq!(molecules["duplicates"], 1_139);
+    assert_eq!(molecules["groups"], 6_796);
+    let cg = &report["execution_summary"]["per_contig"]["contigs"][0]["context_calls"]["cg"];
+    assert_eq!(cg["methylated"], 5_808);
+    assert_eq!(cg["unmethylated"], 2_745);
     assert_eq!(mapping["adapter_selection"]["kit"], "truseq");
     assert_eq!(mapping["adapter_selection"]["sampled_fragments"], 8_000);
     assert_eq!(mapping["adapter_candidates"].as_array().unwrap().len(), 2);

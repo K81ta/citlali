@@ -19,6 +19,19 @@ pub(super) fn samples() -> usize {
     scaled(8192, 4)
 }
 
+// Keep exact projections independent of either near-match class.
+// Per conversion there are two arms and at most four views (both
+// separate ends, the overlap and its alternate), each with two halves.
+const CLASSES: usize = 3;
+const COPIES: usize = 8;
+pub(super) fn whole_limit(mode: AnalysisMode) -> usize {
+    if mode == AnalysisMode::Dna {
+        0
+    } else {
+        2 * 4 * 2 * CLASSES * COPIES
+    }
+}
+
 pub(super) struct Seed {
     part: usize,
     arm: Arm,
@@ -26,7 +39,7 @@ pub(super) struct Seed {
     weight: u32,
     run: TagRun,
     loaded: bool,
-    #[cfg(feature = "diagnostics")]
+    views: [bool; 2],
     end: usize,
 }
 
@@ -40,6 +53,43 @@ impl Seed {
             Reverse(self.weight),
             self.run.read_offset,
         )
+    }
+
+    // Only the bounded set of full-span matches joins the ordinary
+    // votes. It adds no support: the posting can also occur in a join
+    // or sample, and dense ranking measures each distinct start.
+    fn extend(
+        &self,
+        ctx: MapperRunContext<'_>,
+        read: &Prepared,
+        votes: &mut Vec<Anchor>,
+    ) -> SearchResult<usize> {
+        let index = search_index(ctx, self.arm);
+        let total = self.run.range.len();
+        let n = total.min(samples() * 8);
+        let mut counts = [0; CLASSES];
+        for k in 0..n {
+            let i = self.run.range.start + sample_offset(k, total, n);
+            let start = index.projected_at(i, self.run.read_offset)?;
+            let Some(mut ev) = read.verify(ctx.reference, start) else {
+                continue;
+            };
+            if ctx.mode == AnalysisMode::Meth {
+                residual::neutralize(read, start, &mut ev, ctx.reference);
+            }
+            let errors = ev.mismatches.iter().map(|m| m.count_ones()).sum::<u32>() as usize;
+            if errors < CLASSES && counts[errors] < COPIES {
+                counts[errors] += 1;
+                votes.push(Anchor {
+                    support: 0,
+                    ..self.vote(start, ctx)
+                });
+                if counts[0] == COPIES {
+                    return Ok(k + 1);
+                }
+            }
+        }
+        Ok(n)
     }
 
     fn vote(&self, start: i64, ctx: MapperRunContext<'_>) -> Anchor {
@@ -125,7 +175,7 @@ impl Pipeline {
                             chemistry: crate::mapper::record::chemistry_comparison(policy),
                         };
                         let index = search_index(ctx, arm);
-                        let mut collect = |read: &Prepared, offset: usize| {
+                        let mut collect = |read: &Prepared, offset: usize, alternate: bool| {
                             keys.prepare(arm, read.bases(), read.penalties());
                             for &k in keys.items() {
                                 index.prefetch_dir(k.permuted);
@@ -139,7 +189,7 @@ impl Pipeline {
                                         range: 0..0,
                                     },
                                     loaded: false,
-                                    #[cfg(feature = "diagnostics")]
+                                    views: [!alternate, alternate],
                                     end: offset + k.end,
                                 });
                             }
@@ -147,18 +197,22 @@ impl Pipeline {
                         let n = q.bases.len();
                         if n <= MAX_BASES {
                             let read = q.prepare(arm);
-                            collect(&read, 0);
+                            collect(&read, 0, false);
                             if let Some((bases, qualities)) = q
                                 .joint
                                 .as_ref()
                                 .and_then(|j| j.alternate(arm, &q.bases, &q.phred))
                             {
-                                collect(&prepare_query(arm, &bases, &qualities, &COSTS), 0);
+                                let alternate = prepare_query(arm, &bases, &qualities, &COSTS);
+                                collect(&alternate, 0, true);
+                                if ctx.mode != AnalysisMode::Dna {
+                                    q.alternates.push(alternate);
+                                }
                             }
                             q.arms.push(read);
                         } else {
                             for (offset, tile) in q.tiles(arm) {
-                                collect(&tile, offset);
+                                collect(&tile, offset, false);
                             }
                         }
                     }
@@ -304,7 +358,7 @@ fn sample_offset(i: usize, total: usize, n: usize) -> usize {
 /// require an independently successful nomination on either side.
 fn repetitive(
     job: &Job<'_>,
-    seeds: &[Seed],
+    seeds: &mut [Seed],
     ctx: MapperRunContext<'_>,
     gap: u64,
     votes: &mut Vec<Anchor>,
@@ -404,9 +458,9 @@ fn repetitive(
         .map(|&i| seeds[i].run.range.len())
         .sum::<usize>();
     available = available.min(remaining);
-    votes.reserve_exact(available);
+    votes.reserve_exact(available + whole_limit(ctx.mode));
     for (k, id) in lanes.into_iter().enumerate() {
-        let seed = &seeds[id];
+        let seed = &mut seeds[id];
         let index = search_index(ctx, seed.arm);
         let n = seed.run.range.len().min(remaining / (count - k));
         for i in 0..n {
@@ -416,6 +470,7 @@ fn repetitive(
                 votes.push(seed.vote(x, ctx));
             }
         }
+        seed.loaded = n == seed.run.range.len();
         remaining -= n;
         probes += n;
     }
@@ -429,6 +484,7 @@ impl Job<'_> {
     pub(super) fn consider_splits(
         &self,
         ctx: MapperRunContext<'_>,
+        gap: u64,
         partners: &mut [Partner],
         at: impl Fn(usize) -> (Anchor, u32),
     ) {
@@ -436,7 +492,7 @@ impl Job<'_> {
             return;
         }
         let first = self.parts.len() - 2;
-        let cost = residual::global_split(ctx.mode, ctx.reference.base_count()) as u32;
+        let cost = residual::separated_cost(ctx.reference.base_count(), gap) as u32;
         let mut best = [[Partner::default(); 3]; 3];
         for i in 0..partners.len() {
             let (a, score) = at(i);
@@ -465,6 +521,45 @@ impl Job<'_> {
         }
     }
 
+    // Use the least frequent nonempty key in each half of each view.
+    // A fully loaded run already offers every projection to selection.
+    // Tiled long reads do not have a single prepared span.
+    fn whole_span(
+        &self,
+        ctx: MapperRunContext<'_>,
+        seeds: &[Seed],
+        votes: &mut Vec<Anchor>,
+    ) -> SearchResult<usize> {
+        let mut probes = 0;
+        let before = votes.len();
+        let conversion = seeds[0].arm.original_conversion();
+        for (part, q) in self.parts.iter().enumerate() {
+            for (view, reads) in [&q.arms, &q.alternates].into_iter().enumerate() {
+                for read in reads
+                    .iter()
+                    .filter(|r| r.arm.original_conversion() == conversion)
+                {
+                    let mut halves: [Option<&Seed>; 2] = [None; 2];
+                    for s in seeds
+                        .iter()
+                        .filter(|s| s.part == part && s.arm == read.arm && s.views[view])
+                    {
+                        let right = s.run.read_offset + s.end >= read.bases().len();
+                        let slot = &mut halves[usize::from(right)];
+                        if slot.is_none_or(|old| s.run.range.len() < old.run.range.len()) {
+                            *slot = Some(s);
+                        }
+                    }
+                    for seed in halves.into_iter().flatten().filter(|s| !s.loaded) {
+                        probes += seed.extend(ctx, read, votes)?;
+                    }
+                }
+            }
+        }
+        debug_assert!(votes.len() - before <= whole_limit(ctx.mode));
+        Ok(probes)
+    }
+
     pub(super) fn nominate(
         &mut self,
         ctx: MapperRunContext<'_>,
@@ -488,10 +583,15 @@ impl Job<'_> {
             )
         });
         seeds.dedup_by(|a, b| {
-            a.arm == b.arm
+            let same = a.arm == b.arm
                 && a.part == b.part
                 && a.run.read_offset == b.run.read_offset
-                && a.key == b.key
+                && a.key == b.key;
+            if same {
+                b.views[0] |= a.views[0];
+                b.views[1] |= a.views[1];
+            }
+            same
         });
         seeds.sort_unstable_by_key(|s| {
             (
@@ -527,11 +627,17 @@ impl Job<'_> {
                 }
             }
             _probes += votes.len();
-            if group.iter().any(|s| !s.loaded) {
+            let repetitive_runs = group.iter().any(|s| !s.loaded);
+            if repetitive_runs {
                 events.long_postings = true;
                 _probes += repetitive(self, group, ctx, gap, &mut votes)?;
             }
+            // Only ordinary postings establish completeness. A sampled
+            // run that fit in full also needs no separate verification.
             nominated += votes.len();
+            if repetitive_runs && ctx.mode != AnalysisMode::Dna {
+                _probes += self.whole_span(ctx, group, &mut votes)?;
+            }
             self.select(ctx, gap, events, votes);
         }
         self.limited |= nominated < occurrences;
@@ -610,7 +716,7 @@ impl Job<'_> {
             crate::diagnostics::anchor_budget_reached();
             // Admit both endpoints of a proposal atomically. Affine
             // scheduling will recompute partners from the measured scores.
-            self.consider_splits(ctx, &mut partners, |i| (votes[i], votes[i].support));
+            self.consider_splits(ctx, gap, &mut partners, |i| (votes[i], votes[i].support));
             let mut order = (0..votes.len()).collect::<Vec<_>>();
             let strength = |i: usize| {
                 let a = votes[i];
@@ -662,7 +768,128 @@ impl Job<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::sample_offset;
+    use super::super::tests::{pair, TEMPLATE};
+    use super::*;
+    use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
+    use crate::search::{SearchIndex, SearchSpace};
+
+    #[test]
+    fn whole_span_respects_the_same_conversion_evidence_as_scoring() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("index");
+        let fasta = dir.path().join("reference.fa");
+        let target = &TEMPLATE[..90];
+
+        let genome = [target, b"CGCGCG"].concat();
+        std::fs::write(&fasta, [b">a\n".as_slice(), &genome, b"\n"].concat()).unwrap();
+        crate::reference::prepare_reference(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let indexes = [SearchSpace::C2t, SearchSpace::G2a]
+            .map(|space| SearchIndex::open(&root, space, &reference).unwrap());
+        let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+        let ctx = MapperRunContext {
+            reference: &reference,
+            index: &indexes,
+            mode: AnalysisMode::Meth,
+            interpreter,
+        };
+
+        let mut observed = Vec::new();
+        for suffix in [b"CGCGCG", b"CACACA"] {
+            let seq = [target, suffix].concat();
+            let batch = pair(&seq, seq.len(), &[]);
+            let raw = batch.fragment(0).unwrap();
+            let mut job = Job::new(raw, interpreter.interpret_meth(raw));
+            Pipeline::default()
+                .search(std::slice::from_mut(&mut job), ctx)
+                .unwrap();
+            let seed = job
+                .seeds
+                .iter()
+                .find(|s| {
+                    s.arm.chemistry == ChemistryComparison::C2T
+                        && s.arm.orientation == GenomicOrientation::Forward
+                        && s.end < 90
+                        && s.run.range.len() == 1
+                })
+                .unwrap();
+            let read = job.parts[seed.part]
+                .arms
+                .iter()
+                .find(|r| r.arm == seed.arm)
+                .unwrap();
+            let ev = read.verify(&reference, 0).unwrap();
+            let score = residual::neutral_score(read, 0, &ev, &reference);
+            let mut votes = vec![];
+            seed.extend(ctx, read, &mut votes).unwrap();
+            assert_eq!(votes.len(), 1);
+            assert_eq!(votes[0].start, 0);
+            observed.push((seed.key, score));
+            // A directional library cannot explain these mismatches by
+            // switching the conversion at CpGs.
+            let directional = MapperRunContext {
+                mode: AnalysisMode::MethDirectional,
+                ..ctx
+            };
+            votes.clear();
+            seed.extend(directional, read, &mut votes).unwrap();
+            assert_eq!(votes.len(), usize::from(suffix == b"CGCGCG"));
+        }
+        assert_eq!(observed[0], observed[1]);
+    }
+
+    #[test]
+    fn near_copies_cannot_fill_the_exact_projection_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("index");
+        let fasta = dir.path().join("reference.fa");
+        let target = &TEMPLATE[..90];
+        let mut near = target.to_vec();
+        near[0] = b'A';
+        near.push(b'N');
+        let decoys = near.repeat(COPIES + 1);
+        std::fs::write(
+            &fasta,
+            [b">a\n".as_slice(), &decoys, target, b"\n"].concat(),
+        )
+        .unwrap();
+        crate::reference::prepare_reference(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let indexes = [SearchSpace::C2t, SearchSpace::G2a]
+            .map(|space| SearchIndex::open(&root, space, &reference).unwrap());
+        let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+        let ctx = MapperRunContext {
+            reference: &reference,
+            index: &indexes,
+            mode: AnalysisMode::MethDirectional,
+            interpreter,
+        };
+        let batch = pair(target, target.len(), &[]);
+        let raw = batch.fragment(0).unwrap();
+        let mut job = Job::new(raw, interpreter.interpret_meth(raw));
+        Pipeline::default()
+            .search(std::slice::from_mut(&mut job), ctx)
+            .unwrap();
+        let seed = job
+            .seeds
+            .iter()
+            .find(|s| {
+                s.arm.chemistry == ChemistryComparison::C2T
+                    && s.arm.orientation == GenomicOrientation::Forward
+                    && s.run.range.len() == COPIES + 2
+            })
+            .unwrap();
+        let read = job.parts[seed.part]
+            .arms
+            .iter()
+            .find(|r| r.arm == seed.arm)
+            .unwrap();
+        let mut votes = Vec::new();
+        assert_eq!(seed.extend(ctx, read, &mut votes).unwrap(), COPIES + 2);
+        assert_eq!(votes.len(), COPIES + 1);
+        assert_eq!(votes.last().unwrap().start, decoys.len() as i64);
+        assert!(votes.iter().all(|a| a.support == 0));
+    }
 
     #[test]
     fn strata_cover_every_phase_without_overlap_or_resampling() {

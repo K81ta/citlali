@@ -143,7 +143,7 @@ impl Job<'_> {
             limited: self.limited || left.limited || right.limited,
             ..Choices::default()
         };
-        let discordant = -residual::global_split(ctx.mode, ctx.reference.base_count());
+        let discordant = -residual::separated_cost(ctx.reference.base_count(), gap);
         let empty = [None::<(usize, usize, usize)>; 2];
         let mut rows = vec![empty; left.hits.len()];
         let mut cols = vec![empty; right.hits.len()];
