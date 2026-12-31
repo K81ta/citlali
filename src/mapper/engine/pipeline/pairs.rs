@@ -2,6 +2,7 @@
 use super::*;
 
 pub(super) struct Pricing {
+    pub(super) extra: [Vec<Hypothesis>; 2],
     pub(super) guards_a: Vec<bool>,
     pub(super) guards_b: Vec<bool>,
     pub(super) discordant: i32,
@@ -110,12 +111,28 @@ impl Job<'_> {
         // The start-event sweep visits each overlapping pair exactly once.
         let mut attempts = views.each_ref().map(|row| vec![0usize; row.len()]);
         let mut skipped = None;
+        // Price the independent leaders first. The weakest legal disjoint
+        // score pays the global opening. An overlap instead needs its
+        // exact score before it can serve as an incumbent.
+        let [l, r] = views.each_ref().map(|v| v[0]);
+        let leaders_overlap =
+            (l.split && r.split) || (l.group == r.group && l.lo < r.hi && r.lo < l.hi);
+        let mut incumbent = paths.found.hits.first().map(|h| h.score);
+        if !leaders_overlap {
+            incumbent = incumbent.max(Some(score(0, 0) + discordant));
+        }
         let mut overlap_pair = |i: usize, j: usize| {
             mark(i, j);
             let x = views[0][i];
             let y = views[1][j];
-            if attempts[0][i] == keep || attempts[1][j] == keep {
-                skipped = skipped.max(Some(fragment::shared_bound(p, [x.score, y.score])));
+            // A shared mismatch or gap can be refunded once. The sum
+            // of the two marginal scores is therefore not a safe cutoff.
+            let upper = fragment::shared_bound(p, [x.score, y.score]);
+            if attempts[0][i] == keep
+                || attempts[1][j] == keep
+                || ((i, j) != (0, 0) && incumbent.is_some_and(|s| upper <= s - STABLE))
+            {
+                skipped = skipped.max(Some(upper));
                 return;
             }
             attempts[0][i] += 1;
@@ -125,12 +142,9 @@ impl Job<'_> {
             if overlap::possible(l.as_ref(), r.as_ref())
                 && let Some((_, sources)) = self.merge(l.as_ref(), r.as_ref())
             {
-                push((
-                    Reverse(paths.shared_score(ctx, evidence, sources)),
-                    i,
-                    j,
-                    PairKind::Shared,
-                ));
+                let exact = paths.shared_score(ctx, evidence, sources);
+                incumbent = incumbent.max(Some(exact));
+                push((Reverse(exact), i, j, PairKind::Shared));
             } else {
                 let kind = guards.kind(x, y, gap, coextensive);
                 let base = score(i, j);
@@ -151,6 +165,9 @@ impl Job<'_> {
                 ));
             }
         };
+        if leaders_overlap {
+            overlap_pair(0, 0);
+        }
         let mut events = Vec::new();
         for (side, row) in views.iter().enumerate() {
             for (idx, h) in row.iter().enumerate() {
@@ -170,7 +187,7 @@ impl Job<'_> {
             let mut other = open[1 - side].iter();
             for &(_, k) in other.by_ref().take(keep) {
                 let (i, j) = if side == 0 { (id, k) } else { (k, id) };
-                if !(views[0][i].split && views[1][j].split) {
+                if (i, j) != (0, 0) && !(views[0][i].split && views[1][j].split) {
                     overlap_pair(i, j);
                 }
             }
@@ -191,7 +208,9 @@ impl Job<'_> {
             .collect();
         for (i, _) in views[0].iter().enumerate().filter(|(_, h)| h.split) {
             for &(j, _) in split_b.iter().take(keep) {
-                overlap_pair(i, j);
+                if (i, j) != (0, 0) {
+                    overlap_pair(i, j);
+                }
             }
             if split_b.len() > keep {
                 unresolved = Some(p[0] + p[1]);
@@ -287,18 +306,20 @@ impl Job<'_> {
         // Allocate paths only for retained indices and the two exclusion
         // keys. The other endpoints never need aligned intervals.
         let mut mapped = [BTreeMap::new(), BTreeMap::new()];
-        let mut choices = [a, b];
+        // Materialization belongs to this pricing pass. A restart must
+        // not consume traceback slots for these reconstructible copies.
+        let choices = [a, b];
+        let mut extra = [Vec::new(), Vec::new()];
         let mut assign = |side: usize, id: usize| {
             *mapped[side].entry(id).or_insert_with(|| {
                 let h = views[side][id];
-                let c = &mut choices[side];
+                let c = &choices[side];
                 if let Some(index) = h.index {
                     return index;
                 }
                 let hit = h.build(&self.parts[side], reference);
-                c.path_bytes += hit.path_bytes();
-                c.hits.push(hit);
-                c.hits.len() - 1
+                extra[side].push(hit);
+                c.hits.len() + extra[side].len() - 1
             })
         };
         for (_, i, j, _) in pairs.iter_mut() {
@@ -312,6 +333,7 @@ impl Job<'_> {
             choices[m]
                 .hits
                 .iter()
+                .chain(&extra[m])
                 .map(|h| inner_clip(h, &self.parts[m], role))
                 .collect::<Vec<_>>()
         };
@@ -329,6 +351,7 @@ impl Job<'_> {
             guards_b.fill(false);
         }
         Pricing {
+            extra,
             guards_a,
             guards_b,
             discordant,
@@ -737,13 +760,13 @@ mod tests {
             let price = job.price_pairs(ctx, 10, false, choices.each_mut(), &mut paths, &mut pairs);
             assert_eq!(pairs[0].0 .0, 296);
             assert_eq!(pairs[0].3, PairKind::Adjacent);
-            let s = &choices[0].hits[pairs[0].1].sources[0];
+            assert!(choices[0].hits.is_empty());
+            let s = &price.extra[0][pairs[0].1].sources[0];
             assert_eq!(reference.contigs()[s.contig_id as usize].name, "copy79");
             assert!(paths.shared_scores.is_empty());
-            assert!(choices[0].hits.len() <= witnesses() + 1);
+            assert!(price.extra[0].len() <= witnesses() + 1);
             assert_eq!(price.unresolved, Some(296 + price.discordant));
-            let winner = choices[0]
-                .hits
+            let winner = price.extra[0]
                 .iter()
                 .min_by(|a, b| emit::compare(&reference, a, b))
                 .unwrap();

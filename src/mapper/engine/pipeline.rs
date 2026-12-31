@@ -751,6 +751,13 @@ struct Choices {
     // Coordinates whose affine display allowance ran out. They can
     // still compete with a mate or another pending path.
     deferred: Vec<Deferred>,
+    // Reconstruct evicted affine paths if their score with a perfect
+    // partner can still affect the fragment.
+    replay: Vec<Deferred>,
+    // Keep excess resolver output in its original compact representation
+    // until the first pair price is available.
+    pending: Vec<(residual::Resolution, Option<i32>)>,
+    trace_bound: Option<i32>,
     // Only omissions without a reusable coordinate belong here.
     unlocated: Option<i32>,
     one_edit: bool,
@@ -904,6 +911,9 @@ impl Choices {
     fn augment(&mut self, newer: Self, q: &Query, reference: &CanonicalReference) {
         self.projections = newer.projections;
         self.deferred = newer.deferred;
+        self.replay.extend(newer.replay);
+        self.pending.extend(newer.pending);
+        self.trace_bound = self.trace_bound.max(newer.trace_bound);
         self.blocked |= newer.blocked;
         self.uncertain_tail |= newer.uncertain_tail;
         self.omitted = self.omitted.max(newer.omitted);
@@ -1092,6 +1102,52 @@ impl Choices {
             self.path_bytes = self.hits.iter().map(Hypothesis::path_bytes).sum();
         }
     }
+    fn compact_traces(
+        &mut self,
+        reference: &CanonicalReference,
+        origins: &mut Vec<Option<AffineOrigin>>,
+    ) {
+        // Keep the materialized projection prefix used by close_affine.
+        // Evicted tracebacks need a recipe, never just a rank cutoff.
+        if self.hits.len() <= 2 * witnesses() {
+            return;
+        }
+        let mut rows = self
+            .hits
+            .drain(..)
+            .zip(origins.drain(..))
+            .collect::<Vec<_>>();
+        rows.sort_unstable_by(|a, b| emit::compare(reference, &a.0, &b.0));
+        for (h, origin) in rows {
+            if origin.is_none() || self.hits.len() < witnesses() {
+                self.hits.push(h);
+                origins.push(origin);
+            } else if let Some(origin) = origin {
+                self.replay.push(Deferred {
+                    origin,
+                    upper: h.score,
+                });
+            }
+        }
+        self.path_bytes = self.hits.iter().map(Hypothesis::path_bytes).sum();
+    }
+    // A displayed concordant copy does not certify its neighborhood.
+    // In particular an independent tie must not make the scan depend
+    // on which member happened to face the other mate.
+    fn needs_rescue(&self, q: &Query, concordant: bool) -> bool {
+        !self.clear_lead()
+            || self
+                .unseen
+                .is_some_and(|u| self.hits[0].score - u <= STABLE)
+            || self.missing_flank(q)
+            || (!concordant
+                && (q.keyless_orientation()
+                    || q.arms
+                        .iter()
+                        .any(|a| a.keys.iter().any(|k| k.status == Status::BrokenZeroHits))
+                    || self.hits[0].score < q.perfect()))
+    }
+
     fn missing_flank(&self, q: &Query) -> bool {
         self.hits.first().is_some_and(|h| {
             h.sources.len() == 1
@@ -1600,8 +1656,7 @@ impl Pipeline {
             .flat_map(|a| a.candidates.iter().map(|c| (c.projected_start, c.arm)))
             .enumerate()
             .collect();
-        order_keys
-            .sort_unstable_by_key(|&(_, (start, arm))| projection_order(reference, start, arm));
+        order_keys.sort_by_cached_key(|&(_, (start, arm))| projection_order(reference, start, arm));
         let mut canonical = vec![0; count];
         for (rank, (index, _)) in order_keys.into_iter().enumerate() {
             canonical[index] = rank;
@@ -1993,6 +2048,7 @@ impl Pipeline {
         plan.sort_unstable();
         let mut cache = q.affine.borrow_mut();
         let mut omitted = None;
+        let mut origins = Vec::new();
         for (loss, Reverse(diagonal), _, idx, start, split, clip_loss) in plan {
             let query = prepare(idx);
             let upper = perfect - loss;
@@ -2040,7 +2096,13 @@ impl Pipeline {
                 result.certified = false;
             }
             if let Some(h) = &hit {
+                let before = result.hits.len();
                 self.offer_affine(q, ctx, origin, profile(), h, &mut result);
+                if q.separated && result.hits.len() > before {
+                    origins.resize(before, None);
+                    origins.resize(result.hits.len(), Some(origin));
+                    result.compact_traces(reference, &mut origins);
+                }
             }
             if !split {
                 continue;
@@ -2136,6 +2198,16 @@ impl Pipeline {
         let reference = ctx.reference;
         let query = &q.arms[origin.idx].read;
         let mut offer = |hit: &Hit| {
+            // Full neutral diagonals in both chemistries already belong to
+            // the geometric join, even outside the materialized shortlist.
+            if q.separated
+                && ctx.mode == AnalysisMode::Meth
+                && hit.read == (0..q.raw.len())
+                && hit.reference.start as i64 == origin.start
+                && hit.ops.iter().all(|op| *op == MATCH)
+            {
+                return;
+            }
             let (score, delta) = hit_scores(ctx, query, hit);
             let same = origin.same_diagonal(hit);
             let keep = |arm, score| {
@@ -2196,29 +2268,42 @@ impl Pipeline {
         let reference = ctx.reference;
         for r in residual::resolve(reference, ctx.mode, diags, discordant, &mut result.blocked) {
             debug_assert_eq!(r.class == residual::Class::Split, r.pieces.len() >= 2);
-            let sources: Option<Vec<_>> = r
-                .pieces
-                .iter()
-                .map(|(arm, h)| q.hit_source(reference, *arm, h))
-                .collect();
-            if let Some(sources) = sources {
-                if ctx.mode == AnalysisMode::Meth && !discordant {
-                    // Both arms must switch together to preserve XR.
-                    let mut score = r.score;
-                    for (arm, h) in &r.pieces {
-                        let d = diags.iter().find(|d| d.query.arm == *arm).unwrap();
-                        score += residual::opposite_delta(d.query, h, reference);
-                    }
-                    if score >= 24 {
-                        let mut flipped = sources.clone();
-                        for s in &mut flipped {
-                            s.chemistry = opposite(s.chemistry);
-                        }
-                        result.offer(score, flipped);
-                    }
-                }
-                result.offer(r.score, sources);
+            let flipped = (ctx.mode == AnalysisMode::Meth && !discordant).then(|| {
+                // Both arms must switch together to preserve XR.
+                r.pieces.iter().fold(r.score, |score, (arm, h)| {
+                    let d = diags.iter().find(|d| d.query.arm == *arm).unwrap();
+                    score + residual::opposite_delta(d.query, h, reference)
+                })
+            });
+            if q.separated && !discordant && result.hits.len() >= 2 * witnesses() {
+                result.pending.push((r, flipped));
+            } else {
+                Self::offer_resolution(q, reference, r, flipped, result);
             }
+        }
+    }
+
+    fn offer_resolution(
+        q: &Query,
+        reference: &CanonicalReference,
+        r: residual::Resolution,
+        flipped: Option<i32>,
+        result: &mut Choices,
+    ) {
+        let sources: Option<Vec<_>> = r
+            .pieces
+            .iter()
+            .map(|(arm, h)| q.hit_source(reference, *arm, h))
+            .collect();
+        if let Some(sources) = sources {
+            if let Some(score) = flipped.filter(|&s| s >= 24) {
+                let mut other = sources.clone();
+                for s in &mut other {
+                    s.chemistry = opposite(s.chemistry);
+                }
+                result.offer(score, other);
+            }
+            result.offer(r.score, sources);
         }
     }
 
@@ -2691,9 +2776,14 @@ impl Pipeline {
                     &mut self.pairs,
                 )
             });
-            let Some(affine_bounds) =
-                self.close_affine(job, &mut placements, ctx, gap, pricing.as_ref())
-            else {
+            let Some(affine_bounds) = self.close_affine(
+                job,
+                &mut placements,
+                ctx,
+                gap,
+                pricing.as_ref(),
+                paths.found.hits.first().map(|h| h.score),
+            ) else {
                 continue;
             };
             if pricing.is_some()
@@ -2722,18 +2812,8 @@ impl Pipeline {
                 .first()
                 .zip(b.hits.first())
                 .is_some_and(|(l, r)| adjacent(l, r, gap));
-            let needs_rescue = |hits: &Choices, q: &Query| {
-                hits.hits.is_empty()
-                    || hits.missing_flank(q)
-                    || (!concordant
-                        && (q.keyless_orientation()
-                            || q.arms.iter().any(|a| {
-                                a.keys.iter().any(|k| k.status == Status::BrokenZeroHits)
-                            })
-                            || hits.hits[0].score < q.perfect()))
-            };
-            let try_a = needs_rescue(a, q1);
-            let try_b = needs_rescue(b, q2);
+            let try_a = a.needs_rescue(q1, concordant);
+            let try_b = b.needs_rescue(q2, concordant);
             // Coverage belongs to this exact side, chemistry, contig
             // and inner endpoint. A retry cannot invalidate old hits.
             let scope = |mate: &Choices, first: bool| {
@@ -2817,6 +2897,7 @@ impl Pipeline {
         }
         let pairs = &mut self.pairs;
         let pairs::Pricing {
+            extra,
             guards_a,
             guards_b,
             discordant,
@@ -2824,6 +2905,9 @@ impl Pipeline {
             unresolved,
             withhold,
         } = pricing.unwrap();
+        for (c, hits) in [&mut a, &mut b].into_iter().zip(extra) {
+            c.hits.extend(hits);
+        }
         let evidence = FragmentEvidenceView::new(job.raw, &job.interpretation);
         let global = residual::global_split(ctx.mode, ctx.reference.base_count());
         let mut result = Choices::default();
@@ -2842,7 +2926,11 @@ impl Pipeline {
                 .fold(best, i32::max),
         );
         for (bound, pending) in bounds.iter_mut().zip(affine_bounds) {
-            *bound = (*bound).max(pending).max(unresolved);
+            *bound = (*bound)
+                .max(pending)
+                .max(unresolved)
+                .max(a.trace_bound)
+                .max(b.trace_bound);
         }
         // A local repeat can win solely by avoiding the discordance
         // penalty. The corridor is conditional on an anchor. It cannot

@@ -82,13 +82,14 @@ impl Pipeline {
         ctx: MapperRunContext<'_>,
         gap: u64,
         pricing: Option<&pairs::Pricing>,
+        consensus: Option<i32>,
     ) -> Option<[Option<i32>; 2]> {
         let mut bounds = [None; 2];
         let mut changed = false;
         for i in 0..2 {
             let [a, b] = &mut *found;
             let (own, mate) = if i == 0 { (a, b) } else { (b, a) };
-            if own.deferred.is_empty() {
+            if own.deferred.is_empty() && own.replay.is_empty() && own.pending.is_empty() {
                 continue;
             }
             let q = &job.parts[i];
@@ -117,6 +118,61 @@ impl Pipeline {
             let reach = (q.raw.len() + other.raw.len() + 2 * banded_sw::W) as i64
                 + gap.min(i32::MAX as u64) as i64;
             let profiles = [const { std::cell::OnceCell::new() }; 4];
+            // Price the exact evicted trace against even a perfect mate,
+            // including shared edits. Only replay a potentially relevant
+            // path. The physical incumbent survives every later restart.
+            let incumbent = best.max(consensus.unwrap_or(i32::MIN));
+            let mut batch = Choices::default();
+            let admit = |own: &mut Choices, batch: &mut Choices| {
+                for hit in batch.hits.drain(..) {
+                    let upper = hit.score + p[1];
+                    if own.hits.len() >= 2 * witnesses()
+                        && upper <= incumbent - MARGIN
+                        && own
+                            .hits
+                            .first()
+                            .is_some_and(|h| hit.score <= h.score - MARGIN)
+                    {
+                        own.trace_bound = own.trace_bound.max(Some(upper));
+                    } else {
+                        own.store(hit, mate_limit(), true);
+                    }
+                }
+                own.blocked |= batch.blocked;
+                batch.path_bytes = 0;
+            };
+            for (r, flipped) in std::mem::take(&mut own.pending) {
+                let score = r.score.max(flipped.unwrap_or(i32::MIN));
+                let upper = score + p[1];
+                if upper <= incumbent - MARGIN
+                    && own.hits.first().is_some_and(|h| score <= h.score - MARGIN)
+                {
+                    own.trace_bound = own.trace_bound.max(Some(upper));
+                    continue;
+                }
+                Self::offer_resolution(q, ctx.reference, r, flipped, &mut batch);
+                admit(own, &mut batch);
+                own.certified = false;
+                changed = true;
+            }
+            for d in std::mem::take(&mut own.replay) {
+                let upper = d.upper + p[1];
+                if upper <= incumbent - MARGIN {
+                    own.trace_bound = own.trace_bound.max(Some(upper));
+                    continue;
+                }
+                let read = &q.arms[d.origin.idx].read;
+                let profile = profiles[d.origin.idx].get_or_init(|| banded_sw::Profile::new(read));
+                if let Some(hit) =
+                    self.corridor
+                        .align_above(ctx.reference, read, profile, d.origin.start, 0)
+                {
+                    self.offer_affine(q, ctx, d.origin, profile, &hit, &mut batch);
+                    admit(own, &mut batch);
+                }
+                own.certified = false;
+                changed = true;
+            }
             for d in std::mem::take(&mut own.deferred) {
                 let strand = q.arms[d.origin.idx].read.arm.orientation;
                 let lo =
@@ -142,7 +198,8 @@ impl Pipeline {
                         self.corridor
                             .align_above(ctx.reference, read, profile, d.origin.start, 0);
                     if let Some(h) = &hit {
-                        self.offer_affine(q, ctx, d.origin, profile, h, own);
+                        self.offer_affine(q, ctx, d.origin, profile, h, &mut batch);
+                        admit(own, &mut batch);
                     }
                     q.affine
                         .borrow_mut()
@@ -363,6 +420,160 @@ mod tests {
                 state: State::Scored,
             });
         }
+    }
+
+    #[test]
+    fn trace_pressure_preserves_late_winners_and_replays_close_rivals() {
+        let batch = pair(TEMPLATE, 75, &[]);
+        let raw = batch.fragment(0).unwrap();
+        with_reference(&TEMPLATE.repeat(2), |ctx| {
+            let mut job = Job::new(raw, ctx.interpreter.interpret_meth(raw));
+            let mut pipe = Pipeline::default();
+            pipe.search(std::slice::from_mut(&mut job), ctx).unwrap();
+            let q = &job.parts[0];
+            let idx = q
+                .arms
+                .iter()
+                .position(|a| a.read.arm.orientation == GenomicOrientation::Forward)
+                .unwrap();
+            let arm = q.arms[idx].read.arm;
+            let mut c = Choices::default();
+            let mut origins = Vec::new();
+            let mut offer = |start: usize, score| {
+                let s = q
+                    .source(ctx.reference, arm, start as u64, 0..75, &[])
+                    .unwrap();
+                c.offer(score, vec![s]);
+                origins.push(Some(AffineOrigin {
+                    idx,
+                    start: start as i64,
+                    diagonal: score,
+                    high: true,
+                }));
+                c.compact_traces(ctx.reference, &mut origins);
+            };
+            for x in 1..=2 * mate_limit() {
+                offer(x, 40);
+            }
+            offer(0, 150);
+            c.hits.sort_by(|a, b| emit::compare(ctx.reference, a, b));
+            assert!(!c.blocked);
+            assert_eq!(c.hits[0].score, 150);
+            assert!(c.replay.len() > mate_limit());
+            let mut found = [c, Choices::default()];
+            let mut paths = Paths::default();
+            let other = &job.parts[1];
+            found[1].offer(
+                150,
+                vec![other.source(ctx.reference, arm, 85, 0..75, &[]).unwrap()],
+            );
+            let price = job.price_pairs(
+                ctx,
+                10,
+                false,
+                found.each_mut(),
+                &mut paths,
+                &mut pipe.pairs,
+            );
+            assert_eq!(pipe.pairs[0].0 .0, 300);
+            assert!(pipe
+                .close_affine(&job, &mut found, ctx, 10, Some(&price), None)
+                .is_some());
+            assert_eq!(found[0].trace_bound, Some(190));
+            assert!(!found[0].blocked);
+            // The split resolver can return more tied paths than the arena
+            // holds. Check both chemistries before excluding each one.
+            for start in 0..=mate_limit() {
+                let hit = Hit {
+                    score: 50,
+                    read: 0..60,
+                    reference: start as u64..start as u64 + 60,
+                    ops: vec![MATCH; 60],
+                };
+                found[0].pending.push((
+                    residual::Resolution {
+                        score: 50,
+                        class: residual::Class::Clip,
+                        pieces: vec![(arm, hit)],
+                    },
+                    Some(55),
+                ));
+            }
+            assert!(pipe
+                .close_affine(&job, &mut found, ctx, 10, Some(&price), None)
+                .is_some());
+            assert_eq!(found[0].trace_bound, Some(205));
+            assert!(!found[0].blocked);
+            found[0].replay.push(Deferred {
+                origin: AffineOrigin {
+                    idx,
+                    start: TEMPLATE.len() as i64,
+                    diagonal: 150,
+                    high: true,
+                },
+                upper: 150,
+            });
+            assert!(pipe
+                .close_affine(&job, &mut found, ctx, 10, Some(&price), None)
+                .is_none());
+            assert!(found[0].hits.iter().any(|h| h.score == 150
+                && h.sources[0].intervals[0].reference_start == TEMPLATE.len() as u64));
+        });
+    }
+
+    #[test]
+    fn distant_overlap_bounds_do_not_require_merging_every_copy() {
+        let batch = pair(TEMPLATE, 75, &[]);
+        let raw = batch.fragment(0).unwrap();
+        with_reference(TEMPLATE, |ctx| {
+            let job = Job::new(raw, ctx.interpreter.interpret_meth(raw));
+            let arm = Arm {
+                orientation: GenomicOrientation::Forward,
+                chemistry: ChemistryComparison::C2T,
+            };
+            let mut found = [Choices::default(), Choices::default()];
+            for (side, start, score) in [(0, 0, 150), (0, 50, 24), (1, 85, 150)] {
+                let s = job.parts[side]
+                    .source(ctx.reference, arm, start, 0..75, &[])
+                    .unwrap();
+                found[side].offer(score, vec![s]);
+            }
+            let mut paths = Paths::default();
+            let mut pairs = Vec::new();
+            let price = job.price_pairs(ctx, 10, false, found.each_mut(), &mut paths, &mut pairs);
+            assert_eq!(pairs[0].0 .0, 300);
+            assert_eq!(price.unresolved, Some(174));
+            assert!(paths.shared_scores.is_empty());
+        });
+    }
+
+    #[test]
+    fn a_tied_or_unresolved_mate_requires_the_same_scan_in_either_order() {
+        let batch = pair(TEMPLATE, 75, &[]);
+        let raw = batch.fragment(0).unwrap();
+        with_reference(&TEMPLATE.repeat(2), |ctx| {
+            let job = Job::new(raw, ctx.interpreter.interpret_meth(raw));
+            let q = &job.parts[0];
+            let arm = Arm {
+                orientation: GenomicOrientation::Forward,
+                chemistry: ChemistryComparison::C2T,
+            };
+            let mut c = Choices::default();
+            for start in [0, 160] {
+                c.offer(
+                    150,
+                    vec![q.source(ctx.reference, arm, start, 0..75, &[]).unwrap()],
+                );
+            }
+            for concordant in [true, false] {
+                assert!(c.needs_rescue(q, concordant));
+                c.hits.reverse();
+            }
+            c.hits.pop();
+            assert!(!c.needs_rescue(q, true));
+            c.unseen = Some(150 - STABLE);
+            assert!(c.needs_rescue(q, true));
+        });
     }
 
     #[test]
