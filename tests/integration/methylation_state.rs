@@ -510,7 +510,13 @@ fn a_conversion_rival_beyond_four_decoys_withholds_methylation_calls() {
         let mut records = bam.records();
         for _ in 0..2 {
             let record = records.next().unwrap().unwrap();
-            assert_eq!(record.reference_sequence_id().unwrap().unwrap(), 0);
+            assert_eq!(record.flags().is_unmapped(), with_rival);
+            assert_eq!(record.flags().is_mate_unmapped(), with_rival);
+            assert_eq!(
+                record.reference_sequence_id().transpose().unwrap(),
+                (!with_rival).then_some(0)
+            );
+            assert_eq!(record.cigar().is_empty(), with_rival);
             // The first four decoys carry genuine mismatches. Only the
             // CpG/TpG rival ties with the original under C2T.
             let mapq = record.mapping_quality().unwrap().get();
@@ -827,8 +833,7 @@ fn a_distinguishing_snp_in_a_repeat_can_win_despite_the_search_budget() {
 fn rescued_r2(
     read: &[u8],
     copies: &[&[u8]],
-    expected: usize,
-    expected_mapq: u8,
+    expected: Option<(usize, u8)>,
 ) -> Vec<(usize, u64, u64)> {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -845,16 +850,33 @@ fn rescued_r2(
         .build_from_path(root.join("out/alignments.bam"))
         .unwrap();
     bam.read_header().unwrap();
-    let r2 = bam
-        .records()
-        .map(Result::unwrap)
+    let records: Vec<_> = bam.records().map(Result::unwrap).collect();
+    assert_eq!(records.len(), 2);
+    let r1 = records
+        .iter()
+        .find(|r| r.flags().is_first_segment())
+        .unwrap();
+    let r2 = records
+        .iter()
         .find(|r| r.flags().is_last_segment())
         .unwrap();
-    assert_eq!(
-        r2.alignment_start().unwrap().unwrap().get(),
-        161 + expected * 70
-    );
-    assert_eq!(r2.mapping_quality().unwrap().get(), expected_mapq);
+    assert!(!r1.flags().is_unmapped() && !r2.flags().is_mate_unmapped());
+    assert_eq!(r1.alignment_start().unwrap().unwrap().get(), 1);
+    assert_eq!(r1.flags().is_mate_unmapped(), expected.is_none());
+    assert_eq!(r2.flags().is_unmapped(), expected.is_none());
+    if let Some((copy, mapq)) = expected {
+        assert_eq!(
+            r2.alignment_start().unwrap().unwrap().get(),
+            161 + copy * 70
+        );
+        assert_eq!(r2.mapping_quality().unwrap().get(), mapq);
+    } else {
+        // SAM carries the mapped mate's coordinate for sorting only.
+        assert_eq!(r2.alignment_start().unwrap().unwrap().get(), 1);
+        assert!(r2.cigar().is_empty());
+        assert_eq!(r2.mapping_quality().unwrap().get(), 0);
+        assert!(records.iter().all(|r| !r.flags().is_properly_segmented()));
+    }
     on_original(read_coverage(root))
 }
 
@@ -877,17 +899,19 @@ fn symmetric_rescue_preserves_the_converted_leader_in_either_order() {
     // Both copies are measured. Two high-quality substitutions give a
     // score lead of 16 (eight nats), so the observed competitor limits MAPQ to 34.
     for molecule in [read, exact] {
-        assert!(rescued_r2(molecule, &[exact, rival], 0, 34).is_empty());
-        assert!(rescued_r2(molecule, &[rival, exact], 1, 34).is_empty());
+        assert!(rescued_r2(molecule, &[exact, rival], Some((0, 34))).is_empty());
+        assert!(rescued_r2(molecule, &[rival, exact], Some((1, 34))).is_empty());
     }
 }
 
 #[test]
-fn symmetric_rescue_keeps_the_canonical_copy_and_withholds_ambiguous_calls() {
+fn symmetric_rescue_leaves_the_tied_mate_unplaced_in_either_order() {
     let read = b"AGTACGAGATCGGAGTA";
     let decoy = convert(read, false);
-    assert!(rescued_r2(read, &[&decoy, &decoy, read], 0, 0).is_empty());
-    assert!(rescued_r2(read, &[read, &decoy, &decoy], 0, 0).is_empty());
+    for molecule in [read.as_slice(), &decoy] {
+        assert!(rescued_r2(molecule, &[&decoy, &decoy, read], None).is_empty());
+        assert!(rescued_r2(molecule, &[read, &decoy, &decoy], None).is_empty());
+    }
 }
 
 #[test]

@@ -84,16 +84,35 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
         self.mapping_mask.retains(role, raw_offset as u64)
     }
 
-    /// Project raw physical R1/R2 observations into fragment query positions.
+    /// R1 cycle x corresponds to R2 cycle spacing - 1 - x. The coordinate
+    /// is signed, but both raw offsets always index the original reads.
+    pub(crate) fn observations_at(
+        self,
+        spacing: usize,
+    ) -> impl ExactSizeIterator<Item = (i64, [Option<usize>; 2])> {
+        let [a, b] = ReadRole::ALL.map(|role| self.template_offsets(role).end as i64);
+        let n = spacing as i64;
+        let start = 0.min(n - b);
+        let len = (a.max(n) - start) as usize;
+        (0..len).map(move |k| {
+            let x = start + k as i64;
+            let y = n - 1 - x;
+            (
+                x,
+                [
+                    (0..a).contains(&x).then_some(x as usize),
+                    (0..b).contains(&y).then_some(y as usize),
+                ],
+            )
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn physical_observations(
         self,
-    ) -> impl Iterator<Item = (usize, Option<usize>, Option<usize>)> + 'a {
-        let length = self.physical_overlap().unwrap_or(0);
-        let ends = ReadRole::ALL.map(|role| self.template_offsets(role).end);
-        (0..length).map(move |q| {
-            let [r1, r2] = super::observation_offsets(q, length, ends);
-            (q, r1, r2)
-        })
+    ) -> impl Iterator<Item = (i64, Option<usize>, Option<usize>)> {
+        self.observations_at(self.physical_overlap().unwrap())
+            .map(|(pos, [a, b])| (pos, a, b))
     }
 
     pub(crate) fn template_offsets(self, role: ReadRole) -> std::ops::Range<usize> {

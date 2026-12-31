@@ -109,7 +109,11 @@ fn inferred_overlap_round_trips_and_projects_in_both_directions() {
     context.interpreter = context.interpreter.with_primer_lengths([3, 5]);
     let left = &bases[30..130];
     let right = rc(&bases[122..222]);
-    let input = fixture.input(&[(left, &right), (&right, left)]);
+    // The supplied 5′ origins are inside the original molecule. The two
+    // different outer flanks are visible only in the opposite read.
+    let a = &bases[51..150];
+    let b = rc(&bases[45..142]);
+    let input = fixture.input(&[(left, &right), (&right, left), (a, &b), (&b, a)]);
     let batch = InputReader::new(vec![input], 4096)
         .unwrap()
         .next_batch()
@@ -130,7 +134,8 @@ fn inferred_overlap_round_trips_and_projects_in_both_directions() {
     for raw in batch.fragments() {
         let interpretation = context.interpreter.interpret(raw);
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
-        assert_eq!(evidence.physical_overlap(), None);
+        let crossed = raw.ordinal() >= 2;
+        assert_eq!(evidence.physical_overlap(), crossed.then_some(91));
         let mut pipeline = Pipeline::default();
         let mut job = Job::new(raw, interpretation);
         pipeline
@@ -142,19 +147,50 @@ fn inferred_overlap_round_trips_and_projects_in_both_directions() {
             .into_owned();
         assert_eq!(captured.evidence().sources.len(), 1);
         let record = captured.into_record();
-        assert_eq!(
-            record.physical.resolution,
-            PhysicalResolution::ReferenceSupported
-        );
-        assert_eq!(record.physical.fragment_length, Some(192));
         let source = &record.sources[0];
         assert_eq!(source.intervals.len(), 3);
-        assert_eq!(source.intervals[1].length, 8);
         assert!(source.intervals[1].read_start.iter().all(Option::is_some));
-        assert_eq!(
-            source.reference_range(),
-            if raw.ordinal() == 0 { 33..217 } else { 35..219 }
-        );
+        if crossed {
+            use crate::fragment_record::{End3p, MoleculeGroupingPolicy};
+            use crate::input::ReadRole;
+            assert_eq!(record.physical.resolution, PhysicalResolution::Unresolved);
+            assert_eq!(record.physical.fragment_length, None);
+            assert_eq!(source.reference_range(), 45..150);
+            assert_eq!(source.intervals[1].length, 83);
+            let ends =
+                ReadRole::ALL.map(|role| record.molecule_endpoint(role).unwrap().unclipped_5p);
+            assert_eq!(
+                ends,
+                if raw.ordinal() == 2 {
+                    [51, 142]
+                } else {
+                    [142, 51]
+                }
+            );
+            let mask = |end| record.end_mask([3, 5], &[([4, 4], end)]);
+            for role in ReadRole::ALL {
+                let n = raw.read(role).unwrap().sequence().len() as u64;
+                assert_eq!(mask(End3p::Fragment).range(role).end, n);
+                assert_eq!(mask(End3p::Read).range(role).end, n - 4);
+            }
+            if raw.ordinal() == 3 {
+                let key = |r: &crate::fragment_record::FragmentRecord| {
+                    r.molecule_key(MoleculeGroupingPolicy::Coordinate)
+                };
+                assert_eq!(key(&record), key(&expected[2]));
+            }
+        } else {
+            assert_eq!(
+                record.physical.resolution,
+                PhysicalResolution::ReferenceSupported
+            );
+            assert_eq!(record.physical.fragment_length, Some(192));
+            assert_eq!(source.intervals[1].length, 8);
+            assert_eq!(
+                source.reference_range(),
+                if raw.ordinal() == 0 { 33..217 } else { 35..219 }
+            );
+        }
         record.validate().unwrap();
         record.validate_bases().unwrap();
         record.validate_reference_bounds(&metadata.contigs).unwrap();
@@ -917,7 +953,11 @@ fn a_shorter_alignment_on_the_same_diagonal_still_disputes_the_last_cycle() {
             let record = placed.as_record();
             assert_eq!(record.mapq, 8);
             let source = &record.sources[0];
-            assert_eq!(source.reference_range(), 10..60);
+            assert_eq!(source.reference_range(), 10..59);
+            assert_eq!(
+                record.certain_coordinate(crate::input::ReadRole::R1, 49),
+                None
+            );
             assert_eq!(
                 source.acceptance,
                 Some(crate::fragment_record::BaseAcceptance::Shared(

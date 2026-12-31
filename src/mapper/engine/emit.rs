@@ -485,6 +485,53 @@ fn shared_ranges(s: &AlignedSource, mask: &[bool]) -> Vec<Range<u64>> {
     ranges
 }
 
+/// When placements compete, only show the span bracketed by observations
+/// that have the same position, orientation and conversion in every path.
+/// A shared end can survive even when its mate maps to different copies.
+/// Keep gaps and uncertain internal columns on the selected path. Eligibility
+/// for methylation is stricter and is checked at each reference position.
+fn supported_span(source: &mut AlignedSource, shared: Option<&[Range<u64>]>, split: bool) -> bool {
+    let runs = &source.intervals;
+    let (lo, hi) = match shared {
+        Some([]) => return false,
+        Some(ranges) => (ranges[0].start, ranges.last().unwrap().end),
+        // A shiftable insertion within a single alignment changes individual
+        // raw correspondences, not the placement of the surrounding span.
+        None if !split => return true,
+        None => {
+            let Some(first) = runs.iter().find(|i| i.is_certain()) else {
+                return false;
+            };
+            let last = runs.iter().rfind(|i| i.is_certain()).unwrap();
+            (first.reference_start, last.reference_end())
+        }
+    };
+    if runs[0].is_match()
+        && runs[0].reference_start == lo
+        && runs
+            .last()
+            .is_some_and(|r| r.is_match() && r.reference_end() == hi)
+    {
+        return true;
+    }
+    // Both limits come from matched columns. Clip in reference order,
+    // advancing each raw cycle in the direction of its own observation.
+    let first = runs.partition_point(|r| r.reference_end() <= lo);
+    let end = runs.partition_point(|r| r.reference_start < hi);
+    let head = runs[first];
+    let skip = (lo - head.reference_start) as u32;
+    let start = raw_at(source, &head, skip);
+    let runs = &mut source.intervals;
+    runs.truncate(end);
+    runs.drain(..first);
+    runs[0].read_start = start;
+    runs[0].reference_start = lo;
+    runs[0].length -= skip;
+    let tail = runs.last_mut().unwrap();
+    tail.length = (hi - tail.reference_start) as u32;
+    true
+}
+
 impl SourceEvidence {
     fn observe(&mut self, selected: &AlignedSource, rival: &Hypothesis, close: bool) {
         if !retains_source(selected, rival) {
@@ -893,28 +940,43 @@ pub(crate) fn capture<'a>(
                 ..ev
             });
         }
-        for (selected, ev) in sources.iter_mut().zip(measured) {
+        let split = sources.len() > 1;
+        let mut measured = measured.into_iter();
+        sources.retain_mut(|selected| {
+            let ev = measured.next().unwrap();
+            let shared = ev.shared.as_ref().map(|mask| shared_ranges(selected, mask));
+            if direction_tie || !supported_span(selected, shared.as_deref(), split) {
+                return false;
+            }
+            // The original evidence decides which placement wins. Withheld
+            // columns cannot qualify the reported span for calling or supply
+            // a duplicate endpoint on the strength of a single common base.
             let atoms = aligned(selected);
+            if shared.is_some() && 2 * atoms < super::MIN_PLACEMENT_SCORE as u64 {
+                return false;
+            }
             let support = confidence(ev.runner, atoms);
-            selected.tied = direction_tie || ev.runner == Some(best.score);
+            selected.tied = ev.runner == Some(best.score);
+            selected.has_shared_coordinates = shared.is_some();
             selected.mapq = support.mapq(selected.tied);
             if atoms >= MIN_ALIGNED_COLUMNS
                 && direction.is_none_or(|margin| margin >= AGREEMENT_MARGIN)
             {
-                selected.acceptance = match ev.shared {
-                    None => Some(BaseAcceptance::Unrivaled),
-                    Some(mask) => {
-                        let shared = shared_ranges(selected, &mask);
-                        selected.has_shared_coordinates = !shared.is_empty();
-                        (!shared.is_empty()).then_some(BaseAcceptance::Shared(shared))
-                    }
-                };
+                selected.acceptance =
+                    Some(shared.map_or(BaseAcceptance::Unrivaled, BaseAcceptance::Shared));
             }
             #[cfg(any(test, feature = "diagnostics"))]
             diagnostics.sources.push(MapqEvidence {
                 observed_competitors: ev.count,
                 ..support
             });
+            true
+        });
+        // An unplaced fragment has no selected position in the archive.
+        // The observed competition remains available in the diagnostic trace.
+        if sources.is_empty() {
+            record.equal_best_distinct_identity = false;
+            record.mapq = 0;
         }
         record.sources = sources;
         #[cfg(any(test, feature = "diagnostics"))]
@@ -1116,6 +1178,26 @@ mod tests {
     }
 
     #[test]
+    fn a_common_span_must_supply_its_own_support() {
+        for n in [1, 11, 12, 19, 20] {
+            let r = run(vec![retained(3..43), retained(43 - n..80)], false);
+            let ev = r.evidence().fragment.unwrap();
+            assert_eq!(ev.best_competitor_score, Some(ev.best_score));
+            let r = r.as_record();
+            r.validate().unwrap();
+            if n < 12 {
+                assert!(r.sources.is_empty());
+                assert!(ReadRole::ALL
+                    .iter()
+                    .all(|&role| r.molecule_endpoint(role).is_none()));
+            } else {
+                assert_eq!(r.sources[0].reference_range(), 143 - u64::from(n)..143);
+                assert_eq!(r.sources[0].accepts(142), n >= 20);
+            }
+        }
+    }
+
+    #[test]
     fn retention_changes_do_not_move_endpoints_or_restore_disputed_columns() {
         let one = run(vec![retained(3..80)], false).into_record();
         let key = one.molecule_key(MoleculeGroupingPolicy::Coordinate);
@@ -1178,8 +1260,15 @@ mod tests {
                 4 => s.intervals[1].length -= 1,
                 _ => s.intervals[1].read_start[0] = Some(2),
             }
-            let record = run(vec![retained(3..80), b], false).into_record();
-            assert!(record.equal_best_distinct_identity, "case {k}");
+            let captured = run(vec![retained(3..80), b], false);
+            let ev = captured.evidence().fragment.unwrap();
+            assert_eq!(ev.best_competitor_score, Some(ev.best_score), "case {k}");
+            let record = captured.into_record();
+            assert_eq!(record.mapq, 0);
+            assert_eq!(
+                record.equal_best_distinct_identity,
+                !record.sources.is_empty()
+            );
             record.validate().unwrap();
         }
         let limited = run(vec![retained(3..80), retained(3..79)], true);
@@ -1248,7 +1337,9 @@ mod tests {
                 _ => third.sources[0].intervals[0].reference_start += 1,
             }
             let a = run(vec![pair(100, 300), pair(100, 800), third], false).into_record();
-            assert!(!a.sources[0].accepts(112));
+            assert!(a.sources.is_empty());
+            assert_eq!(a.mapq, 0);
+            assert!(!a.equal_best_distinct_identity);
         }
     }
 
@@ -1390,11 +1481,16 @@ mod tests {
             assert_eq!(r.sources[0].accepts(110), !move_first);
             assert_eq!(r.sources[0].mapq, if move_first { 2 } else { 60 });
             assert!(r.sources[0].accepts(310));
-            assert!(!r.sources[1].accepts(510));
-            assert_eq!(r.sources[1].mapq, 0);
+            assert_eq!(r.sources.len(), 1);
+            assert_eq!(r.certain_coordinate(ReadRole::R1, 43), None);
+            assert_eq!(r.certain_coordinate(ReadRole::R2, 79), Some(300));
             let ev = captured.evidence();
             assert_eq!(ev.sources[0].observed_competitors, u64::from(move_first));
-            assert_eq!(ev.sources[1].observed_competitors, 1);
+            assert_eq!(ev.sources.len(), 1);
+            assert_eq!(
+                ev.fragment.unwrap().observed_competitors,
+                1 + u64::from(move_first)
+            );
         }
     }
 
@@ -1403,13 +1499,14 @@ mod tests {
         let a = run(vec![pair(100, 880), pair(600, 880)], false).into_record();
         let b = run(vec![pair(600, 880), pair(100, 880)], false).into_record();
         assert_eq!(a, b);
-        assert_eq!(a.sources[0].intervals[0].reference_start, 100);
-        let MoleculeKeyDerivability::Complete(MoleculeKey::Pair([first, _])) =
+        assert_eq!(a.sources[0].reference_range(), 880..957);
+        let MoleculeKeyDerivability::Complete(MoleculeKey::OneMate(end)) =
             a.molecule_key(MoleculeGroupingPolicy::Coordinate)
         else {
-            panic!("missing pair key")
+            panic!("a disputed coordinate cannot be a duplicate endpoint")
         };
-        assert_eq!(first.unclipped_5p, 97);
+        assert_eq!(end.unclipped_5p, 960);
+        assert_eq!(a.molecule_endpoint(ReadRole::R1), None);
         assert_eq!((a.mapq, a.sources[0].mapq), (0, 0));
         assert!(a.sources[0].tied && a.equal_best_distinct_identity);
         assert!(!a.sources[0].accepts(100));
@@ -1417,7 +1514,11 @@ mod tests {
         let mut lower = pair(600, 880);
         lower.score -= 1;
         let c = run(vec![lower, pair(100, 880)], false).into_record();
-        assert_eq!(c.sources[0].intervals[0].reference_start, 100);
+        assert_eq!(c.sources[0].reference_range(), 880..957);
+        assert_eq!(
+            a.molecule_key(MoleculeGroupingPolicy::Coordinate),
+            c.molecule_key(MoleculeGroupingPolicy::Coordinate)
+        );
         assert!(!c.equal_best_distinct_identity);
     }
 
@@ -1465,7 +1566,8 @@ mod tests {
         let record = run(vec![single, discordant], false).into_record();
         assert_eq!(record.mapq, 4);
         assert_eq!(record.sources[0].mapq, 60);
-        assert_eq!(record.sources[1].mapq, 4);
+        assert_eq!(record.sources.len(), 1);
+        assert_eq!(record.molecule_endpoint(ReadRole::R2), None);
     }
 
     #[test]
@@ -1483,9 +1585,10 @@ mod tests {
         rival.score -= 1;
         let a = run(vec![q, rival], false).into_record();
         assert!(a.sources[0].accepts(100));
-        assert!(!a.sources[1].accepts(300));
+        assert_eq!(a.sources.len(), 1);
         assert_eq!(a.sources[0].mapq, 60);
-        assert!(a.sources[1].mapq < 20);
+        assert_eq!(a.molecule_endpoint(ReadRole::R2), None);
+        assert_eq!(a.mapq, 2);
     }
 
     #[test]
@@ -1506,9 +1609,10 @@ mod tests {
         rival.sources[0].intervals[0].reference_start += 10;
         rival.sources[1].intervals[0].reference_start += 10;
         let a = run(vec![q, rival], false).into_record();
-        assert!(!a.sources[0].accepts(110));
-        assert!(!a.sources[1].accepts(510));
-        assert!(a.sources[1].accepts(610));
+        assert_eq!(a.sources.len(), 1);
+        assert_eq!(a.sources[0].reference_range(), 600..677);
+        assert!(a.sources[0].accepts(610));
+        assert_eq!(a.molecule_endpoint(ReadRole::R1), None);
         assert_eq!(a.validate(), Ok(()));
     }
 
@@ -1526,7 +1630,19 @@ mod tests {
         );
         let evidence = result.evidence();
         assert_eq!(evidence.fragment.unwrap().observed_competitors, 2);
-        assert_eq!(evidence.sources[0].observed_competitors, 2);
+        assert!(evidence.sources.is_empty());
+        assert!(result.as_record().sources.is_empty());
+        let partial = run(
+            vec![
+                pair(100, 300),
+                pair(100, 300),
+                pair(100, 400),
+                pair(100, 500),
+            ],
+            false,
+        );
+        assert_eq!(partial.evidence().sources[0].observed_competitors, 2);
+        assert_eq!(partial.as_record().sources[0].reference_range(), 100..177);
     }
 
     #[test]

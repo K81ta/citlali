@@ -182,7 +182,9 @@ pub(in crate::mapper::engine) fn placement<'a>(
     // Keep the selected representative first on a tie.
     witnesses[1..].sort_unstable_by_key(|h| Reverse(h.score));
     diag::placement(|| PlacementTrace {
-        selected_relation: Some(relation(evidence.physical_overlap())),
+        selected_relation: Some(relation(
+            best.overlap_length().or(evidence.physical_overlap()),
+        )),
         witnesses,
         ..Default::default()
     });

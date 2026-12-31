@@ -380,9 +380,15 @@ fn clipping_each_mate_preserves_the_measured_endpoints_and_order() {
         let r = actual.as_record();
         assert_eq!(r.equal_best_distinct_identity, x == 91);
         let ends = &r.sources[0].intervals;
-        assert!(matches!(ends[0].length, 30 | 34));
-        assert_eq!(ends[1].reference_start, 90);
-        assert_eq!(ends[1].length, 24);
+        if x == 91 {
+            // A changed intercept leaves no aligned R2 cycle in common.
+            assert_eq!(ends.len(), 1);
+            assert_eq!(ends[0].length, 30);
+        } else {
+            assert_eq!(ends[0].length, 34);
+            assert_eq!(ends[1].reference_start, 90);
+            assert_eq!(ends[1].length, 24);
+        }
         let score = |r: &CapturedFragmentRecord<&[u8]>| {
             let m = r.evidence().fragment.as_ref().unwrap();
             (m.best_score, m.best_competitor_score)

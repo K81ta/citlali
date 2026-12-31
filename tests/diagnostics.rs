@@ -172,6 +172,30 @@ fn summary(run: &Path) -> Value {
     serde_json::from_slice(&fs::read(run.join("summary.json")).unwrap()).unwrap()
 }
 
+// The archive has no tie flag without a placement. The trace still has
+// the measured competitors, including their individual scores.
+fn assert_unplaced_tie(fragment: &Value) {
+    let report = &fragment["report"];
+    assert_eq!(report["mapped"], false);
+    assert_eq!(report["equal_best_distinct_identity"], false);
+    assert_eq!(report["segments"], serde_json::json!([]));
+    assert_eq!(report["transitions"], serde_json::json!([]));
+    let evidence = &report["mapq_evidence"];
+    let best = evidence["best_score"].as_i64().unwrap();
+    assert_eq!(evidence["best_competitor_score"], best);
+    let witnesses = fragment["mapping"]["placement"]["witnesses"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        witnesses.len() as u64,
+        evidence["observed_competitors"].as_u64().unwrap() + 1
+    );
+    assert_eq!(witnesses[0]["score"], best);
+    assert!(witnesses[1..]
+        .iter()
+        .any(|w| w["score"] == best && w["components"] != witnesses[0]["components"]));
+}
+
 #[test]
 fn trace_reproduces_the_production_run_and_its_coverage() {
     let temp = tempfile::tempdir().unwrap();
@@ -264,7 +288,8 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
             let transitions = report["transitions"].as_array().unwrap();
             assert_eq!(transitions.len(), sources.len() - 1);
         } else {
-            assert!(report["mapq_evidence"].is_null() && sources.is_empty());
+            assert!(complete(&report["mapq_evidence"]));
+            assert_unplaced_tie(fragment);
         }
         assert!(fragment["quantification"]["route"].is_string());
     }
@@ -292,9 +317,7 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
     }
     assert!(remerged > 0);
     assert!(some(&|f| f["quantification"]["duplicate_of"].is_u64()));
-    assert!(some(
-        &|f| f["report"]["equal_best_distinct_identity"] == true
-    ));
+    assert!(some(&|f| f["report"]["mapped"] == false));
     assert!(some(
         &|f| f["report"]["physical_resolution"] == "adapter_supported"
     ));
@@ -305,8 +328,7 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
     assert!(some(&|f| {
         !f["mapping"]["placement"].is_null()
             && f["report"]["physical_resolution"] == "direct_overlap"
-            && f["report"]["equal_best_distinct_identity"] == true
-            && f["report"]["segments"][0]["mapq"] == 0
+            && f["report"]["mapped"] == false
     }));
 }
 
@@ -429,11 +451,7 @@ fn only_observed_competitors_set_the_margin_even_on_repetitive_reads() {
     }
     let report = &crowded["report"];
     assert_eq!(report["search_limited"], true);
-    assert_eq!(report["equal_best_distinct_identity"], true);
-    assert_eq!(report["segments"][0]["mapq"], 0);
-    let evidence = &report["mapq_evidence"];
-    assert_eq!(evidence["best_competitor_score"], evidence["best_score"]);
-    assert!(evidence["observed_competitors"].as_u64().unwrap() > 0);
+    assert_unplaced_tie(crowded);
 }
 
 #[test]
@@ -512,9 +530,7 @@ fn repeated_mate_placements_reach_the_anchor_budget() {
     assert!(witnesses(&observed[0]) > 1);
     assert!(witnesses(&enlarged[0]) > witnesses(&observed[0]));
     for record in [&observed[0], &enlarged[0]] {
-        assert_eq!(record["report"]["equal_best_distinct_identity"], true);
-        let evidence = &record["report"]["mapq_evidence"];
-        assert_eq!(evidence["best_score"], evidence["best_competitor_score"]);
+        assert_unplaced_tie(record);
     }
 }
 
@@ -618,9 +634,68 @@ fn state_dependent_masks_count_only_retention_sensitive_ties() {
         let fragments = trace(&output);
         assert_eq!(fragments.len(), 2);
         for (f, count) in fragments.iter().zip([expected, 0]) {
-            assert_eq!(f["report"]["segments"][0]["mapq"], 0);
+            assert_unplaced_tie(f);
             assert_eq!(f["mapping"]["masked_atoms"]["state_dependent"], count);
         }
         assert!(coverage(&output).is_empty());
     }
+}
+
+#[test]
+fn tied_mate_keeps_fragment_competition_and_only_the_fixed_source_evidence() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let fixture = include_str!("fixtures/tied-mate-methylation.fa");
+    let core = |i| &fixture.lines().nth(i).unwrap()[50..175];
+    let (fixed, cpg, tpg) = (core(7), core(9), core(11));
+    fs::write(
+        root.join("ref.fa"),
+        format!(">fixed\n{fixed}\n>a\n{cpg}\n>b\n{tpg}\n"),
+    )
+    .unwrap();
+    prepare_index(root, &["-i", "meth"]);
+    let quality = "I".repeat(fixed.len());
+    let mut reads = [String::new(), String::new()];
+    for (label, copy) in [("m", cpg), ("u", tpg)] {
+        let mate = sequence::reverse_complement(copy.as_bytes());
+        let mate = std::str::from_utf8(&mate).unwrap();
+        for (fq, seq) in reads.iter_mut().zip([fixed, mate]) {
+            *fq += &format!("@{label}\n{seq}\n+\n{quality}\n");
+        }
+    }
+    for (name, fq) in ["r1.fq", "r2.fq"].into_iter().zip(reads) {
+        fs::write(root.join(name), fq).unwrap();
+    }
+    diagnose(root, "trace", &["-t", "1"]);
+    let fragments = trace(&root.join("trace"));
+    assert_eq!(fragments.len(), 2);
+    for fragment in &fragments {
+        let report = &fragment["report"];
+        assert_eq!(report["mapped"], true);
+        assert_eq!(report["equal_best_distinct_identity"], true);
+        assert_eq!(report["transitions"], serde_json::json!([]));
+        let evidence = &report["mapq_evidence"];
+        let score = evidence["best_score"].as_i64().unwrap();
+        assert_eq!(evidence["best_competitor_score"], score);
+        let witnesses = fragment["mapping"]["placement"]["witnesses"]
+            .as_array()
+            .unwrap();
+        for contig in ["a", "b"] {
+            assert!(witnesses.iter().any(|w| w["score"] == score
+                && w["components"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c["contig"] == contig)));
+        }
+        let [source] = report["segments"].as_array().unwrap().as_slice() else {
+            panic!("only the fixed source should be reported")
+        };
+        assert_eq!(source["contig"], "fixed");
+        assert!(source["mapq"].as_u64().unwrap() >= 20);
+        assert_eq!(source["evidence"]["aligned_atoms"], fixed.len());
+        assert_eq!(source["evidence"]["best_score"], score);
+        assert_ne!(source["evidence"]["best_competitor_score"], score);
+    }
+    assert_eq!(fragments[0]["report"], fragments[1]["report"]);
 }

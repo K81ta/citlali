@@ -316,7 +316,12 @@ fn check_deletion_competition(reversed: bool) {
             }
         );
         let record = pipeline.finish(job, ctx, 500, &mut events).unwrap();
-        assert_eq!(record.as_record().mapq, if paired { 0 } else { 8 });
+        // Both competitors were measured. Neither identifies a common
+        // coordinate, including the single-read case with a small margin.
+        let measured = record.evidence().fragment.unwrap();
+        assert_eq!(measured.mapq(paired), if paired { 0 } else { 8 });
+        assert!(record.as_record().sources.is_empty());
+        assert_eq!(record.as_record().mapq, 0);
     }
 }
 
@@ -388,7 +393,9 @@ fn a_discovered_deletion_competes_with_an_isolated_substitution() {
                 .any(|h| h.score == 312 && h.sources[0].contig_id == id));
         }
         let record = pipeline.finish(job, ctx, 500, &mut events).unwrap();
-        assert!(record.as_record().equal_best_distinct_identity);
+        let ev = record.evidence().fragment.unwrap();
+        assert_eq!(ev.best_competitor_score, Some(ev.best_score));
+        assert!(record.as_record().sources.is_empty());
         assert_eq!(record.as_record().mapq, 0);
         if mode == AnalysisMode::Dna {
             let paired = pair(&query, 115, &[48, 57, 65]);
@@ -447,7 +454,7 @@ fn a_perfect_representative_cannot_discard_informative_raw_tails() {
                 interpreter.interpret_meth(raw)
             },
         );
-        assert_eq!(job.parts[0].bases, repeat);
+        assert_eq!(&job.parts[0].bases[35..115], repeat);
         let mut pipeline = Pipeline::default();
         pipeline
             .search(std::slice::from_mut(&mut job), ctx)
@@ -458,33 +465,23 @@ fn a_perfect_representative_cannot_discard_informative_raw_tails() {
         short
             .hits
             .retain(|h| h.overlap_length() == Some(repeat.len()));
-        assert_eq!(
-            short.hits[0].score,
-            2 * 160 - 2 * 8 - 2 * residual::CLIP_OPEN
-        );
-        // A unique exact representative does not resolve the
-        // disagreement between the two observations.
-        assert_eq!(short.hits[0].score, short.hits[1].score);
-        // The observed tails make the two physical placements tie.
-        // Select the same digest even if FASTA order is reversed.
-        let tied: Vec<_> = short
+        // A placement restricted to the short contig must still pay for
+        // the two disagreements and both missing tails. Partial and split
+        // placements on the long contig can now explain additional cycles,
+        // but none may beat the complete separated pair.
+        let restricted = short
             .hits
             .iter()
-            .take_while(|h| h.score == short.hits[0].score)
-            .map(|h| h.sources[0].contig_id)
-            .collect();
-        assert!(tied.contains(&0) && tied.contains(&1));
-        assert_eq!(
-            tied[0],
-            reference
-                .contigs()
-                .iter()
-                .min_by_key(|c| c.m5)
-                .unwrap()
-                .internal_id
-        );
+            .find(|h| h.sources.len() == 1 && h.sources[0].contig_id == 0)
+            .unwrap();
+        assert_eq!(restricted.score, 2 * 160 - 2 * 8 - 2 * residual::CLIP_OPEN);
+        assert!(short.hits[0].score < 4 * 115);
         let record = pipeline.finish(job, ctx, 500, &mut events).unwrap();
         assert!(events.alternative_geometry);
+        assert_eq!(
+            record.evidence().fragment.as_ref().unwrap().best_score,
+            crate::mapper::mapq::fixed_score(4 * 115)
+        );
         let record = record.as_record();
         assert_eq!(record.physical.fragment_length, None);
         assert_eq!(record.sources[0].contig_id, 1);
@@ -697,9 +694,10 @@ fn opposing_conversion_is_checked_even_if_cpg_conversion_breaks_its_keys() {
             .finish(job, ctx, 1000, &mut Events::default())
             .unwrap();
         let r = record.as_record();
-        assert!(r.equal_best_distinct_identity);
+        let ev = record.evidence().fragment.unwrap();
+        assert_eq!(ev.support_cap, 0);
         assert_eq!(r.mapq, 0);
-        assert!(r.sources[0].acceptance.is_none());
+        assert!(r.sources.is_empty());
     }
 }
 
@@ -778,9 +776,10 @@ fn opposite_conversion_cannot_change_the_sample_of_a_repetitive_run() {
             None,
         );
         let r = record.as_record();
-        assert!(r.search_limited && r.equal_best_distinct_identity);
+        let ev = record.evidence().fragment.unwrap();
+        assert_eq!(ev.best_competitor_score, Some(ev.best_score));
+        assert!(r.search_limited && r.sources.is_empty());
         assert_eq!(r.mapq, 0);
-        assert!(r.sources[0].acceptance.is_none());
         let starts = job
             .anchors
             .iter()
@@ -1198,20 +1197,22 @@ fn direction_support_uses_shared_columns_once_and_never_nominates_a_path() {
             assert!(captured.evidence().fragment.is_none());
             continue;
         }
+        let measured = captured.evidence().fragment.as_ref().unwrap();
+        assert!(!record.equal_best_distinct_identity);
         if margin == 0 {
+            assert_eq!(measured.support_cap, 0);
+            assert!(record.sources.is_empty());
             assert_eq!(
                 key,
-                MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::EqualBest)
+                MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::NoPlacement)
             );
         } else {
             assert!(matches!(key, MoleculeKeyDerivability::Complete(_)));
+            assert_eq!(record.sources[0].chemistry, chemistry);
+            assert_eq!(record.sources[0].mapq, record.mapq);
+            assert!(!record.sources[0].tied);
+            assert!(record.sources[0].acceptance.is_some());
         }
-        assert_eq!(record.sources[0].chemistry, chemistry);
-        assert_eq!(record.sources[0].mapq, record.mapq);
-        assert_eq!(record.equal_best_distinct_identity, margin == 0);
-        assert_eq!(record.sources[0].tied, margin == 0);
-        assert_eq!(record.sources[0].acceptance.is_some(), margin > 0);
-        let measured = captured.evidence().fragment.as_ref().unwrap();
         assert_eq!(measured.observed_competitors, 0);
         assert_eq!(measured.best_competitor_score, None);
     }
@@ -1267,17 +1268,26 @@ fn independent_conversions_compete_even_when_each_path_identifies_its_chemistry(
             .finish(job, ctx, 100, &mut Events::default())
             .unwrap();
         let record = captured.as_record();
-        let source = &record.sources[0];
         let ev = captured.evidence().fragment.as_ref().unwrap();
         assert_eq!(ev.best_score, crate::mapper::mapq::fixed_score(4 * 72));
         if mode == AnalysisMode::Meth {
-            let evidence = FragmentEvidenceView::new(raw, &interpretation);
-            assert!(fragment::direction_margin(ctx, evidence, &record.sources) > 0);
+            assert!(ev.support_cap > 0);
             assert_eq!(ev.best_competitor_score, Some(ev.best_score));
-            assert!(record.equal_best_distinct_identity);
             assert_eq!(record.mapq, 0);
-            assert!(source.acceptance.is_none());
+            assert!(record.sources.is_empty());
         } else {
+            let evidence = FragmentEvidenceView::new(raw, &interpretation);
+            assert!(
+                fragment::direction_margin(
+                    MapperRunContext {
+                        mode: AnalysisMode::Meth,
+                        ..ctx
+                    },
+                    evidence,
+                    &record.sources
+                ) > 0
+            );
+            let source = &record.sources[0];
             assert_eq!(source.contig_id, u64::from(mode == AnalysisMode::MethPbat));
             assert!(record.mapq > 0 && source.acceptance.is_some());
         }
@@ -1359,12 +1369,12 @@ fn movable_insertions_and_disputed_breakpoints_do_not_identify_conversion() {
             Some(ctx),
         );
         let record = captured.as_record();
-        assert!(record.equal_best_distinct_identity);
+        assert!(record.sources.is_empty());
         assert_eq!(record.mapq, 0);
-        assert!(record.sources[0].acceptance.is_none());
+        assert_eq!(captured.evidence().fragment.unwrap().support_cap, 0);
         assert_eq!(
             record.molecule_key(MoleculeGroupingPolicy::Coordinate),
-            MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::EqualBest)
+            MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::NoPlacement)
         );
         assert_eq!(
             captured
@@ -1375,5 +1385,117 @@ fn movable_insertions_and_disputed_breakpoints_do_not_identify_conversion() {
                 .observed_competitors,
             0
         );
+    }
+}
+
+#[test]
+fn crossing_origins_preserve_the_same_observations_in_both_searches() {
+    use crate::fragment::End3p;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("idx");
+    let fasta = dir.path().join("ref.fa");
+    std::fs::write(&fasta, [b">ref\n".as_slice(), TEMPLATE].concat()).unwrap();
+    crate::reference::prepare_reference(&fasta, &root).unwrap();
+    let reference = CanonicalReference::open(&root).unwrap();
+    let left = &TEMPLATE[17..120];
+    let right: Vec<_> = TEMPLATE[10..115]
+        .iter()
+        .rev()
+        .copied()
+        .map(crate::output::complement_base)
+        .collect();
+    let batch = super::super::regression::adapter_pair(left, &right);
+    let raw = batch.fragment(0).unwrap();
+    let interpreter = FragmentInterpreter::new([MateAdapter::None; 2])
+        .with_trim_lengths_3p([3, 2], End3p::Fragment);
+    let ctx = MapperRunContext {
+        reference: &reference,
+        index: &[],
+        mode: AnalysisMode::Dna,
+        interpreter,
+    };
+    let job = Job::new(raw, interpreter.interpret(raw));
+    let [joint, a, b] = job.parts.as_slice() else {
+        panic!()
+    };
+    assert_eq!(joint.bases, &TEMPLATE[10..120]);
+    assert_eq!(joint.raw[0], [None, Some(104)]);
+    assert_eq!(joint.raw[109], [Some(102), None]);
+    let arm = Arm {
+        orientation: GenomicOrientation::Forward,
+        chemistry: ChemistryComparison::Dna,
+    };
+    let place = |q: &Query, start| {
+        Hypothesis::new(
+            0,
+            vec![q
+                .source(&reference, arm, start, 0..q.raw.len(), &[])
+                .unwrap()],
+        )
+    };
+    let direct = place(joint, 10);
+    let (resolved, merged) = job.merge(&place(a, 17), &place(b, 10)).unwrap();
+    assert_eq!(direct.overlap_length(), Some(98));
+    assert_eq!(resolved.length(), None);
+    assert_eq!(direct.sources, merged);
+    assert_eq!(
+        fragment::score(
+            ctx,
+            FragmentEvidenceView::new(raw, &job.interpretation),
+            &direct.sources
+        ),
+        416
+    );
+    assert_eq!(
+        fragment::score(ctx, FragmentEvidenceView::new(raw, &resolved), &merged),
+        416
+    );
+}
+
+#[test]
+fn a_shared_adapter_prefix_is_not_evidence_of_external_clipping() {
+    let core = &TEMPLATE[..90];
+    let reverse: Vec<_> = core
+        .iter()
+        .rev()
+        .copied()
+        .map(crate::output::complement_base)
+        .collect();
+    let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+    for tail in [b"A".as_slice(), b"AGATC", b"AGATCGGAAGAGC"] {
+        let batch = super::super::regression::adapter_pair(
+            &[core, tail, b"T"].concat(),
+            &[reverse.as_slice(), tail, b"T"].concat(),
+        );
+        let raw = batch.fragment(0).unwrap();
+        let job = Job::new(raw, interpreter.interpret(raw));
+        assert_eq!(job.interpretation.length(), Some(90));
+        assert_eq!(job.parts[0].bases, core);
+    }
+}
+
+#[test]
+fn conversion_state_in_either_overhang_cannot_change_spacing_or_template() {
+    let core = &TEMPLATE[..90];
+    let reverse: Vec<_> = core
+        .iter()
+        .rev()
+        .copied()
+        .map(crate::output::complement_base)
+        .collect();
+    let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+    for tail in [b"CGAAAA", b"TGAAAA", b"CAAAAA", b"TAAAAA"] {
+        for (other, length) in [(b"TGAAAA", 90), (b"AGAAAA", 102)] {
+            for [a, b] in [[tail, other], [other, tail]] {
+                let batch = super::super::regression::adapter_pair(
+                    &[core, a].concat(),
+                    &[reverse.as_slice(), b].concat(),
+                );
+                let raw = batch.fragment(0).unwrap();
+                let job = Job::new(raw, interpreter.interpret_meth(raw));
+                assert_eq!(job.parts[0].bases.len(), length);
+                assert_eq!(job.interpretation.length(), (length == 90).then_some(90));
+            }
+        }
     }
 }

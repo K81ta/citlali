@@ -1,6 +1,6 @@
 //! Join the suffix of one mate's path to the prefix of the other.
 //! Each shared run must describe the same operation at the same reference
-//! coordinates and imply the same fragment length, even across a split.
+//! coordinates and imply the same relative offset, even across a split.
 use super::emit::{self, Hypothesis};
 use super::{Arm, GenomicOrientation};
 use crate::fragment_record::{AlignedInterval, AlignedOp, AlignedSource};
@@ -125,10 +125,10 @@ fn join_source(
     })
 }
 
-// A partial arm or a repeated sequence must not wrap past a physical
-// end or put two distinct junctions on the same observation.
+// In R1 coordinates R2 can start below zero. Distinct junctions must
+// still be monotone. The caller applies independently known end masks.
 fn ordered(sources: &[AlignedSource], length: usize) -> bool {
-    let mut end = 0;
+    let mut end = i64::MIN;
     for s in sources {
         let forward = s.orientation == GenomicOrientation::Forward;
         for i in 0..s.intervals.len() {
@@ -141,21 +141,18 @@ fn ordered(sources: &[AlignedSource], length: usize) -> bool {
                 continue;
             }
             let start = if let Some(r) = run.read_range(ReadRole::R1, !forward) {
-                r.start as usize
+                r.start as i64
             } else {
                 let r = run.read_range(ReadRole::R2, forward).unwrap();
-                let Some(start) = length.checked_sub(r.end as usize) else {
-                    return false;
-                };
-                start
+                length as i64 - r.end as i64
             };
             if start < end {
                 return false;
             }
-            end = start + run.length as usize;
+            end = start + i64::from(run.length);
         }
     }
-    end <= length
+    true
 }
 
 /// Only intersecting intervals on the same oriented reference can

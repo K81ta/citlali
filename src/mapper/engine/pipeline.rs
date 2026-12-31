@@ -8,7 +8,7 @@ use super::residual::{self, Diagonal};
 use super::stats::Events;
 use super::verify::Prepared;
 use super::{fragment, overlap};
-use super::{Arm, GenomicOrientation, Penalties, MAX_BASES};
+use super::{Arm, GenomicOrientation, Penalties, MAX_BASES, MIN_PLACEMENT_SCORE};
 use crate::fragment::{FragmentEvidenceView, FragmentInterpretation};
 use crate::fragment_record::{
     AlignedInterval, AlignedOp, AlignedSource, AnalysisMode, CapturedFragmentRecord,
@@ -280,16 +280,19 @@ impl<'a> Job<'a> {
         if let Some(length) = provisional {
             interpretation = interpretation.with_reference_length(length);
         }
+        let spacing = interpretation.length().filter(|_| raw.reads().len() == 2);
+        interpretation = interpretation.resolve_ends(raw);
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
         let mut parts = Vec::with_capacity(raw.reads().len());
 
         let mask = evidence.mapping_mask();
-        if let Some(length) = evidence.physical_overlap() {
-            let mut merged = Query::joint(length);
+        if let Some(spacing) = spacing {
+            let observations = evidence.observations_at(spacing);
+            let mut merged = Query::joint(observations.len());
             let mut previous = None;
-            for (pos, a, b) in evidence.physical_observations() {
+            for (pos, offsets) in observations {
                 let raw = ReadRole::ALL.map(|role| {
-                    [a, b][role.index()]
+                    offsets[role.index()]
                         .filter(|&n| mask.retains(role, n as u64))
                         .map(|n| n as u32)
                 });
@@ -407,7 +410,7 @@ impl Choices {
         score: i32,
         sources: Vec<AlignedSource>,
     ) {
-        if score >= 24 {
+        if score >= MIN_PLACEMENT_SCORE {
             self.offer(
                 evidence.map_or(score, |e| fragment::score(ctx, e, &sources)),
                 sources,
@@ -592,8 +595,10 @@ impl Pipeline {
         events.dp = self.corridor.dp_calls() != dp;
         events.search_limited = result.limited;
         let mut interpretation = job.interpretation;
-        if let Some(length) = result.hits.first().and_then(Hypothesis::overlap_length) {
-            interpretation = interpretation.with_reference_length(length);
+        if let Some(spacing) = result.hits.first().and_then(Hypothesis::overlap_length) {
+            interpretation = interpretation
+                .with_reference_length(spacing)
+                .resolve_ends(job.raw);
         }
         let evidence = FragmentEvidenceView::new(job.raw, &interpretation);
         let captured = emit::capture(

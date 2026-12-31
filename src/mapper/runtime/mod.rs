@@ -786,11 +786,14 @@ mod tests {
         let artifact = dir.path().join("reference.ref");
         let reads = dir.path().join("reads.fq");
         let informative = "GTAGTTCACTAGCGGATCCTGTCGCAGTACGTTGCTACGATGCCA";
+        // A fully retained read cannot identify a conversion in the
+        // non-directional assay. Give it a non-CpG conversion as well.
+        let converted = informative.replacen("CA", "TA", 1);
         fs::write(&fasta, format!(">chr1\nCCCCNNACGTACGTNN{informative}\n")).unwrap();
         fs::write(
             &reads,
             format!(
-                "@short\nACGTACGT\n+\n!!!!!!!!\n@informative\n{informative}\n+\n{}\n",
+                "@short\nACGTACGT\n+\n!!!!!!!!\n@informative\n{informative}\n+\n{0}\n@converted\n{converted}\n+\n{0}\n",
                 "I".repeat(informative.len())
             ),
         )
@@ -831,7 +834,12 @@ mod tests {
             assert_eq!(records[0].state(), MappingState::Unmapped);
             assert!(!records[0].search_limited);
             assert_eq!(records[1].qname, b"informative");
-            assert_eq!(records[1].state(), MappingState::Mapped);
+            if mode == AnalysisMode::Meth {
+                assert_eq!(records[1].state(), MappingState::Unmapped);
+                assert_eq!(records[2].state(), MappingState::Mapped);
+            } else {
+                assert_eq!(records[1].state(), MappingState::Mapped);
+            }
         }
     }
 
@@ -1004,11 +1012,16 @@ mod tests {
             let source = &record.sources[0];
             let range = source.reference_range();
             assert_eq!(range.start, filler.len() as u64);
-            assert!(range.end >= start + 30);
             let mapq = source.mapq;
             if copies == 1 {
+                assert!(range.end >= start + 30);
                 assert!(mapq >= 20);
             } else {
+                assert_eq!(range.end, filler.len() as u64 + 89);
+                assert!(source
+                    .mate_alignments(crate::input::ReadRole::R2)
+                    .next()
+                    .is_none());
                 assert!(record.equal_best_distinct_identity);
                 assert_eq!(mapq, 0);
             }

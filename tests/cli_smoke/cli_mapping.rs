@@ -11,6 +11,25 @@ use workflow::{
     assert_same_file, export, read_report, run_read, sample_reference, write_pair, PAIRED_REFERENCE,
 };
 
+fn assert_unplaced_pair(records: &[noodles_bam::Record]) {
+    assert_eq!(records.len(), 2);
+    for (mate, record) in records.iter().enumerate() {
+        let flags = record.flags();
+        assert!(flags.is_segmented() && !flags.is_properly_segmented());
+        assert_eq!(flags.is_first_segment(), mate == 0);
+        assert_eq!(flags.is_last_segment(), mate == 1);
+        assert!(flags.is_unmapped() && flags.is_mate_unmapped());
+        assert!(record.reference_sequence_id().is_none() && record.alignment_start().is_none());
+        assert!(
+            record.mate_reference_sequence_id().is_none()
+                && record.mate_alignment_start().is_none()
+        );
+        assert!(record.cigar().is_empty());
+        assert_eq!(record.mapping_quality().unwrap().get(), 0);
+        assert_eq!(record.template_length(), 0);
+    }
+}
+
 fn run_mate_gap_case(
     root: &Path,
     gap: usize,
@@ -444,6 +463,10 @@ fn repetitive_mates_find_the_joint_origin_and_its_competitor() {
         let header = bam.read_header().unwrap();
         let records: Vec<_> = bam.records().map(Result::unwrap).collect();
         assert_eq!(records.len(), 2);
+        if copies == 2 {
+            assert_unplaced_pair(&records);
+            continue;
+        }
         let id = records[0].reference_sequence_id().unwrap().unwrap();
         assert!(header
             .reference_sequences()
@@ -457,7 +480,7 @@ fn repetitive_mates_find_the_joint_origin_and_its_competitor() {
                 usize::from(record.alignment_start().unwrap().unwrap()),
                 start
             );
-            assert_eq!(record.mapping_quality().unwrap().get() == 0, copies == 2);
+            assert!(record.mapping_quality().unwrap().get() > 0);
         }
     }
 }
@@ -574,7 +597,13 @@ fn repetitive_seeds_retain_their_raw_offsets_after_reference_supported_read_thro
     let counts = &report["mapping_summary"]["counts"];
     assert_eq!(counts["physical"]["reference_resolved"], 1);
     assert_eq!(counts["physical"]["short_insert"], 1);
-    assert_eq!(counts["equal_best_distinct_identity"], 1);
+    assert_eq!(counts["equal_best_distinct_identity"], 0);
+    assert_eq!(report["mapping_summary"]["mapped"], 0);
+    let mut bam = noodles_bam::io::reader::Builder
+        .build_from_path(output.join("alignments.bam"))
+        .unwrap();
+    bam.read_header().unwrap();
+    assert_unplaced_pair(&bam.records().map(Result::unwrap).collect::<Vec<_>>());
 }
 
 #[test]
@@ -705,39 +734,24 @@ fn converted_seed_decoys_cannot_make_a_true_tie_confident() {
             bam.read_header().unwrap();
             let records: Vec<_> = bam.records().map(Result::unwrap).collect();
             assert_eq!(records.len(), 2, "{case} {mode}");
-            for (record, pos) in records.iter().zip([121, 165]) {
-                let contig = record.reference_sequence_id().unwrap().unwrap();
-                // Converted copies have identical physical scores. Their
-                // names and digests, not the FASTA ordinal, select the display.
-                let display = canonical
-                    .contigs()
-                    .iter()
-                    .min_by_key(|c| (c.m5, &c.name))
-                    .unwrap();
-                assert_eq!(
-                    canonical.contigs()[contig].name,
-                    display.name,
-                    "{case} {mode}"
-                );
-                let leading_clip = record.cigar().iter().next().unwrap().unwrap();
-                let offset = if leading_clip.kind() == Kind::SoftClip {
-                    leading_clip.len()
-                } else {
-                    0
-                };
-                assert_eq!(
-                    usize::from(record.alignment_start().unwrap().unwrap()) - offset,
-                    pos,
-                    "{case} {mode}"
-                );
-                let mapq = record.mapping_quality().unwrap().get();
-                if case == "late-high" {
-                    // Sampling can hide the last copy from the overlap search.
-                    // The unresolved competitor must still prevent a call.
-                    assert!(mapq < 20, "{case} {mode} MAPQ {mapq}");
-                } else if tied {
-                    assert_eq!(mapq, 0, "{case} {mode}");
-                } else {
+            if tied {
+                assert_unplaced_pair(&records);
+            } else {
+                for (record, pos) in records.iter().zip([121, 165]) {
+                    let contig = record.reference_sequence_id().unwrap().unwrap();
+                    assert_eq!(canonical.contigs()[contig].name, "true-a");
+                    let leading_clip = record.cigar().iter().next().unwrap().unwrap();
+                    let offset = if leading_clip.kind() == Kind::SoftClip {
+                        leading_clip.len()
+                    } else {
+                        0
+                    };
+                    assert_eq!(
+                        usize::from(record.alignment_start().unwrap().unwrap()) - offset,
+                        pos,
+                        "{case} {mode}"
+                    );
+                    let mapq = record.mapping_quality().unwrap().get();
                     assert!(mapq >= 20, "{case} {mode} MAPQ {mapq}");
                 }
             }
@@ -747,17 +761,17 @@ fn converted_seed_decoys_cannot_make_a_true_tie_confident() {
             )
             .read_to_string(&mut coverage)
             .unwrap();
-            // Even when retained Cs select the displayed copy, they do not
-            // resolve the tie for confidence or methylation.
             let withheld = tied;
-            if case != "late-high" {
-                let report = read_report(&output, "run");
-                assert_eq!(
-                    report["mapping_summary"]["counts"]["equal_best_distinct_identity"],
-                    u64::from(tied),
-                    "{case} {mode}"
-                );
-            }
+            let report = read_report(&output, "run");
+            assert_eq!(
+                report["mapping_summary"]["mapped"],
+                u64::from(!tied),
+                "{case} {mode}"
+            );
+            assert_eq!(
+                report["mapping_summary"]["counts"]["equal_best_distinct_identity"], 0,
+                "{case} {mode}"
+            );
             assert_eq!(
                 coverage.is_empty(),
                 withheld,
@@ -822,9 +836,10 @@ fn tied_pbat_chimera_counts_only_the_fixed_source_once_across_copies() {
         serde_json::json!(mapq)
     );
     let per_contig = &report["execution_summary"]["per_contig"];
-    assert_eq!(per_contig["multi_contig_fragments"], 2);
+    assert_eq!(per_contig["multi_contig_fragments"], 0);
     let rows = per_contig["contigs"].as_array().unwrap();
-    assert!(rows.iter().all(|row| row["mapped_fragments"] == 0));
+    assert_eq!(rows[0]["mapped_fragments"], 2);
+    assert!(rows[1..].iter().all(|row| row["mapped_fragments"] == 0));
     assert_eq!(rows[0]["name"], "fixed");
     assert!(
         rows[0]["context_calls"]["cg"]["unmethylated"]
@@ -836,12 +851,13 @@ fn tied_pbat_chimera_counts_only_the_fixed_source_once_across_copies() {
         .build_from_path(out.join("alignments.bam"))
         .unwrap();
     let header = bam.read_header().unwrap();
-    let mut supplementary = 0;
-    for record in bam.record_bufs(&header).map(Result::unwrap) {
-        // Only the repeat has MAPQ 0, but the tie is flagged on every record.
-        let fixed = record.reference_sequence_id() == Some(0);
-        assert_eq!(record.mapping_quality().unwrap().get() >= 20, fixed);
-        assert_eq!(record.mapping_quality().unwrap().get() == 0, !fixed);
+    let records: Vec<_> = bam.record_bufs(&header).map(Result::unwrap).collect();
+    assert_eq!(records.len(), 4);
+    for record in records {
+        assert_eq!(record.reference_sequence_id(), Some(0));
+        assert!(!record.flags().is_unmapped() && !record.flags().is_supplementary());
+        assert!(record.mapping_quality().unwrap().get() >= 20);
+        assert!(record.data().get(b"SA").is_none());
         assert_eq!(
             record.data().get(b"ZT"),
             Some(&noodles_sam::alignment::record_buf::data::field::Value::from(1u8))
@@ -851,13 +867,11 @@ fn tied_pbat_chimera_counts_only_the_fixed_source_once_across_copies() {
             record.flags().is_duplicate(),
             record.name().unwrap() == "second"
         );
-        supplementary += usize::from(record.flags().is_supplementary());
         assert_eq!(
             record.data().get(b"YD"),
             Some(&noodles_sam::alignment::record_buf::data::field::Value::from("r"))
         );
     }
-    assert!(supplementary > 0);
     let mut coverage = String::new();
     flate2::read::MultiGzDecoder::new(fs::File::open(out.join("methylation.cov.gz")).unwrap())
         .read_to_string(&mut coverage)
@@ -883,7 +897,11 @@ fn tied_mate_retention_cannot_change_duplicate_endpoints_or_r1_counts() {
     let (fixed, cpg, tpg) = (core(7), core(9), core(11));
     assert_eq!((&cpg[49..51], &tpg[49..51]), (&b"CG"[..], &b"TG"[..]));
     let mut key = None;
-    for order in [[tpg, cpg], [cpg, tpg]] {
+    let states = [[("m", cpg), ("u", tpg)], [("u", tpg), ("m", cpg)]];
+    for (order, reads) in [[tpg, cpg], [cpg, tpg]]
+        .into_iter()
+        .flat_map(|order| states.map(|reads| (order, reads)))
+    {
         let dir = tempfile::tempdir().unwrap();
         let fasta = dir.path().join("ref.fa");
         let index = dir.path().join("ref");
@@ -907,7 +925,7 @@ fn tied_mate_retention_cannot_change_duplicate_endpoints_or_r1_counts() {
         let files = ["r1", "r2"].map(|name| dir.path().join(name));
         for (mate, path) in files.iter().enumerate() {
             let mut fq = Vec::new();
-            for (label, copy) in [("m", cpg), ("u", tpg)] {
+            for (label, copy) in reads {
                 let bases = if mate == 0 {
                     fixed.to_vec()
                 } else {
@@ -934,22 +952,72 @@ fn tied_mate_retention_cannot_change_duplicate_endpoints_or_r1_counts() {
                 .unwrap();
         for _ in 0..2 {
             let record = archive.next_record().unwrap().unwrap();
-            assert_eq!(record.sources.len(), 2);
-            assert!(record.sources[0].mapq >= 20 && record.sources[1].tied);
+            assert_eq!(record.sources.len(), 1);
+            let source = &record.sources[0];
+            assert!(record.equal_best_distinct_identity && record.mapq == 0);
+            assert!(source.mapq >= 20 && !source.tied);
+            assert!(source
+                .intervals
+                .iter()
+                .all(|i| i.read_start[0].is_some() && i.read_start[1].is_none()));
             let current = record.molecule_key(MoleculeGroupingPolicy::Coordinate);
-            let MoleculeKeyDerivability::Complete(MoleculeKey::Pair(mut ends)) = current else {
-                panic!("expected both endpoints")
+            let MoleculeKeyDerivability::Complete(MoleculeKey::OneMate(end)) = current else {
+                panic!("expected only the fixed endpoint")
             };
-            // IDs are local to each dictionary. Compare the selected
-            // sequence and both endpoints in the same coordinate system.
-            let digest = reference.contigs()[ends[1].contig_id as usize].m5;
+            assert_eq!((end.contig_id, end.unclipped_5p), (0, 0));
+            assert_eq!(*key.get_or_insert(end), end);
+        }
+        assert!(archive.next_record().unwrap().is_none());
+        let replay = out.join("replay");
+        cli::assert_success(&export(
+            &index,
+            &out.join("mapping.citlali-fragments"),
+            &replay,
+            &[],
+        ));
+        for name in ["alignments.bam", "methylation.cov.gz"] {
+            assert_same_file(name, &out, &replay);
+        }
+        let mut bam = noodles_bam::io::reader::Builder
+            .build_from_path(out.join("alignments.bam"))
+            .unwrap();
+        let header = bam.read_header().unwrap();
+        let records: Vec<_> = bam.record_bufs(&header).map(Result::unwrap).collect();
+        assert_eq!(records.len(), 4);
+        for (label, _) in reads {
+            for mate in [false, true] {
+                assert_eq!(
+                    records
+                        .iter()
+                        .filter(
+                            |r| r.name().unwrap() == label && r.flags().is_last_segment() == mate
+                        )
+                        .count(),
+                    1
+                );
+            }
+        }
+        for record in records {
+            let flags = record.flags();
+            let second = flags.is_last_segment();
+            assert_eq!(flags.is_unmapped(), second);
+            assert_eq!(flags.is_mate_unmapped(), !second);
+            assert!(!flags.is_properly_segmented() && !flags.is_supplementary());
+            assert_eq!(flags.is_duplicate(), record.name().unwrap() == reads[1].0);
+            assert_eq!(record.reference_sequence_id(), Some(0));
+            assert_eq!(record.alignment_start().unwrap().get(), 1);
             assert_eq!(
-                digest,
-                reference.contigs()[1..].iter().map(|c| c.m5).min().unwrap()
+                record.mate_reference_sequence_id(),
+                record.reference_sequence_id()
             );
-            ends[1].contig_id = 1 + u64::from(order[ends[1].contig_id as usize - 1] == cpg);
-            let normalized = (digest, ends);
-            assert_eq!(*key.get_or_insert(normalized), normalized);
+            assert_eq!(record.mate_alignment_start(), record.alignment_start());
+            assert_eq!(record.template_length(), 0);
+            assert_eq!(record.cigar().as_ref().is_empty(), second);
+            assert_eq!(record.mapping_quality().unwrap().get() == 0, second);
+            assert_eq!(
+                record.data().get(b"ZT"),
+                Some(&noodles_sam::alignment::record_buf::data::field::Value::from(1u8))
+            );
         }
         let mut coverage = String::new();
         flate2::read::MultiGzDecoder::new(fs::File::open(out.join("methylation.cov.gz")).unwrap())
@@ -1041,6 +1109,9 @@ fn no_dedup_counts_confident_sources_of_tied_pairs_in_both_methylation_states() 
     for record in bam.record_bufs(&header).map(Result::unwrap) {
         let mate = usize::from(record.flags().is_last_segment());
         seen[mate] += 1;
+        assert_eq!(record.flags().is_unmapped(), mate == 1);
+        assert_eq!(record.flags().is_mate_unmapped(), mate == 0);
+        assert!(!record.flags().is_duplicate() && !record.flags().is_properly_segmented());
         assert_eq!(record.mapping_quality().unwrap().get(), [60, 0][mate]);
         assert_eq!(
             record.data().get(b"ZT"),
@@ -1421,9 +1492,17 @@ fn distinct_affine_starts_sharing_an_end_have_zero_paired_mapq() {
         let alignment = alignment.unwrap();
         assert!(!alignment.flags().is_unmapped());
         assert_eq!(alignment.mapping_quality().unwrap().get(), 0);
+        if alignment.flags().is_first_segment() {
+            use noodles_sam::alignment::record::cigar::op::Kind;
+            let cigar: Vec<_> = alignment.cigar().iter().map(Result::unwrap).collect();
+            assert_eq!(cigar.len(), 2);
+            assert_eq!((cigar[0].kind(), cigar[0].len()), (Kind::SoftClip, 21));
+            assert_eq!((cigar[1].kind(), cigar[1].len()), (Kind::Match, 117));
+        }
         positions.push(usize::from(alignment.alignment_start().unwrap().unwrap()));
     }
-    assert_eq!(positions, [1, 300]);
+    // The paths first agree after the ambiguous N at raw offset 20.
+    assert_eq!(positions, [23, 300]);
 }
 
 #[test]
@@ -1500,7 +1579,7 @@ fn iupac_read_bases_supply_partial_placement_evidence() {
         let name = record.name().unwrap().to_string();
         let &(_, _, reverse, reported_base, contig) =
             cases.iter().find(|case| case.0 == name).unwrap();
-        assert!(!record.flags().is_unmapped(), "{name}");
+        assert_eq!(record.flags().is_unmapped(), contig.is_none(), "{name}");
         assert_eq!(record.flags().is_reverse_complemented(), reverse, "{name}");
         assert_eq!(
             record.sequence().iter().nth(SITE),
@@ -1517,6 +1596,7 @@ fn iupac_read_bases_supply_partial_placement_evidence() {
             assert!(mapq > 0, "{name}");
         } else {
             assert_eq!(mapq, 0, "{name}");
+            assert!(record.reference_sequence_id().is_none() && record.cigar().is_empty());
         }
         seen += 1;
     }
@@ -1636,7 +1716,7 @@ fn a_junction_that_can_shift_lowers_neither_the_unique_piece_nor_admits_its_edge
         .collect();
     // One substitution changes which path wins. Both close alternatives
     // must withhold the disputed junction and retain the unique interior.
-    for (errors, expected_arms) in [(5, vec![(0, false), (1, true)]), (6, vec![(1, true)])] {
+    for errors in [5, 6] {
         let mut read = original.clone();
         for i in [1, 4, 7, 10, 13, 16].into_iter().take(errors) {
             read[i] = if read[i] == b'A' { b'T' } else { b'A' };
@@ -1661,13 +1741,22 @@ fn a_junction_that_can_shift_lowers_neither_the_unique_piece_nor_admits_its_edge
             .build_from_path(out.join("alignments.bam"))
             .unwrap();
         bam.read_header().unwrap();
-        let mapqs: Vec<_> = (bam.records().map(Result::unwrap))
-            .map(|record| {
-                let contig = record.reference_sequence_id().unwrap().unwrap();
-                (contig, record.mapping_quality().unwrap().get() >= 20)
-            })
-            .collect();
-        assert_eq!(mapqs, expected_arms);
+        let mut records = bam.records().map(Result::unwrap);
+        let unique = records.next().unwrap();
+        assert!(records.next().is_none());
+        assert!(!unique.flags().is_supplementary());
+        assert_eq!(unique.reference_sequence_id().unwrap().unwrap(), 1);
+        assert!(unique.mapping_quality().unwrap().get() >= 20);
+        // AAG can move to the weak arm too. The two-base context guard
+        // starts after the last possible split, at offset 106.
+        assert_eq!(&contigs[0][128..131], &contigs[1][103..106]);
+        assert_ne!(contigs[0].as_bytes()[131], contigs[1].as_bytes()[106]);
+        assert_eq!(unique.alignment_start().unwrap().unwrap().get(), 109);
+        let cigar: Vec<_> = unique.cigar().iter().map(Result::unwrap).collect();
+        use noodles_sam::alignment::record::cigar::op::Kind;
+        assert_eq!(cigar.len(), 2);
+        assert_eq!((cigar[0].kind(), cigar[0].len()), (Kind::SoftClip, 43));
+        assert_eq!((cigar[1].kind(), cigar[1].len()), (Kind::Match, 215));
         let mut coverage = String::new();
         flate2::read::MultiGzDecoder::new(fs::File::open(out.join("methylation.cov.gz")).unwrap())
             .read_to_string(&mut coverage)
@@ -1743,11 +1832,27 @@ fn run_winner_case(
     let header = bam.read_header().unwrap();
     let records: Vec<_> = bam.record_bufs(&header).map(Result::unwrap).collect();
     assert_eq!(records.len(), 2);
-    let paired = saved.sources.len() == 1;
+    let placed = [0, 1].map(|mate| {
+        saved
+            .sources
+            .iter()
+            .any(|s| s.intervals.iter().any(|i| i.read_start[mate].is_some()))
+    });
+    let paired = placed == [true, true] && saved.sources.len() == 1;
     let mut spans = [0..0, 0..0];
     for read in records {
         let reverse = read.flags().is_reverse_complemented();
         let mate = usize::from(read.flags().is_last_segment());
+        assert_eq!(read.flags().is_unmapped(), !placed[mate]);
+        assert_eq!(read.flags().is_mate_unmapped(), !placed[1 - mate]);
+        assert_eq!(read.flags().is_properly_segmented(), paired);
+        if !placed[mate] {
+            assert!(read.cigar().as_ref().is_empty());
+            assert_eq!(read.mapping_quality().unwrap().get(), 0);
+            assert_eq!(read.alignment_start().is_some(), placed[1 - mate]);
+            assert_eq!(read.alignment_start(), read.mate_alignment_start());
+            continue;
+        }
         assert_eq!(reverse, mate == 1);
         let source = saved
             .sources
@@ -1768,7 +1873,6 @@ fn run_winner_case(
         );
         assert_eq!(start..end, first.reference_start..last.reference_end());
         spans[mate] = start..end;
-        assert_eq!(read.flags().is_properly_segmented(), paired);
         let len = read.sequence().len() as u32;
         let offset = |raw: u32| if reverse { len - 1 - raw } else { raw };
         let cigar = read.cigar().as_ref();
@@ -1822,7 +1926,7 @@ fn winner_spacing_limits_the_saved_pair_after_reporting_clips() {
 }
 
 #[test]
-fn winner_fragment_trim_preserves_the_tie_when_excluded_bases_swap() {
+fn winner_fragment_trim_leaves_both_copies_unplaced_when_excluded_bases_swap() {
     use citlali::fragment_record::PhysicalResolution;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -1853,34 +1957,46 @@ fn winner_fragment_trim_preserves_the_tie_when_excluded_bases_swap() {
             first as u64
         );
         let trimmed = run("10,0");
-        assert_eq!(trimmed.sources.len(), 1);
-        assert!(
-            trimmed.equal_best_distinct_identity,
-            "{first}: {:?}",
-            trimmed.sources
-        );
+        assert_eq!(trimmed.physical, informative.physical);
+        assert!(trimmed.sources.is_empty());
+        assert_eq!(trimmed.mapq, 0);
+        assert!(!trimmed.equal_best_distinct_identity);
     }
 }
 
 #[test]
-fn winner_unequal_mates_preserve_the_tie_when_the_overhang_swaps() {
+fn an_overhang_cannot_select_a_copy_beyond_the_inferred_end() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let bases = winner_reference(root, Some(96));
-    let mut right = reverse_complement(&bases[100..195]);
-    // Keep the pair open. Only the R1 overhang distinguishes the copies.
-    complement(&mut right[40..42]);
     for first in [100, 600] {
-        write_pair(
-            [&root.join("r1.fq"), &root.join("r2.fq")],
-            [&bases[first..first + 100], &right],
-        );
-        let saved = run_winner_case(root, &first.to_string(), "dna", &[], 0);
-        assert!(
-            saved.equal_best_distinct_identity,
-            "{first}: {:?}",
-            saved.sources
-        );
+        // Only the last five bases of R1 distinguish the copies. A mate
+        // ending at 95 leaves those cycles outside the inferred template.
+        // Extending it through the same variant identifies both ends.
+        for length in [95, 100] {
+            let mut right = reverse_complement(&bases[first..first + length]);
+            complement(&mut right[40..42]);
+            write_pair(
+                [&root.join("r1.fq"), &root.join("r2.fq")],
+                [&bases[first..first + 100], &right],
+            );
+            let saved = run_winner_case(root, &format!("{first}-{length}"), "dna", &[], 0);
+            assert_eq!(saved.physical.fragment_length, Some(length as u64));
+            if length == 95 {
+                assert!(saved.sources.is_empty());
+                assert!(!saved.equal_best_distinct_identity);
+                assert_eq!(saved.mapq, 0);
+            } else {
+                assert_eq!(saved.sources.len(), 1);
+                let source = &saved.sources[0];
+                assert_eq!(source.intervals.len(), 1);
+                assert_eq!(source.intervals[0].reference_start, first as u64);
+                assert_eq!(source.intervals[0].read_start, [Some(0), Some(99)]);
+                assert_eq!(source.intervals[0].length, 100);
+                assert!(source.mapq >= 20 && !source.tied);
+                assert!(saved.mapq >= 20 && !saved.equal_best_distinct_identity);
+            }
+        }
     }
 }
 

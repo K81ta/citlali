@@ -27,7 +27,7 @@ impl Query {
         score: i32,
         found: &mut Choices,
     ) {
-        if score < 24 {
+        if score < MIN_PLACEMENT_SCORE {
             return;
         }
         if let Some(source) = self.source(ctx.reference, arm, start as u64, 0..self.raw.len(), &[])
@@ -66,9 +66,10 @@ impl Query {
 
 impl Job<'_> {
     fn evidence(&self, m: usize) -> Option<FragmentEvidenceView<'_, '_>> {
-        self.parts[m].joint.as_ref().map(|_| {
-            FragmentEvidenceView::new(self.raw, self.open.as_ref().unwrap_or(&self.interpretation))
-        })
+        self.parts[m]
+            .joint
+            .as_ref()
+            .map(|_| FragmentEvidenceView::new(self.raw, &self.interpretation))
     }
 
     /// The cheap projection used to rank a dense posting set and the
@@ -236,8 +237,8 @@ impl Job<'_> {
                     let inner = (if reverse { -delta } else { delta })
                         - spans[usize::from(reverse)].raw.len() as i64;
                     if (0..=gap as i64).contains(&inner)
-                        && trials[i].score >= 24
-                        && trials[j].score >= 24
+                        && trials[i].score >= MIN_PLACEMENT_SCORE
+                        && trials[j].score >= MIN_PLACEMENT_SCORE
                     {
                         top = top.max(trials[i].score + trials[j].score);
                     }
@@ -494,7 +495,7 @@ impl Pipeline {
         };
         for h in hits {
             let start = h.reference.start as i64 - h.read.start as i64 - offset as i64;
-            if h.score >= 24 {
+            if h.score >= MIN_PLACEMENT_SCORE {
                 diags.push(Diagonal {
                     query,
                     projected_start: start,

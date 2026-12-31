@@ -16,6 +16,9 @@ use crate::fragment_record::ChemistryComparison;
 use crate::search::SearchSpace;
 
 const MAX_BASES: usize = 384;
+// A perfect projected column earns two units. Apply the same minimum
+// to seed extensions, affine paths and the common span of ambiguous hits.
+const MIN_PLACEMENT_SCORE: i32 = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Arm {

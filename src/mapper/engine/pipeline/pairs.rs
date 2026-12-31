@@ -43,7 +43,7 @@ impl Job<'_> {
         &self,
         left: &Hypothesis,
         right: &Hypothesis,
-    ) -> Option<(usize, Vec<AlignedSource>)> {
+    ) -> Option<(FragmentInterpretation, Vec<AlignedSource>)> {
         let (length, mut sources) = overlap::merge(left, right)?;
         if self
             .span_interpretation()
@@ -52,7 +52,10 @@ impl Job<'_> {
         {
             return None;
         }
-        let inferred = self.span_interpretation().with_reference_length(length);
+        let inferred = self
+            .span_interpretation()
+            .with_reference_length(length)
+            .resolve_ends(self.raw);
         let mask = FragmentEvidenceView::new(self.raw, &inferred).mapping_mask();
         // A split seen by just one end must lie outside the other
         // end's available observations, even before alignment clips.
@@ -126,7 +129,7 @@ impl Job<'_> {
                 return None;
             }
         }
-        Some((length, sources))
+        Some((inferred, sources))
     }
 
     pub(super) fn combine(
@@ -140,7 +143,6 @@ impl Job<'_> {
             limited: self.limited || left.limited || right.limited,
             ..Choices::default()
         };
-        let evidence = FragmentEvidenceView::new(self.raw, self.span_interpretation());
         let discordant = -residual::global_split(ctx.mode, ctx.reference.base_count());
         let empty = [None::<(usize, usize, usize)>; 2];
         let mut rows = vec![empty; left.hits.len()];
@@ -168,7 +170,8 @@ impl Job<'_> {
                         }
                     } else {
                         attempts += 1;
-                        if let Some((_, sources)) = self.merge(l, r) {
+                        if let Some((geometry, sources)) = self.merge(l, r) {
+                            let evidence = FragmentEvidenceView::new(self.raw, &geometry);
                             let path =
                                 Hypothesis::new(fragment::score(ctx, evidence, &sources), sources);
                             bytes = bytes.saturating_sub(path.path_bytes());
@@ -263,6 +266,9 @@ impl Pipeline {
         events: &mut Events,
     ) {
         let [left, right] = found;
+        // Both directions use the same initial evidence. No proposal
+        // made inside a window can seed or suppress another window.
+        let lengths = [left.hits.len(), right.hits.len()];
         for first in [true, false] {
             let (own, mate) = if first {
                 (&mut *left, &*right)
@@ -274,7 +280,7 @@ impl Pipeline {
                 continue;
             }
             let mut windows = Vec::new();
-            for h in &mate.hits {
+            for h in &mate.hits[..lengths[usize::from(first)]] {
                 let anchor = if first {
                     &h.sources[0]
                 } else {
@@ -288,7 +294,7 @@ impl Pipeline {
                         agreement(anchor, s, gap)
                     }
                 };
-                let connected = own.hits.iter().any(|o| {
+                let connected = own.hits[..lengths[usize::from(!first)]].iter().any(|o| {
                     let inner = if first {
                         o.sources.last().unwrap()
                     } else {
@@ -344,7 +350,7 @@ impl Pipeline {
                     if !fits(&s) {
                         continue;
                     }
-                    if score >= 24 {
+                    if score >= MIN_PLACEMENT_SCORE {
                         let before = own.hits.len();
                         own.offer(score, vec![s]);
                         if own.hits.len() > before {
@@ -359,7 +365,8 @@ impl Pipeline {
                 }
                 own.limited |= self.corridor.limited;
             }
-            own.rank(ctx.reference);
         }
+        left.rank(ctx.reference);
+        right.rank(ctx.reference);
     }
 }

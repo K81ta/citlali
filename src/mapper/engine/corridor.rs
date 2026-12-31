@@ -235,12 +235,8 @@ impl Corridor {
 
     // Direct-address local words, with linked lists of all occurrences
     // in the query. Clear only the touched slots between fragments.
-    fn vote<const K: usize, const RADIX: usize>(
-        &mut self,
-        profile: &Profile,
-        first: u64,
-        count: usize,
-    ) -> u16 {
+    fn vote<const RADIX: usize>(&mut self, profile: &Profile, first: u64, count: usize) {
+        const K: usize = 8;
         let size = RADIX.pow(K as u32);
         if self.heads.len() < size {
             self.heads.reserve_exact(size - self.heads.len());
@@ -282,7 +278,6 @@ impl Corridor {
                 self.peaks.push((Reverse(votes), first + d as u64));
             }
         }
-        best
     }
 
     // For large gaps, bound the search by binary-searching the sorted
@@ -379,28 +374,10 @@ impl Corridor {
                 return &self.hits;
             }
             let count = (starts.end - starts.start) as usize;
-            let mut best = if query.arm.chemistry == ChemistryComparison::Dna {
-                self.vote::<8, 4>(&profile, starts.start, count)
-            } else if n >= 96 {
-                self.vote::<10, 3>(&profile, starts.start, count)
+            if query.arm.chemistry == ChemistryComparison::Dna {
+                self.vote::<4>(&profile, starts.start, count);
             } else {
-                0
-            };
-            if best < 2 && query.arm.chemistry != ChemistryComparison::Dna {
-                best = self.vote::<8, 3>(&profile, starts.start, count);
-            }
-            if best < 2 {
-                best = if query.arm.chemistry == ChemistryComparison::Dna {
-                    self.vote::<4, 4>(&profile, starts.start, count)
-                } else {
-                    self.vote::<4, 3>(&profile, starts.start, count)
-                };
-            }
-            if best == 0 {
-                // With no exact word, tile the corridor with overlapping bands.
-                for start in starts.clone().step_by(W) {
-                    self.peaks.push((Reverse(0), start));
-                }
+                self.vote::<3>(&profile, starts.start, count);
             }
         }
         let max_peaks = scaled(16, 4);
@@ -618,15 +595,20 @@ mod tests {
     }
 
     #[test]
-    fn finds_short_chimera_arm_and_falls_back_without_word_votes() {
+    fn a_local_arm_requires_a_matching_word_before_alignment() {
         let f = fixture();
         let mut work = Corridor::default();
         let query = prepared(&f.dna[4933..4950]);
         let hits = work.rescue(&f.reference, &f.index, &query, 5000, 150, None);
         assert_eq!(hits[0].reference, 4933..4950);
-        let query = prepared(&f.dna[4975..4978]);
+        let mut divergent = f.dna[4975..5014].to_vec();
+        for base in divergent.iter_mut().skip(7).step_by(8) {
+            *base = crate::output::complement_base(*base);
+        }
+        let calls = work.dp_calls;
+        let query = prepared(&divergent);
         let hits = work.rescue(&f.reference, &f.index, &query, 4975, 0, None);
-        assert_eq!(hits[0].reference, 4975..4978);
-        assert_eq!(hits[0].score, 6);
+        assert!(hits.is_empty());
+        assert_eq!(work.dp_calls, calls);
     }
 }

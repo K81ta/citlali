@@ -767,8 +767,16 @@ fn retained_non_cpg_cannot_resolve_a_paralog_for_methylation() {
         assert_eq!(records.len(), 3);
         for name in ["first", "short", "next"] {
             let record = records.iter().find(|r| r.name().unwrap() == name).unwrap();
-            assert_eq!(record.reference_sequence_id().transpose().unwrap(), Some(0));
-            assert_eq!(record.flags().is_reverse_complemented(), reverse);
+            assert_eq!(record.flags().is_unmapped(), paralog);
+            assert_eq!(
+                record.reference_sequence_id().transpose().unwrap(),
+                (!paralog).then_some(0)
+            );
+            assert_eq!(
+                record.flags().is_reverse_complemented(),
+                !paralog && reverse
+            );
+            assert_eq!(record.cigar().is_empty(), paralog);
             assert_eq!(
                 record.mapping_quality().unwrap().get(),
                 if paralog { 0 } else { 60 }

@@ -94,12 +94,15 @@ fn worker_workspace_covers_live_and_peak_capacity() {
         )
         .unwrap()
     });
-    let input = |n: usize, copies: usize| {
+    let input = |n: usize, copies: usize, crossed: bool| {
         let paths = ["a.fq", "b.fq"].map(|x| fixture.dir.path().join(x));
         for (m, path) in paths.iter().enumerate() {
             let mut reads = Vec::new();
             for i in 0..copies {
                 let mut bases = match (i % 4, m) {
+                    // The signed union and both separate reads stay live.
+                    (_, 0) if crossed => unique[n / 2..n / 2 + n].to_vec(),
+                    _ if crossed => unique[..n].to_vec(),
                     (0, _) | (1, 0) => repeat[..n].to_vec(),
                     (2, 0) => unique[..n].to_vec(),
                     (2, _) => unique[n / 2..n / 2 + n].to_vec(),
@@ -127,11 +130,12 @@ fn worker_workspace_covers_live_and_peak_capacity() {
             .unwrap()
     };
     let batches = [
-        input(85, 65),
-        input(383, 4),
-        input(384, 4),
-        input(385, 4),
-        input(32, 1),
+        input(85, 65, false),
+        input(383, 4, false),
+        input(384, 4, false),
+        input(385, 4, false),
+        input(32, 1, false),
+        input(385, 4, true),
     ];
     for (mode, gap, workers, limit) in [
         (AnalysisMode::Dna, 4096, 1, 4),
