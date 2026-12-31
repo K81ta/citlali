@@ -32,6 +32,8 @@ MAPQ is a heuristic estimate. CITLALI checks agreement on individual cytosines s
 
 BAM uses standard SAM flags, including `0x400` for duplicates and `0x800` for supplementary alignments. Split reads can have several records. **CITLALI does not write Bismark's `XM` tag.** Use the molecular tables for methylation calls.
 
+When close alternatives disagree at a fragment end, the BAM can show a shorter alignment or an unmapped mate. If no supported stretch remains, the whole fragment is unmapped. The archive then stores no selected placement, and the fragment contributes no duplicate endpoints or methylation calls.
+
 | Tag and SAM type | Meaning |
 | --- | --- |
 | `XG:Z` | Reference conversion, `CT` or `GA`, on mapped methylation records |
@@ -42,7 +44,7 @@ BAM uses standard SAM flags, including `0x400` for duplicates and `0x800` for su
 | `MD:Z` | Reference matches, mismatches and deletions for the mapped sequence |
 | `MC:Z` | CIGAR of the mapped mate's primary alignment, when available |
 | `SA:Z` | Other alignments of the same split read in SAM supplementary alignment format |
-| `ZT:i` | 1 if distinct fragment placements tied for best, otherwise 0 |
+| `ZT:i` | 1 if the reported fragment retains a supported span despite a tie between distinct best placements, otherwise 0 |
 | `ZD:Z` | Duplicate grouping status, `singleton`, `resolved_group` or `unresolved`. Use flag `0x400` to identify copies. |
 | `ZK:Z` | `component=N` on mapped records from fragments with multiple genomic sources, numbered from zero |
 

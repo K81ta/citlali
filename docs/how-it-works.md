@@ -26,11 +26,15 @@ The mapper considers key frequency and base quality across the fragment. It matc
 
 Before limiting the number of placements to verify, the mapper considers nearby partners and partners from a different genomic region. It charges for a change of origin in both candidate selection and final scoring. The two ends of a proposal compete together for space. The mapper reassesses partners using the measured sequence matches before allocating the more expensive gapped alignments.
 
-For frequent keys, the mapper searches compatible windows directly. It also samples the highest-priority list still unread for each observed span and strand. Sampling is deterministic. When no part of a fragment supplies a matching index key, the fragment remains unmapped. This also applies to very short DNA sequences on small references.
+A single sequencing error can affect several overlapping keys. When a converted sequence has many possible placements, the mapper favors rare, high-quality keys and keeps taking keys until three cover mutually disjoint parts of the sequence. If it cannot find three, it keeps the available keys. It does this separately for each orientation and each representation of the observed sequence. Two substitutions can disrupt at most two of the three disjoint keys. The search still has a finite budget for examining the positions of each key.
+
+For frequent keys, the mapper searches compatible windows directly and samples positions across long lists. It can also check copies against the entire observed sequence, using up to two disjoint keys per representation and orientation. Exact matches and matches with one or two substitutions have separate allowances. These candidates enter the same fragment comparison. Sampling is deterministic.
+
+A short fragment may have no usable key at its true location. In a long repeat the search may miss the correct copy even when a key matches there. If no part of the fragment supplies any matching index key, the fragment remains unmapped. This also applies to very short DNA sequences on small references.
 
 For a non-directional library, each possible original conversion has its own search budget from key lookup through fragment assembly. Both ends compete together within each search. The mapper then compares the measured fragment placements from both searches. A repetitive key under one conversion cannot use up the alignment slots for the other conversion.
 
-The mapper scores the original observations along the proposed fragment path. Both measurements in an overlap inform the score. A shared sequence variant or gap is charged once. When a fragment has pieces from different genomic regions, its score includes the cost of changing origin.
+The mapper scores the original observations along the proposed fragment path. Both measurements in an overlap inform the score. A shared sequence variant or gap is charged once. When prioritizing candidates for gapped alignment, the mapper considers both the whole fragment and how much sequence each candidate can explain from either end. In directional and PBAT libraries a close ungapped match can skip this step. This saves work but can miss a small insertion, deletion or an alternative alignment near the end of a read.
 
 ## Interpret placement confidence
 
@@ -38,23 +42,27 @@ The search is heuristic. The mapper can skip positions in long lists and limit h
 
 The score difference to the best competing placement is measured in half a natural-log unit per point. The mapper multiplies this difference by approximately 2.17 to estimate MAPQ, with a ceiling of 60 and a further limit from the number of aligned physical columns. A tie between distinct placements gives zero. Without an observed competitor the support ceiling applies. These heuristic estimates can overstate confidence, particularly for short or split fragments.
 
-Non-directional mapping also checks how well the selected fragment distinguishes the two conversions. It compares their losses only where the original observations have a fixed correspondence to the reference. Overlapping observations contribute a joint loss. If these columns favor the opposite conversion, the fragment remains unmapped. A tie gives MAPQ zero and excludes the fragment from duplicate grouping and methylation. A positive difference limits MAPQ, and methylation requires a difference of at least six points.
+Non-directional mapping also checks how well the selected fragment distinguishes the two conversions. It compares their losses only where the original observations have a fixed correspondence to the reference. Overlapping observations contribute a joint loss. If these columns favor the opposite conversion or give a tie, the fragment remains unmapped. A positive difference limits MAPQ, and methylation requires a difference of at least six points.
 
-For methylation, a source needs at least 20 aligned physical columns. The mapper checks which original read cycles support the same reference cytosine and strand across all competitors fewer than six points behind the winning fragment. Two placements can agree on one part of the molecule and disagree on another. This allows a supported part to contribute even if the complete placement is ambiguous. Applying a uniform MAPQ threshold to the BAM can give different counts.
+The mapper compares the winning fragment with every evaluated competitor fewer than six points behind it. It checks where the same original read cycles agree on a reference position, orientation and conversion. The outermost agreements bound the reported alignment for each piece. An end can remain mapped when its mate has several plausible locations. A disputed piece needs at least 12 aligned physical columns inside its supported span. If no piece qualifies, the fragment remains unmapped.
+
+Methylation requires at least 20 aligned physical columns in the reported piece. Each cytosine must itself pass the agreement check. A disputed base inside the span can therefore appear in the BAM while contributing no methylation call. Applying a uniform MAPQ threshold to the BAM can give different counts.
 
 ## Account for split fragments
 
 A library molecule can join pieces from separate genomic regions. Chimeric products are a particular concern in random-primed PBAT libraries. A placement with several origins competes with continuous placements of the same fragment. A read split across regions can produce a primary alignment and supplementary alignments.
 
+For a change of origin between separated ends, the score accounts for the number of possible positions on both strands relative to the allowed range of mate positions. A junction inside observed sequence must also explain where the alignment breaks. Both cases require a minimum amount of evidence for the second origin. This distinction applies across libraries.
+
 Only supported sequence contributes to methylation. A split read does not establish physical continuity in the genome. For example, two pieces aligning to different chromosomes in a PBAT library can reflect library preparation. A reported split alone is insufficient evidence for a structural variant.
 
-## Count one vote per molecule and cytosine
+## Count each molecule once per cytosine
 
 By default, CITLALI groups eligible fragments by genomic endpoints. A group represents one inferred original molecule. The program chooses a representative using placement confidence and base quality, marks duplicates in the BAM and uses the representative for methylation. Fragments with tied locations or unresolved endpoints can be ineligible for grouping.
 
 For each strand-specific cytosine, the program checks the reference context and applies the read-end exclusions. It combines the remaining observations using their quality. When both mates agree, the evidence is stronger, but coverage increases by one. Conflicting observations can leave the state unresolved. These no-calls are excluded from the methylated and unmethylated totals.
 
-For example, suppose three read pairs share endpoints and all six reads cover a CpG cytosine. A fourth pair with different endpoints covers it once. With coordinate grouping and confident calls, these data contribute two votes. If one is methylated and the other unmethylated, the estimate is 50%. Turning off grouping lets each pair contribute separately. Overlapping mates still share one vote.
+For example, suppose three read pairs share endpoints and all six reads cover a CpG cytosine. A fourth pair with different endpoints covers it once. With coordinate grouping and confident calls, these data contribute two observations. If one is methylated and the other unmethylated, the estimate is 50%. Turning off grouping lets each pair contribute separately. Overlapping mates still contribute at most one observation per cytosine.
 
 ## Evaluate retention after choosing a representative
 

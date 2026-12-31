@@ -110,6 +110,12 @@ citlali run meth -r refs/genome -1 rrbs_R1.fq.gz -2 rrbs_R2.fq.gz \
 
 On two-color NextSeq or NovaSeq runs, inspect terminal poly-G stretches and base quality. Signal loss can appear as a string of G calls, especially in R2. Check the frequency of these tails and the fraction of confident placements before attributing poor mapping to the library orientation. Adapter detection alone does not identify every such tail.
 
+## Paired reads with long inserts
+
+For both `run meth` and `run dna`, `--max-mate-gap` limits the unsequenced reference interval between the aligned inner ends of mates placed together. The default is 1,000 bases. For example, two 150-base alignments spanning 1,200 bases leave a gap of 900 bases.
+
+Choose the limit from the expected insert sizes. Increasing it widens the search for a partner and can also lower the penalty for placing the ends at separate genomic origins. Such placements can span more than the specified gap. Keep this setting consistent when comparing libraries with the same preparation.
+
 ## Single-end reads
 
 Omit `-2` and use one length per end option. Keep the direction appropriate for the sequenced strand.
@@ -129,4 +135,4 @@ citlali prepare genome.fa.gz -i dna -o refs/dna
 citlali run dna -r refs/dna -1 R1.fastq.gz -2 R2.fastq.gz -o results/dna
 ```
 
-Ordinary DNA produces alignments, duplicate flags and QC without methylation calls. For long inserts, `--max-mate-gap` limits the unsequenced reference gap between the inner ends of the mates. The default is 1,000 bases. Subtract the aligned mate lengths from the expected span when reasoning about this limit.
+Ordinary DNA produces alignments, duplicate flags and QC without methylation calls.
