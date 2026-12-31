@@ -329,3 +329,47 @@ fn interior_keys_survive_asymmetric_clipping_in_both_directions() {
     assert_eq!(count, 51_840);
     assert!(positive > 500);
 }
+
+#[test]
+fn pair_order_cannot_hide_a_stronger_late_projection() {
+    use crate::mapper::engine::{emit, Arm};
+    use GenomicOrientation::{Forward, Reverse};
+    let mut q = disrupted_read(Dna, Forward, &[false; 64]);
+    q.bases = vec![b'A'; 64];
+    let parts = [
+        Query {
+            bases: q.bases.clone(),
+            ..Query::default()
+        },
+        q,
+    ];
+    let hit = |orientation, score| {
+        let arm = Arm {
+            orientation,
+            chemistry: Dna,
+        };
+        emit::Hypothesis::new(score, vec![emit::source(0, arm, vec![])])
+    };
+    let mut mate = Choices::default();
+    mate.hits.extend((0..16).map(|_| hit(Reverse, 128)));
+    // A better partner puts the weaker projection first. The local
+    // split opening limits the reverse-strand deficit to 20.
+    mate.hits.extend([hit(Forward, 96), hit(Forward, 116)]);
+    let other = Choices {
+        hits: vec![hit(Forward, 100)],
+        unseen: Some(128),
+        ..Choices::default()
+    };
+    assert_eq!(
+        disjoint_limit(&parts, [&mate, &other], 1, 128, false, -63, 63),
+        244
+    );
+    mate.hits.drain(1..16);
+    let found = [&mate, &other];
+    assert_eq!(
+        single_limits(&parts, found, [false, true], [None; 2], None, 126)[0],
+        Some(244)
+    );
+    mate.hits.push(hit(Forward, 126));
+    assert!(!mate.clear_lead());
+}

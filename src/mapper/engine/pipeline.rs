@@ -1041,6 +1041,25 @@ impl Choices {
         wins
     }
 
+    fn unpaired(
+        [a, b]: [Self; 2],
+        parts: &[Query],
+        affine_bounds: [Option<i32>; 2],
+        ctx: MapperRunContext<'_>,
+    ) -> Self {
+        let (mut single, q) = if a.hits.is_empty() {
+            (b, &parts[1])
+        } else {
+            (a, &parts[0])
+        };
+        // No pair to scope the exclusions to. Include either side's
+        // fragment bounds before assigning per-source split limits.
+        single.unseen = single.unseen.max(affine_bounds[0]).max(affine_bounds[1]);
+        single.bound_split_pieces(q, ctx);
+        single.certified = false;
+        single
+    }
+
     /// Finalize a query after all rescues, before it can leave the solver
     /// without passing through the paired combination loop.
     fn bound_split_pieces(&mut self, q: &Query, ctx: MapperRunContext<'_>) {
@@ -1058,8 +1077,7 @@ impl Choices {
         for hit in self
             .hits
             .iter_mut()
-            .take_while(|h| h.score == best)
-            .filter(|h| h.sources.len() > 1)
+            .filter(|h| h.score == best && h.sources.len() > 1)
         {
             hit.unseen = Some([whole; 2]);
             for source in &hit.sources {
@@ -1155,11 +1173,15 @@ impl Choices {
         })
     }
 
+    // Pricing appends projections in pair order. The independent winner
+    // stays first, but later indices are shared with guards and exclusions.
+    fn runner_score(&self) -> Option<i32> {
+        self.hits.iter().skip(1).map(|h| h.score).max()
+    }
+
     fn clear_lead(&self) -> bool {
         self.hits.first().is_some_and(|first| {
-            self.hits
-                .get(1)
-                .map(|h| h.score)
+            self.runner_score()
                 .max(self.unseen)
                 .is_none_or(|s| first.score - s >= MARGIN)
         })
@@ -2883,18 +2905,12 @@ impl Pipeline {
             }
             break (concordant, anchored_a, anchored_b, pricing, affine_bounds);
         };
+        let Some(pricing) = pricing else {
+            let single = Choices::unpaired(placements, &job.parts, affine_bounds, ctx);
+            return Ok(paths.finish(single, ctx.reference));
+        };
         let [mut a, mut b] = placements;
         let (q1, q2) = (&job.parts[0], &job.parts[1]);
-        if a.hits.is_empty() {
-            b.bound_split_pieces(q2, ctx);
-            b.certified = false;
-            return Ok(paths.finish(b, ctx.reference));
-        }
-        if b.hits.is_empty() {
-            a.bound_split_pieces(q1, ctx);
-            a.certified = false;
-            return Ok(paths.finish(a, ctx.reference));
-        }
         let pairs = &mut self.pairs;
         let pairs::Pricing {
             extra,
@@ -2904,7 +2920,7 @@ impl Pipeline {
             discarded,
             unresolved,
             withhold,
-        } = pricing.unwrap();
+        } = pricing;
         for (c, hits) in [&mut a, &mut b].into_iter().zip(extra) {
             c.hits.extend(hits);
         }
@@ -2926,11 +2942,7 @@ impl Pipeline {
                 .fold(best, i32::max),
         );
         for (bound, pending) in bounds.iter_mut().zip(affine_bounds) {
-            *bound = (*bound)
-                .max(pending)
-                .max(unresolved)
-                .max(a.trace_bound)
-                .max(b.trace_bound);
+            *bound = (*bound).max(pending).max(unresolved);
         }
         // A local repeat can win solely by avoiding the discordance
         // penalty. The corridor is conditional on an anchor. It cannot

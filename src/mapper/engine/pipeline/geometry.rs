@@ -396,8 +396,8 @@ pub(super) fn single_limits(
         }
         if let Some(u) = other.unseen {
             let p = [parts[m].perfect(), parts[1 - m].perfect()];
-            if let Some(next) = own.hits.get(1) {
-                limit = limit.max(Some(fragment::shared_bound(p, [next.score, u])));
+            if let Some(next) = own.runner_score() {
+                limit = limit.max(Some(fragment::shared_bound(p, [next, u])));
             }
             let overlap = if anchored[1 - m] && own.clear_lead() {
                 other.best_overlap.map(|s| u.min(s))
@@ -453,9 +453,6 @@ fn disjoint_limit(
     // corridor already considered the concordant top anchor, if any.
     let mut bound = unseen + mate.hits[0].score.max(mate.unseen.unwrap_or(i32::MIN)) + discordant;
     for h in mate.hits.iter().skip(usize::from(anchored)) {
-        if unseen + h.score <= bound {
-            break;
-        }
         bound = bound.max(facing(h, same, unseen) + h.score);
     }
     if let Some(other) = mate.unseen {
@@ -547,11 +544,7 @@ pub(super) fn bounds(
         };
         for (left, right, known) in [
             (local, Some(top), Some((j, true))),
-            (
-                Some(unseen),
-                mate.hits.get(1).map(|h| h.score),
-                Some((j, false)),
-            ),
+            (Some(unseen), mate.runner_score(), Some((j, false))),
             (Some(unseen), mate.unseen, None),
         ] {
             let (Some(x), Some(y)) = (left, right) else {

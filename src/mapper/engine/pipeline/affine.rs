@@ -122,19 +122,22 @@ impl Pipeline {
             // including shared edits. Only replay a potentially relevant
             // path. The physical incumbent survives every later restart.
             let incumbent = best.max(consensus.unwrap_or(i32::MIN));
+            // Preserve independent contenders even when consensus already
+            // wins. They can still change which rescue windows are visited.
+            let skip = |own: &mut Choices, score: i32| {
+                let upper = score + p[1];
+                if upper <= incumbent - MARGIN
+                    && own.hits.first().is_some_and(|h| score <= h.score - MARGIN)
+                {
+                    own.trace_bound = own.trace_bound.max(Some(upper));
+                    return true;
+                }
+                false
+            };
             let mut batch = Choices::default();
             let admit = |own: &mut Choices, batch: &mut Choices| {
                 for hit in batch.hits.drain(..) {
-                    let upper = hit.score + p[1];
-                    if own.hits.len() >= 2 * witnesses()
-                        && upper <= incumbent - MARGIN
-                        && own
-                            .hits
-                            .first()
-                            .is_some_and(|h| hit.score <= h.score - MARGIN)
-                    {
-                        own.trace_bound = own.trace_bound.max(Some(upper));
-                    } else {
+                    if own.hits.len() < 2 * witnesses() || !skip(own, hit.score) {
                         own.store(hit, mate_limit(), true);
                     }
                 }
@@ -143,11 +146,7 @@ impl Pipeline {
             };
             for (r, flipped) in std::mem::take(&mut own.pending) {
                 let score = r.score.max(flipped.unwrap_or(i32::MIN));
-                let upper = score + p[1];
-                if upper <= incumbent - MARGIN
-                    && own.hits.first().is_some_and(|h| score <= h.score - MARGIN)
-                {
-                    own.trace_bound = own.trace_bound.max(Some(upper));
+                if skip(own, score) {
                     continue;
                 }
                 Self::offer_resolution(q, ctx.reference, r, flipped, &mut batch);
@@ -156,9 +155,7 @@ impl Pipeline {
                 changed = true;
             }
             for d in std::mem::take(&mut own.replay) {
-                let upper = d.upper + p[1];
-                if upper <= incumbent - MARGIN {
-                    own.trace_bound = own.trace_bound.max(Some(upper));
+                if skip(own, d.upper) {
                     continue;
                 }
                 let read = &q.arms[d.origin.idx].read;
@@ -225,7 +222,10 @@ impl Pipeline {
                 own.refresh(q);
             }
         }
-        (!changed).then_some(bounds)
+        // Deferred diagonals have a side-specific bound. An evicted
+        // trace was priced with an unrestricted partner and covers both.
+        let traces = found[0].trace_bound.max(found[1].trace_bound);
+        (!changed).then(|| bounds.map(|b| b.max(traces)))
     }
 }
 
@@ -420,6 +420,86 @@ mod tests {
                 state: State::Scored,
             });
         }
+    }
+
+    #[test]
+    fn unplaced_partner_preserves_trace_and_deferred_bounds_on_either_side() {
+        with_reference(TEMPLATE, |ctx| {
+            for side in 0..2 {
+                let mut ends = [&TEMPLATE[..141], &TEMPLATE[145..]];
+                ends.rotate_left(side);
+                let batch = reads(ends[0], ends[1], &[]);
+                let raw = batch.fragment(0).unwrap();
+                let mut job = Job::new(raw, ctx.interpreter.interpret_meth(raw));
+                let mut pipe = Pipeline::default();
+                pipe.search(std::slice::from_mut(&mut job), ctx).unwrap();
+                assert_eq!(job.parts[1 - side].perfect(), 30);
+                let q = &job.parts[side];
+                let arm = q.arms[0].read.arm;
+                let origin = AffineOrigin {
+                    idx: 0,
+                    start: 0,
+                    diagonal: 244,
+                    high: true,
+                };
+                for (replay, expected) in [(true, 274), (false, 270)] {
+                    let mut found = [Choices::default(), Choices::default()];
+                    let c = &mut found[side];
+                    c.offer(
+                        280,
+                        vec![q.source(ctx.reference, arm, 0, 0..141, &[]).unwrap()],
+                    );
+                    c.deferred.push(Deferred { origin, upper: 270 });
+                    if replay {
+                        c.replay.push(Deferred { origin, upper: 244 });
+                    }
+                    let bounds = pipe
+                        .close_affine(&job, &mut found, ctx, 10, None, None)
+                        .unwrap();
+                    let result = Choices::unpaired(found, &job.parts, bounds, ctx);
+                    assert_eq!(result.unseen, Some(expected));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_consensus_lead_cannot_suppress_an_independent_replay_tie() {
+        let batch = pair(TEMPLATE, 75, &[]);
+        let raw = batch.fragment(0).unwrap();
+        let mut genome = TEMPLATE.to_vec();
+        genome[30] = b'G';
+        with_reference(&genome, |ctx| {
+            let mut job = Job::new(raw, ctx.interpreter.interpret_meth(raw));
+            let mut pipe = Pipeline::default();
+            pipe.search(std::slice::from_mut(&mut job), ctx).unwrap();
+            let q = &job.parts[0];
+            let idx = q
+                .arms
+                .iter()
+                .position(|a| a.read.arm.orientation == GenomicOrientation::Forward)
+                .unwrap();
+            let arm = q.arms[idx].read.arm;
+            let mut found = [Choices::default(), Choices::default()];
+            found[0].offer(
+                142,
+                vec![q.source(ctx.reference, arm, 85, 0..75, &[]).unwrap()],
+            );
+            found[0].replay.push(Deferred {
+                origin: AffineOrigin {
+                    idx,
+                    start: 0,
+                    diagonal: 142,
+                    high: true,
+                },
+                upper: 142,
+            });
+            assert!(pipe
+                .close_affine(&job, &mut found, ctx, 10, None, Some(300))
+                .is_none());
+            assert_eq!(found[0].runner_score(), Some(142));
+            assert!(!found[0].clear_lead());
+        });
     }
 
     #[test]
