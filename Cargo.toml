@@ -54,6 +54,9 @@ tempfile = "3.27"
 rustix = { version = "1.1", default-features = false, features = ["process", "std", "fs"] }
 signal-hook = { version = "0.4.6", default-features = false }
 
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1.52", default-features = false }
+
 # Together these save about 1% of mapping time. Fat LTO alone is slower.
 [profile.release]
 codegen-units = 1
