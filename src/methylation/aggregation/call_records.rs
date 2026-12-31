@@ -9,7 +9,7 @@ use crate::fragment_record::GenomicOrientation;
 use crate::runtime::external_sort::{
     ExternalSortConfig, ExternalSorter, SortEncoder, SortRecordCodec, SpillDiskTracker,
 };
-use crate::runtime::memory::MemoryBudget;
+use crate::runtime::memory::Capacity;
 
 /// A strand-specific cytosine in the same coordinate system as the native reducer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -56,7 +56,7 @@ pub(crate) struct CallRecords<'a> {
 impl<'a> CallRecords<'a> {
     pub(super) fn new(
         config: &ExternalSortConfig,
-        memory: &'a MemoryBudget,
+        memory: &Capacity,
         spill: &'a SpillDiskTracker,
     ) -> Result<Self, String> {
         let mut config = config.clone();
@@ -141,7 +141,7 @@ mod tests {
     #[test]
     fn spill_orders_duplicate_members_before_the_representative() {
         let temp = tempfile::tempdir().unwrap();
-        let memory = MemoryBudget::new(64 * 1024).unwrap();
+        let memory = Capacity::new(64 * 1024).unwrap();
         let spill = SpillDiskTracker::new();
         let cfg = ExternalSortConfig {
             temp_root: temp.path().join("quant"),

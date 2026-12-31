@@ -12,7 +12,10 @@ use noodles_bgzf::{
 };
 use noodles_csi::binning_index::index::reference_sequence::bin::Chunk;
 
-use crate::runtime::memory::{MemoryBudget, MemoryCredit};
+// noodles-bgzf 0.55 and zlib-rs 0.6.7, x86_64: 380032 bytes per
+// deflater including alignment. Incompressible input can require a second
+// encoder. No partial flushes precede a full block in these writers.
+pub(crate) const SERIAL_BGZF: usize = 2 * 372 * 1024 + (64 + 73) * 1024;
 
 /// Maximum background compression workers for a single BGZF writer.
 pub(crate) const MAX_BGZF_WORKERS: usize = 16;
@@ -188,7 +191,7 @@ impl<Ctx> PendingIndexQueue<Ctx> {
         if entries.capacity() * size_of::<PendingEntry<Ctx>>()
             > workers * INDEXED_QUEUE_PER_WORKER_BYTES
         {
-            return Err(io::Error::other("index queue exceeds BGZF reservation"));
+            return Err(io::Error::other("index queue exceeds BGZF capacity"));
         }
         Ok(Self {
             entries,
@@ -303,28 +306,17 @@ pub(crate) fn multithreaded_worker_memory_bytes(worker_count: usize, indexed: bo
     writer.saturating_add(worker_count.saturating_mul(per_worker))
 }
 
-/// Scales `desired_workers` down gracefully (all the way to `0` = single-threaded)
-/// so parallel compression never fails `MemoryBudget` admission under tight `--mem`.
-pub(crate) fn acquire_worker_memory(
-    budget: &MemoryBudget,
+/// Compute the worker count once from this stream's exclusive allowance.
+pub(crate) fn workers_for_capacity(
+    available_bytes: usize,
     desired_workers: usize,
     indexed: bool,
-    headroom_bytes: usize,
-) -> (usize, Option<MemoryCredit>) {
-    let limit = budget.limit_bytes();
-    for workers in (1..=desired_workers).rev() {
-        let bytes = multithreaded_worker_memory_bytes(workers, indexed);
-        if bytes
-            .checked_add(headroom_bytes)
-            .is_none_or(|total| total > limit)
-        {
-            continue;
-        }
-        if let Ok(Some(credit)) = budget.try_acquire_now(bytes, headroom_bytes) {
-            return (workers, Some(credit));
-        }
-    }
-    (0, None)
+) -> usize {
+    let fixed = THREAD_BYTES + BUFFER_PAIR_BYTES;
+    let per_worker = multithreaded_worker_memory_bytes(1, indexed) - fixed;
+    (available_bytes.saturating_sub(fixed) / per_worker)
+        .min(desired_workers)
+        .min(MAX_BGZF_WORKERS)
 }
 
 /// Reserves one thread for the shared caller, then partitions the background
@@ -416,25 +408,17 @@ mod tests {
         }
 
         // Tight budget smaller than 1 worker gracefully scales to 0 (Single) without error.
-        let tiny = MemoryBudget::new(512 * 1024).unwrap();
-        let (workers, credit) = acquire_worker_memory(&tiny, 4, true, 0);
-        assert_eq!(workers, 0);
-        assert!(credit.is_none());
-        assert_eq!(tiny.snapshot().current_bytes, 0);
-
-        // Budget fitting 2 workers but not 4 scales down to 2 and accounts for memory cleanly.
-        let two_worker_bytes = multithreaded_worker_memory_bytes(2, true);
-        let four_worker_bytes = multithreaded_worker_memory_bytes(4, true);
-        assert!(two_worker_bytes < four_worker_bytes);
-        let medium = MemoryBudget::new(two_worker_bytes + 64 * 1024).unwrap();
-        let (workers, credit) = acquire_worker_memory(&medium, 4, true, 0);
-        assert_eq!(workers, 2);
-        let credit = credit.expect("admitted 2 workers");
-        assert_eq!(credit.bytes(), two_worker_bytes);
-        assert_eq!(medium.snapshot().current_bytes, two_worker_bytes);
-        assert!(medium.snapshot().peak_bytes <= medium.limit_bytes());
-        drop(credit);
-        assert_eq!(medium.snapshot().current_bytes, 0);
+        assert_eq!(workers_for_capacity(512 * 1024, 4, true), 0);
+        for indexed in [false, true] {
+            for n in 1..=MAX_BGZF_WORKERS {
+                let bytes = multithreaded_worker_memory_bytes(n, indexed);
+                assert_eq!(workers_for_capacity(bytes - 1, usize::MAX, indexed), n - 1);
+                assert_eq!(workers_for_capacity(bytes, usize::MAX, indexed), n);
+                assert_eq!(workers_for_capacity(bytes, n - 1, indexed), n - 1);
+            }
+        }
+        let medium = multithreaded_worker_memory_bytes(2, true) + 64 * 1024;
+        assert_eq!(workers_for_capacity(medium, 4, true), 2);
 
         // Single-threaded writer spawns zero extra threads.
         let single = BgzfWriter::new(Vec::new(), 6, 0, true).unwrap();
@@ -444,24 +428,18 @@ mod tests {
     }
 
     #[test]
-    fn admission_preserves_headroom_or_falls_back_to_serial() {
-        let headroom = 4096;
+    fn one_worker_boundary_includes_fixed_output_bytes() {
+        let fixed_bytes = 4096;
         for indexed in [false, true] {
             let one = multithreaded_worker_memory_bytes(1, indexed);
             // Two stacks, three src/dst pairs and two simultaneous deflaters.
             assert!(one >= 4 * 1024 * 1024 + 3 * (65536 + 73737) + 2 * 368 * 1024);
-            let budget = MemoryBudget::new(one + headroom).unwrap();
-            let (workers, credit) = acquire_worker_memory(&budget, 2, indexed, headroom);
-            assert_eq!(workers, 1);
-            assert_eq!(credit.unwrap().bytes(), one);
-            assert_eq!(budget.snapshot().current_bytes, 0);
-
-            let (workers, credit) = acquire_worker_memory(&budget, 2, indexed, headroom + 1);
+            let capacity = one + fixed_bytes;
+            assert_eq!(workers_for_capacity(capacity - fixed_bytes, 2, indexed), 1);
+            let workers = workers_for_capacity(capacity - fixed_bytes - 1, 2, indexed);
             assert_eq!(workers, 0);
-            assert!(credit.is_none());
             let writer = BgzfWriter::new(Vec::new(), 6, workers, indexed).unwrap();
             assert!(!writer.is_multithreaded());
-            assert_eq!(budget.snapshot().current_bytes, 0);
         }
     }
 
@@ -534,7 +512,7 @@ mod tests {
     }
 
     #[test]
-    fn dense_pat_queue_stays_within_credit_while_first_block_is_delayed() {
+    fn dense_pat_queue_stays_within_capacity_while_first_block_is_delayed() {
         use noodles_core::Position;
         use std::sync::mpsc;
 
@@ -554,10 +532,9 @@ mod tests {
             }
         }
 
-        let budget = MemoryBudget::new(multithreaded_worker_memory_bytes(1, true)).unwrap();
-        let (workers, credit) = acquire_worker_memory(&budget, 1, true, 0);
+        let capacity = multithreaded_worker_memory_bytes(1, true);
+        let workers = workers_for_capacity(capacity, 1, true);
         assert_eq!(workers, 1);
-        let credit = credit.unwrap();
         let (release, wait) = mpsc::channel();
         let mut writer = BgzfWriter::new(DelayedSink(Some(wait)), 1, workers, true).unwrap();
         let mut queue = PendingIndexQueue::<(usize, Position)>::new(workers).unwrap();
@@ -587,8 +564,8 @@ mod tests {
         let allocated = queue.entries.capacity() * entry_bytes;
         release.send(()).unwrap();
         assert!(pending * entry_bytes > 256 * 1024);
-        assert!(allocated + multithreaded_worker_memory_bytes(workers, false) <= credit.bytes());
-        assert!(credit.bytes() <= budget.limit_bytes());
+        assert!(allocated + multithreaded_worker_memory_bytes(workers, false) <= capacity);
+
         writer.try_finish().unwrap();
         queue.drain_all(&mut writer, record, || ()).unwrap();
         assert_eq!(resolved, 24_000);

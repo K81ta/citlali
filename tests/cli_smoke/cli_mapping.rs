@@ -232,7 +232,7 @@ fn empty_reads_are_retained_through_mapping_export_and_calibration() {
 #[test]
 fn pure_adapter_mates_preserve_raw_bases_and_do_not_mask_a_mapped_partner() {
     use citlali::fragment_record::artifact::ArtifactReader;
-    use citlali::runtime::memory::MemoryBudget;
+    use citlali::runtime::memory::Capacity;
     use std::io::Read as _;
 
     let dir = tempfile::tempdir().unwrap();
@@ -246,7 +246,7 @@ fn pure_adapter_mates_preserve_raw_bases_and_do_not_mask_a_mapped_partner() {
     const ADAPTER: &str = "AGATCGGAAGAGCACACGTC";
     let adapter = ADAPTER.as_bytes();
     let reference_data = CanonicalReference::open(&reference).unwrap();
-    let memory = MemoryBudget::new(16 << 20).unwrap();
+    let memory = Capacity::new(16 << 20).unwrap();
     let options = [
         "-d",
         "directional",
@@ -875,7 +875,7 @@ fn tied_mate_retention_cannot_change_duplicate_endpoints_or_r1_counts() {
     use citlali::fragment_record::{
         artifact::ArtifactReader, MoleculeGroupingPolicy, MoleculeKey, MoleculeKeyDerivability,
     };
-    use citlali::runtime::memory::MemoryBudget;
+    use citlali::runtime::memory::Capacity;
     use std::io::Read;
 
     let fixture = include_str!("../fixtures/tied-mate-methylation.fa");
@@ -903,7 +903,7 @@ fn tied_mate_retention_cannot_change_duplicate_endpoints_or_r1_counts() {
         .unwrap();
         prepare(&fasta, &index);
         let reference = CanonicalReference::open(&index).unwrap();
-        let memory = MemoryBudget::new(16 << 20).unwrap();
+        let memory = Capacity::new(16 << 20).unwrap();
         let files = ["r1", "r2"].map(|name| dir.path().join(name));
         for (mate, path) in files.iter().enumerate() {
             let mut fq = Vec::new();
@@ -1346,7 +1346,7 @@ fn directional_wgbs_run_excludes_fragment_ends_once_in_coverage() {
 #[test]
 fn distinct_affine_starts_sharing_an_end_have_zero_paired_mapq() {
     use citlali::fragment_record::artifact::ArtifactReader;
-    use citlali::runtime::memory::MemoryBudget;
+    use citlali::runtime::memory::Capacity;
 
     let dir = tempfile::tempdir().unwrap();
     let sequence = concat!(
@@ -1397,7 +1397,7 @@ fn distinct_affine_starts_sharing_an_end_have_zero_paired_mapq() {
         &[],
     ));
     let original = CanonicalReference::open(&reference).unwrap();
-    let memory = MemoryBudget::new(16 * 1024 * 1024).unwrap();
+    let memory = Capacity::new(16 * 1024 * 1024).unwrap();
     let mut artifact = ArtifactReader::open(
         &output.join("mapping.citlali-fragments"),
         &original,
@@ -1526,7 +1526,7 @@ fn iupac_read_bases_supply_partial_placement_evidence() {
 #[test]
 fn a_conversion_equivalent_split_tail_preserves_the_unique_main_body() {
     use citlali::fragment_record::artifact::ArtifactReader;
-    use citlali::runtime::memory::MemoryBudget;
+    use citlali::runtime::memory::Capacity;
     use std::io::Read;
 
     let body = "TTTCCTCATGCAATTCAAAACCATGTCCGTAATGTAGGCGAAATAGTAAACCATTTTACGGAGGATACCAAATTCCTCCTTATTCAGGACCTAACCTGAGGTAAACCAGGTCTCTCCGCCCCCTTATAAA";
@@ -1579,7 +1579,7 @@ fn a_conversion_equivalent_split_tail_preserves_the_unique_main_body() {
     ]));
 
     let reference = CanonicalReference::open(&reference).unwrap();
-    let memory = MemoryBudget::new(16 << 20).unwrap();
+    let memory = Capacity::new(16 << 20).unwrap();
     let artifact = output.join("mapping.citlali-fragments");
     let mut artifact = ArtifactReader::open(&artifact, &reference, &memory).unwrap();
     let record = artifact.next_record().unwrap().unwrap();
@@ -1707,7 +1707,7 @@ fn run_winner_case(
     gap: u64,
 ) -> citlali::fragment_record::artifact::AdmittedFragmentRecord {
     use citlali::fragment_record::artifact::ArtifactReader;
-    use citlali::runtime::memory::MemoryBudget;
+    use citlali::runtime::memory::Capacity;
     use noodles_sam::alignment::record::cigar::op::Kind;
 
     let index = root.join("index");
@@ -1730,7 +1730,7 @@ fn run_winner_case(
     assert_same_file("alignments.bam", &out, &replay);
 
     let reference = CanonicalReference::open(&index).unwrap();
-    let memory = MemoryBudget::new(16 << 20).unwrap();
+    let memory = Capacity::new(16 << 20).unwrap();
     let mut reader = ArtifactReader::open(&archive, &reference, &memory).unwrap();
     let saved = reader.next_record().unwrap().unwrap();
     let mut bam = noodles_bam::io::reader::Builder

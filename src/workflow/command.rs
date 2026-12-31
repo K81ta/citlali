@@ -20,7 +20,7 @@ use crate::mapper::runtime::MapperRunContext;
 use crate::reference::CanonicalReference;
 use crate::runtime::budget::{resolve_memory_budget, MemoryPlan};
 use crate::runtime::external_sort::{ExternalSortConfig, SpillDiskTracker};
-use crate::runtime::publish::{require_absent, sync_directory, StagedDir};
+use crate::runtime::publish::{move_exclusive, sync_directory, StagedDir};
 use crate::search::{SearchError, SearchIndex, SearchSpace};
 const DEFAULT_COMPRESSION_LEVEL: u32 = 6;
 
@@ -531,17 +531,26 @@ fn publish(
     let mut completed_archive = None;
     let result = produce(&config, &SpillDiskTracker::new(), &mut completed_archive).and_then(
         |mut summary| {
-            scratch.close().map_err(|e| e.to_string())?;
             summary.runtime.memory = Some(memory);
             crate::report::write_reports(staged.path(), &summary)
                 .map_err(|error| error.to_string())?;
+            scratch.close().map_err(|e| e.to_string())?;
             publish_stage(&mut staged, output)?;
             Ok(summary)
         },
     );
     result.map_err(|error| {
         if let Some(archive) = completed_archive {
-            recover_completed_archive(error, &archive, output, staged.parent())
+            let message = recover_completed_archive(error, &archive, output, staged.parent());
+            if !matches!(archive.try_exists(), Ok(false)) {
+                staged.preserve();
+                format!(
+                    "{message}\nCompleted fragment archive retained at {}",
+                    archive.display()
+                )
+            } else {
+                message
+            }
         } else {
             error
         }
@@ -572,8 +581,6 @@ fn recover_completed_archive(
 ) -> String {
     use crate::fragment_record::artifact::EXTENSION;
 
-    // Plain rename keeps recovery on the same filesystem as the output.
-    // A file created between the absence check and rename can be replaced.
     for n in 0..=u32::MAX {
         if crate::runtime::cancel::check().is_err() {
             return error;
@@ -584,14 +591,16 @@ fn recover_completed_archive(
             format!("recovered-{n}.{EXTENSION}")
         };
         let destination = output.with_added_extension(suffix);
-        match require_absent(&destination).and_then(|()| std::fs::rename(archive, &destination)) {
+        match move_exclusive(archive, &destination) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
                 return format!("{error}\nCould not recover the completed fragment archive: {e}")
             }
         }
-        let _ = sync_directory(parent);
+        if let Err(e) = sync_directory(parent) {
+            return format!("{error}\nRecovered completed fragment archive: {}\nParent directory sync failed: {e}", destination.display());
+        }
         return format!(
             "{error}\nRecovered completed fragment archive: {}\nTo regenerate outputs, use its path as ARCHIVE: citlali export -r REFERENCE -o NEW_OUTPUT -- ARCHIVE\nTo match the original outputs, repeat any options supported by export, such as --emit or --no-mbias.",
             destination.display()

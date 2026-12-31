@@ -264,6 +264,7 @@ impl<B: std::ops::Deref<Target = [u8]>> CapturedFragmentRecord<B> {
         &self.evidence
     }
 
+    #[cfg(test)]
     pub(crate) fn into_record(self) -> FragmentRecord<B> {
         self.record
     }
@@ -326,6 +327,7 @@ impl CapturedFragmentRecord<&[u8]> {
 
 impl FragmentRecord {
     /// Heap capacity still owned once capture finishes.
+    #[cfg(test)]
     pub(crate) fn owned_heap_bytes(&self) -> usize {
         let read_bytes =
             |read: &RawTemplateRead| read.sequence.capacity() + read.quality.capacity();

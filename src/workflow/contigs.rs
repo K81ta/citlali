@@ -2,31 +2,22 @@ use crate::fragment_record::FragmentRecord;
 use crate::methylation::aggregation::ContigCalls;
 use crate::reference::CanonicalReference;
 use crate::report::{ContigReport, PerContigReport};
-use crate::runtime::memory::{MemoryBudget, MemoryCredit};
 
 /// Counts input fragments independently of BAM projection and molecule grouping.
 pub(super) struct ContigTally<'a> {
     reference: &'a CanonicalReference,
     fragments: Vec<u64>,
     multi_contig_fragments: u64,
-    _credit: MemoryCredit,
 }
 
 impl<'a> ContigTally<'a> {
-    pub(super) fn new(
-        reference: &'a CanonicalReference,
-        memory: &MemoryBudget,
-    ) -> Result<Self, String> {
+    pub(super) fn new(reference: &'a CanonicalReference) -> Self {
         let len = reference.contigs().len();
-        let credit = memory
-            .reserve_now(len.saturating_mul(size_of::<u64>()))
-            .map_err(|error| error.to_string())?;
-        Ok(Self {
+        Self {
             reference,
             fragments: vec![0; len],
             multi_contig_fragments: 0,
-            _credit: credit,
-        })
+        }
     }
 
     /// Takes the result of `contig_of`.

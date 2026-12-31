@@ -1,8 +1,8 @@
 //! One transient physical-template sort. BAM takes its duplicate states from it,
 //! and methylation its molecules.
 
+use crate::report::{qc::GroupSizes, Histogram};
 use serde::Serialize;
-use std::collections::BTreeMap;
 
 use crate::fragment_record::{
     FragmentRecord, KeyUnavailableReason, MoleculeGroupingPolicy, MoleculeKey, MoleculeKeyCounts,
@@ -11,10 +11,9 @@ use crate::fragment_record::{
 use crate::methylation::aggregation::{MolecularEvidence, MolecularMethylationConsumer};
 use crate::output::{BamConsumer, BamRecord, DuplicateState, DuplicateStates};
 use crate::runtime::external_sort::{
-    ExternalSortConfig, ExternalSortError, ExternalSorter, SortEncoder, SortRecordCodec,
-    SpillDiskTracker,
+    ExternalSortConfig, ExternalSorter, SortEncoder, SortRecordCodec, SpillDiskTracker,
 };
-use crate::runtime::memory::{vec_bytes, MemoryBudget};
+use crate::runtime::memory::{vec_bytes, Capacity};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct MoleculeSummary {
@@ -23,7 +22,7 @@ pub struct MoleculeSummary {
     pub groups: u64,
     pub duplicates: u64,
     /// Absent when grouping is disabled. Keys are family sizes.
-    pub class_size_histogram: Option<BTreeMap<u64, u64>>,
+    pub class_size_histogram: Option<Histogram>,
     /// Current coordinate-grouping key outcomes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key_counts: Option<MoleculeKeyCounts>,
@@ -135,27 +134,30 @@ pub(crate) struct MoleculeConsumer<'a> {
     sorter: Option<ExternalSorter<'a, Candidate, CandidateCodec>>,
     eligible_fragments: u64,
     unavailable_keys: MoleculeKeyCounts,
+    sizes: Option<GroupSizes<'a>>,
 }
 
 impl<'a> MoleculeConsumer<'a> {
     pub(crate) fn new(
         policy: MoleculeGroupingPolicy,
         config: ExternalSortConfig,
-        memory: &'a MemoryBudget,
+        memory: &Capacity,
         spill_tracker: &'a SpillDiskTracker,
     ) -> Result<Self, String> {
+        // During the merge both the endpoints and their family counts are live.
+        let histogram = memory.share(4)?;
+        let endpoints = memory.after(histogram.limit_bytes())?;
         Ok(Self {
+            sizes: (policy == MoleculeGroupingPolicy::Coordinate)
+                .then(|| GroupSizes::new(&config, &histogram, spill_tracker))
+                .transpose()?,
             sorter: (policy == MoleculeGroupingPolicy::Coordinate)
-                .then(|| ExternalSorter::new(CandidateCodec, &config, memory, spill_tracker))
+                .then(|| ExternalSorter::new(CandidateCodec, &config, &endpoints, spill_tracker))
                 .transpose()
                 .map_err(|error| error.to_string())?,
             eligible_fragments: 0,
             unavailable_keys: MoleculeKeyCounts::default(),
         })
-    }
-
-    pub(crate) fn spill(&mut self) -> Result<(), ExternalSortError> {
-        self.sorter.as_mut().map_or(Ok(()), ExternalSorter::spill)
     }
 
     pub(crate) fn grouping(&self) -> Grouping {
@@ -287,7 +289,7 @@ impl<'a> MoleculeConsumer<'a> {
         self,
         bam: Option<&mut BamConsumer<'a>>,
         mut meth: Option<&mut MolecularMethylationConsumer<'a>>,
-    ) -> Result<(MoleculeSummary, DuplicateStates), String> {
+    ) -> Result<(MoleculeSummary, DuplicateStates<'a>), String> {
         let Some(sorter) = self.sorter else {
             let summary = MoleculeSummary {
                 policy: MoleculeGroupingPolicy::None,
@@ -304,7 +306,7 @@ impl<'a> MoleculeConsumer<'a> {
         let mut summary = MoleculeSummary {
             policy: MoleculeGroupingPolicy::Coordinate,
             eligible_fragments: self.eligible_fragments,
-            class_size_histogram: Some(BTreeMap::new()),
+            class_size_histogram: None,
             key_counts: Some(MoleculeKeyCounts {
                 complete: self.eligible_fragments,
                 ..self.unavailable_keys
@@ -314,12 +316,7 @@ impl<'a> MoleculeConsumer<'a> {
         if let Some(meth) = meth.as_deref_mut() {
             meth.set_eligible_fragments(self.eligible_fragments)?;
         }
-        // Methylation accumulates counts and sorted output while we drain.
-        let headroom = if meth.is_some() {
-            sorter.run_share_bytes()
-        } else {
-            0
-        };
+        let mut sizes = self.sizes.expect("coordinate grouping counts sizes");
         let mut group_ordinal = 0_u64;
         let mut pending = None::<PendingGroup>;
         // Only the current group's key must survive past a merge callback.
@@ -355,12 +352,7 @@ impl<'a> MoleculeConsumer<'a> {
                     meth.as_deref_mut(),
                     Some(&group_key),
                 )?;
-                *summary
-                    .class_size_histogram
-                    .as_mut()
-                    .unwrap()
-                    .entry(group.size)
-                    .or_default() += 1;
+                sizes.add(group.size)?;
                 summary.groups += 1;
                 group_ordinal += 1;
             }
@@ -397,11 +389,10 @@ impl<'a> MoleculeConsumer<'a> {
             Ok::<(), String>(())
         };
         sorter
-            .finish_borrowed_with_headroom(headroom, |key, tie, payload| {
-                consume(Some((key, tie, payload)))
-            })
+            .finish_borrowed(|key, tie, payload| consume(Some((key, tie, payload))))
             .map_err(|error| error.to_string())?;
         consume(None)?;
+        summary.class_size_histogram = Some(sizes.finish()?);
         // Every group contains at least one eligible fragment.
         summary.duplicates = summary.eligible_fragments - summary.groups;
         Ok((summary, states.unwrap_or_default()))
@@ -433,7 +424,7 @@ fn emit(
         crate::diagnostics::represented_by_pair(ordinal);
     }
     if let Some(states) = states {
-        states.set(ordinal, state);
+        states.set(ordinal, state)?;
     }
     if let Some(meth) = meth {
         debug_assert_eq!(evidence.is_some(), !duplicate);
@@ -529,7 +520,7 @@ mod tests {
         )
         .unwrap();
         for enabled in [false, true] {
-            let memory = MemoryBudget::new(16 << 20).unwrap();
+            let memory = Capacity::new(16 << 20).unwrap();
             let tracker = SpillDiskTracker::new();
             let sort = ExternalSortConfig {
                 temp_root: temp.path().join("sort"),
@@ -638,7 +629,7 @@ mod tests {
         let known = MolecularEvidence::default();
         for (spill, methylation) in [(false, false), (true, false), (false, true), (true, true)] {
             let tmp = tempfile::tempdir().unwrap();
-            let memory = MemoryBudget::new(4096).unwrap();
+            let memory = Capacity::new(4096).unwrap();
             let config = ExternalSortConfig {
                 temp_root: tmp.path().to_owned(),
                 run_budget_divisor: if spill { 128 } else { 1 },
@@ -724,7 +715,7 @@ mod tests {
         let known = MolecularEvidence::with_length(Some(120));
         assert_ne!(known, MolecularEvidence::default());
         let tmp = tempfile::tempdir().unwrap();
-        let memory = MemoryBudget::new(4096).unwrap();
+        let memory = Capacity::new(4096).unwrap();
         let config = ExternalSortConfig {
             temp_root: tmp.path().to_path_buf(),
             run_budget_divisor: 64,

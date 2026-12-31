@@ -10,7 +10,7 @@ use citlali::reference::{
 };
 use citlali::runtime::{
     external_sort::{ExternalSortConfig, SpillDiskTracker},
-    memory::MemoryBudget,
+    memory::Capacity,
 };
 use citlali::workflow::command::{
     execute_run, AnalysisRunRequest, OutputKind, OutputRequest, Outputs,
@@ -126,7 +126,7 @@ impl Fixture {
     fn archive(&self, name: &str, count: usize, block_bytes: usize) -> PathBuf {
         let source = self.root.path().join("run/mapping.citlali-fragments");
         let path = self.root.path().join(format!("{name}.citlali-fragments"));
-        let memory = MemoryBudget::new(1 << 30).unwrap();
+        let memory = Capacity::new(1 << 30).unwrap();
         let catalog = open(&source, &self.reference).metadata().catalog.clone();
         let metadata = ArtifactMetadata::new(&catalog, &self.reference, &memory).unwrap();
         let mut writer = ArtifactWriter::create(&path, &metadata, block_bytes, &memory).unwrap();
@@ -263,7 +263,7 @@ impl Fixture {
 }
 
 fn open(path: &Path, reference: &CanonicalReference) -> ArtifactReader {
-    ArtifactReader::open(path, reference, &MemoryBudget::new(1 << 30).unwrap()).unwrap()
+    ArtifactReader::open(path, reference, &Capacity::new(1 << 30).unwrap()).unwrap()
 }
 
 fn assert_same(label: &str, actual: &[(String, Vec<u8>)], expected: &[(String, Vec<u8>)]) {

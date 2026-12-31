@@ -733,7 +733,7 @@ fn mate_rescue_keeps_nearby_conversion_equivalent_r2_copies() {
 fn single_snp_in_a_large_repeat_leaves_search_limited() {
     use citlali::{
         fragment_record::artifact::ArtifactReader, reference::CanonicalReference,
-        runtime::memory::MemoryBudget,
+        runtime::memory::Capacity,
     };
 
     let temp = tempfile::tempdir().unwrap();
@@ -751,7 +751,7 @@ fn single_snp_in_a_large_repeat_leaves_search_limited() {
     contigs.push(("T", &target));
     run_single(root, &contigs, &convert(&target, true));
     let reference = CanonicalReference::open(&root.join("ref")).unwrap();
-    let memory = MemoryBudget::new(16 << 20).unwrap();
+    let memory = Capacity::new(16 << 20).unwrap();
     let mut reader = ArtifactReader::open(
         &root.join("out/mapping.citlali-fragments"),
         &reference,

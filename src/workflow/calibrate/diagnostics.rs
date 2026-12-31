@@ -48,21 +48,41 @@ pub(super) struct DiagnosticCounts {
     pub lengths: FragmentLengths,
     pub boundary_support: BTreeMap<String, u64>,
     /// A split pair counts once on each contig it hits.
-    pub contigs: BTreeMap<String, u64>,
+    #[serde(serialize_with = "contig_counts")]
+    pub contigs: Vec<(String, u64)>,
+}
+
+fn contig_counts<S: serde::Serializer>(
+    rows: &[(String, u64)],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(rows.iter().map(|(name, count)| (name, count)))
+}
+
+impl DiagnosticCounts {
+    pub(super) fn set_contigs(&mut self, reference: &CanonicalReference, counts: Vec<u64>) {
+        self.contigs = Vec::with_capacity(counts.iter().filter(|&&n| n != 0).count());
+        for (contig, n) in reference.contigs().iter().zip(counts) {
+            if n != 0 {
+                self.contigs.push((contig.name.clone(), n));
+            }
+        }
+        self.contigs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    }
 }
 
 #[derive(Debug, Default, serde::Serialize)]
 pub(super) struct FragmentLengths {
-    pub known: BTreeMap<u64, u64>,
+    pub known: crate::report::Histogram,
     pub separated: u64,
     pub unresolved: u64,
 }
 
 impl FragmentLengths {
-    pub(super) fn rows(&self) -> impl Iterator<Item = (String, u64)> + '_ {
+    pub(super) fn rows(&self) -> impl Iterator<Item = Result<(String, u64), String>> + '_ {
         self.known
             .iter()
-            .map(|(length, &count)| (length.to_string(), count))
+            .map(|row| row.map(|(length, count)| (length.to_string(), count)))
             .chain(
                 [
                     ("separated", self.separated),
@@ -70,7 +90,7 @@ impl FragmentLengths {
                 ]
                 .into_iter()
                 .filter(|(_, count)| *count != 0)
-                .map(|(label, count)| (label.to_owned(), count)),
+                .map(|(label, count)| Ok((label.to_owned(), count))),
             )
     }
 }
@@ -90,6 +110,7 @@ pub(super) struct PlacementDelta {
 pub(super) struct PlacementProfile {
     pub counts: DiagnosticCounts,
     snapshots: Option<TempPath>,
+    max_snapshot: usize,
 }
 
 // A run of consecutive confident raw-to-reference correspondences. This compact
@@ -209,10 +230,18 @@ impl PlacementProfile {
         fn open(path: &Path) -> Result<BufReader<File>, String> {
             Ok(BufReader::new(File::open(path).map_err(io)?))
         }
-        fn next(reader: &mut BufReader<File>, bytes: &mut Vec<u8>) -> Result<PairSnapshot, String> {
+        fn next(
+            reader: &mut BufReader<File>,
+            bytes: &mut Vec<u8>,
+            maximum: usize,
+        ) -> Result<PairSnapshot, String> {
             let mut size = [0; 8];
             reader.read_exact(&mut size).map_err(io)?;
-            bytes.resize(u64::from_le_bytes(size) as usize, 0);
+            let n = usize::try_from(u64::from_le_bytes(size)).map_err(|e| e.to_string())?;
+            if n > maximum {
+                return Err("invalid calibration snapshot length".into());
+            }
+            bytes.resize(n, 0);
             reader.read_exact(bytes).map_err(io)?;
             postcard::from_bytes(bytes).map_err(|e| e.to_string())
         }
@@ -223,7 +252,10 @@ impl PlacementProfile {
         let mut delta = PlacementDelta::default();
         let mut bytes = Vec::new();
         for _ in 0..self.counts.pairs {
-            delta.compare_pair(&next(&mut a, &mut bytes)?, &next(&mut b, &mut bytes)?);
+            delta.compare_pair(
+                &next(&mut a, &mut bytes, self.max_snapshot)?,
+                &next(&mut b, &mut bytes, newer.max_snapshot)?,
+            );
         }
         Ok(delta)
     }
@@ -235,6 +267,7 @@ pub(super) struct PlacementDiagnostics {
     counts: DiagnosticCounts,
     bins: [[Vec<DiagnosticCycle>; 4]; 2],
     journal: Option<BufWriter<NamedTempFile>>,
+    max_snapshot: usize,
 }
 
 fn io(e: std::io::Error) -> String {
@@ -289,6 +322,17 @@ fn certain_runs(
 pub(super) struct InputCycles([[Vec<DiagnosticCycle>; 4]; 2]);
 
 impl InputCycles {
+    pub(super) fn with_lengths(lengths: [usize; 2]) -> Self {
+        Self(lengths.map(|n| {
+            [
+                Vec::with_capacity(n),
+                Vec::new(),
+                Vec::new(),
+                Vec::with_capacity(n),
+            ]
+        }))
+    }
+
     pub(super) fn observe(&mut self, record: &FragmentRecord) {
         for (role, read) in [
             (ReadRole::R1, Some(&record.r1)),
@@ -314,12 +358,14 @@ impl PlacementDiagnostics {
         scratch: &Path,
         ends: FragmentEndIntervals,
         needs_comparison: bool,
+        lengths: [usize; 2],
     ) -> Result<Self, String> {
         Ok(Self {
             trim5: ends.trim.0.map(u64::from),
             trim3: (ends.trim_3p.0.map(u64::from), ends.end_3p),
             counts: DiagnosticCounts::default(),
-            bins: Default::default(),
+            bins: lengths.map(|n| std::array::from_fn(|_| Vec::with_capacity(n))),
+            max_snapshot: 0,
             journal: needs_comparison
                 .then(|| NamedTempFile::new_in(scratch).map(BufWriter::new))
                 .transpose()
@@ -331,6 +377,8 @@ impl PlacementDiagnostics {
         &mut self,
         record: &FragmentRecord,
         reference: &CanonicalReference,
+        lengths_qc: &mut crate::report::qc::GroupSizes<'_>,
+        contig_counts: &mut [u64],
     ) -> Result<(), String> {
         let mapped = record.state() == MappingState::Mapped;
         if let Some(vote) = super::super::strands::BisulfiteStrand::vote(record) {
@@ -380,16 +428,16 @@ impl PlacementDiagnostics {
             // Mates are only apart if both hold bases of the fragment.
             let both_mates = template_end.iter().all(|&end| end > 0);
             match record.physical.fragment_length {
-                Some(bp) => *lengths.known.entry(bp).or_default() += 1,
+                Some(bp) => lengths_qc.add(bp)?,
                 None if both_mates => lengths.separated += 1,
                 None => lengths.unresolved += 1,
             }
             let contigs: BTreeSet<_> = record.sources.iter().map(|s| s.contig_id).collect();
             for id in contigs {
-                let contig = reference
-                    .contig_by_internal_id(id)
-                    .map_err(|e| e.to_string())?;
-                *self.counts.contigs.entry(contig.name.clone()).or_default() += 1;
+                let id = usize::try_from(id).map_err(|e| e.to_string())?;
+                *contig_counts
+                    .get_mut(id)
+                    .ok_or("invalid calibration contig")? += 1;
             }
         }
 
@@ -509,6 +557,7 @@ impl PlacementDiagnostics {
 
         if let Some((writer, snapshot)) = journal {
             let bytes = postcard::to_allocvec(&snapshot).map_err(|e| e.to_string())?;
+            self.max_snapshot = self.max_snapshot.max(bytes.len());
             writer
                 .write_all(&(bytes.len() as u64).to_le_bytes())
                 .map_err(io)?;
@@ -534,10 +583,15 @@ impl PlacementDiagnostics {
             .map(|writer| writer.into_inner().map(NamedTempFile::into_temp_path))
             .transpose()
             .map_err(|e| io(e.into_error()))?;
-        self.counts.cycles = self.bins.into_iter().flatten().flatten().collect();
+        let slots = self.bins.iter().flatten().map(Vec::len).sum();
+        self.counts.cycles = Vec::with_capacity(slots);
+        self.counts
+            .cycles
+            .extend(self.bins.into_iter().flatten().flatten());
         Ok(PlacementProfile {
             counts: self.counts,
             snapshots,
+            max_snapshot: self.max_snapshot,
         })
     }
 }
@@ -614,8 +668,13 @@ mod tests {
         std::fs::write(&fasta, ">c\nACGT\n").unwrap();
         crate::reference::prepare_reference(&fasta, &artifact).unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
-        let mut diagnostics = PlacementDiagnostics::new(temp.path(), ends, false).unwrap();
-        diagnostics.observe(record, &reference).unwrap();
+        let mut diagnostics = PlacementDiagnostics::new(temp.path(), ends, false, [0; 2]).unwrap();
+        let (_tmp, config, capacity, tracker) = crate::report::qc::test_config();
+        let mut lengths = crate::report::qc::GroupSizes::new(&config, &capacity, &tracker).unwrap();
+        diagnostics
+            .observe(record, &reference, &mut lengths, &mut [0])
+            .unwrap();
+        diagnostics.counts.lengths.known = lengths.finish().unwrap();
         diagnostics
     }
 
@@ -674,7 +733,7 @@ mod tests {
         let mut record = pair(&[&[&[(ReadRole::R1, 0..12)]]]);
         let count = |record: &FragmentRecord| {
             let lengths = observe(record, Default::default()).counts.lengths;
-            assert!(lengths.known.is_empty());
+            assert!(lengths.known.iter().next().is_none());
             (lengths.separated, lengths.unresolved)
         };
         assert_eq!(count(&record), (1, 0));
@@ -709,7 +768,7 @@ mod tests {
     fn creates_snapshot_scratch_only_for_placement_comparisons() {
         let scratch = tempfile::tempdir().unwrap();
         let finish = |compare| {
-            PlacementDiagnostics::new(scratch.path(), Default::default(), compare)
+            PlacementDiagnostics::new(scratch.path(), Default::default(), compare, [0; 2])
                 .unwrap()
                 .finish(&InputCycles::default())
                 .unwrap()

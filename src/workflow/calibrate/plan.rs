@@ -2,7 +2,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read},
     path::Path,
     str::FromStr,
 };
@@ -142,7 +142,15 @@ impl Plan {
         let points = trim
             .map_or(0, SweepRange::len)
             .saturating_mul(ends.len() as u64);
-        if points.saturating_mul(size_of::<TrimPoint>() as u64) > memory {
+        // Each point can introduce a condition, a placement and two
+        // comparisons. Bound the settings before expanding the sweep.
+        let point_bytes = size_of::<TrimPoint>()
+            + size_of::<Condition>()
+            + size_of::<super::ConditionRow>()
+            + size_of::<super::PlacementRow>()
+            + 2 * (size_of::<Edge>() + size_of::<super::Comparison>());
+        let max_points = memory / point_bytes as u64;
+        if points > max_points {
             return Err(
                 "trim sweep exceeds memory budget; narrow the range or select fewer ends".into(),
             );
@@ -178,9 +186,11 @@ impl Plan {
         }
         let mut aliases = vec![];
         if let Some(path) = cases {
-            let mut file =
+            // Include the input line and the owned case names in the plan.
+            let mut input =
                 BufReader::new(File::open(path).map_err(|e| format!("{}: {e}", path.display()))?)
-                    .lines();
+                    .take(memory / 8 + 1);
+            let mut file = input.by_ref().lines();
             let header = file.next().transpose().map_err(|e| e.to_string())?;
             if header.as_deref() != Some("name\ttrim\tignore\ttrim-3p\tignore-3p") {
                 return Err("candidate TSV header must be: name, trim, ignore, trim-3p, ignore-3p (tab-separated)".into());
@@ -188,7 +198,10 @@ impl Plan {
             let mut seen = BTreeSet::new();
             for (line, row) in file.enumerate() {
                 let row = row.map_err(|e| e.to_string())?;
-                let cols: Vec<_> = row.split('\t').collect();
+                if points.saturating_add(line as u64) >= max_points {
+                    return Err("calibration settings exceed memory budget".into());
+                }
+                let cols: Vec<_> = row.splitn(6, '\t').collect();
                 let bad = |why: &str| format!("{}:{}: {why}", path.display(), line + 2);
                 if cols.len() != 5 || cols[0].trim().is_empty() {
                     return Err(bad(
@@ -215,6 +228,9 @@ impl Plan {
                     a[(j / 2) * 2..(j / 2) * 2 + 2].copy_from_slice(&n.0);
                 }
                 aliases.push((add(c), cols[0].to_owned()));
+            }
+            if input.limit() == 0 {
+                return Err("candidate TSV exceeds calibration memory budget".into());
             }
         }
         let base_id = (!aliases.is_empty()).then(|| add(base));

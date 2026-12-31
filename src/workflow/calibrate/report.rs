@@ -1,6 +1,6 @@
 //! Publication and browser views of calibration results. All fractions derive from the source counts.
 use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
@@ -69,7 +69,7 @@ pub(super) struct Comparison {
     pub molecular: CallDifference,
 }
 fn file(root: &Path, name: &str) -> std::io::Result<BufWriter<File>> {
-    File::create(root.join(name)).map(BufWriter::new)
+    File::create_new(root.join(name)).map(BufWriter::new)
 }
 fn table(
     root: &Path,
@@ -80,7 +80,8 @@ fn table(
     let mut out = file(root, name)?;
     writeln!(out, "{header}")?;
     rows(&mut out)?;
-    out.flush()
+    out.flush()?;
+    out.get_ref().sync_all()
 }
 fn text_json<T: serde::Serialize + ?Sized>(s: &T) -> String {
     serde_json::to_string(s).expect("calibration report fields are strings and integers")
@@ -183,20 +184,19 @@ fn write_files(root: &Path, r: &Report) -> std::io::Result<()> {
         |w| {
             for (i, p) in r.placements.iter().enumerate() {
                 let d = &p.diagnostics;
-                for (category, n) in d.lengths.rows() {
+                for row in d.lengths.rows() {
+                    let (category, n) = row.map_err(std::io::Error::other)?;
                     writeln!(
                         w,
                         "{i}\tmapped_fragment_length_bp\t{}\t{n}",
                         text_json(&category)
                     )?;
                 }
-                for (m, counts) in [
-                    ("boundary_support", &d.boundary_support),
-                    ("contig", &d.contigs),
-                ] {
-                    for (category, n) in counts {
-                        writeln!(w, "{i}\t{m}\t{}\t{n}", text_json(category))?;
-                    }
+                for (category, n) in &d.boundary_support {
+                    writeln!(w, "{i}\tboundary_support\t{}\t{n}", text_json(category))?;
+                }
+                for (category, n) in &d.contigs {
+                    writeln!(w, "{i}\tcontig\t{}\t{n}", text_json(category))?;
                 }
             }
             Ok(())
@@ -277,10 +277,20 @@ fn write_files(root: &Path, r: &Report) -> std::io::Result<()> {
             Ok(())
         })?;
     }
-    fs::write(root.join("calibrate.html"), render(r))
+    let mut out = file(root, "calibrate.html")?;
+    write_html(&mut out, r)?;
+    out.flush()?;
+    out.get_ref().sync_all()
 }
 
+#[cfg(test)]
 fn render(r: &Report) -> String {
+    let mut bytes = Vec::new();
+    write_html(&mut bytes, r).unwrap();
+    String::from_utf8(bytes).unwrap()
+}
+
+fn write_html(out: &mut impl Write, r: &Report) -> std::io::Result<()> {
     use web::count;
     let title = "Methylation end calibration";
     let layout = if r.paired { "Paired-end" } else { "Single-end" };
@@ -440,7 +450,8 @@ fn render(r: &Report) -> String {
         ],
     );
     html.push_str("</div></div></section>");
-    web::render(
+    web::write(
+        out,
         title,
         &html,
         r,
@@ -481,7 +492,16 @@ mod tests {
                 pairs: 3,
                 unmapped: 1,
                 lengths: FragmentLengths {
-                    known: [(1000, 1), (100, 2), (48, 3)].into(),
+                    known: {
+                        let (_tmp, config, capacity, tracker) = crate::report::qc::test_config();
+                        let mut lengths =
+                            crate::report::qc::GroupSizes::new(&config, &capacity, &tracker)
+                                .unwrap();
+                        for length in [1000, 100, 100, 48, 48, 48] {
+                            lengths.add(length).unwrap();
+                        }
+                        lengths.finish().unwrap()
+                    },
                     separated: 4,
                     unresolved: 5,
                 },
@@ -546,7 +566,7 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), &r).unwrap();
-        let read = |name| fs::read_to_string(dir.path().join(name)).unwrap();
+        let read = |name| std::fs::read_to_string(dir.path().join(name)).unwrap();
         let rows = read("calibrate.tsv");
         let columns = |s: &str| s.split('\t').count();
         assert!(rows

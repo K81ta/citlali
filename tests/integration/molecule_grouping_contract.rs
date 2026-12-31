@@ -7,7 +7,7 @@ use citlali::fragment_record::{AnalysisMode, GenomicOrientation};
 use citlali::input::ReadRole;
 use citlali::reference::CanonicalReference;
 use citlali::runtime::external_sort::{ExternalSortConfig, SpillDiskTracker};
-use citlali::runtime::memory::MemoryBudget;
+use citlali::runtime::memory::Capacity;
 use citlali::workflow::{export, WorkflowOutputConfig, WorkflowSummary};
 use std::collections::BTreeMap;
 use std::fs;
@@ -62,7 +62,7 @@ fn coordinate_groups_split_chemistry_and_preserve_calls_across_spill_settings() 
     let catalog =
         RunSemanticCatalog::new(reference.reference_id(), AnalysisMode::Meth, entry).unwrap();
     let artifact = temp.path().join("mapping.citlali-fragments");
-    let memory = MemoryBudget::new(16 << 20).unwrap();
+    let memory = Capacity::new(16 << 20).unwrap();
     let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
     let mut writer = ArtifactWriter::create(&artifact, &metadata, 32 << 10, &memory).unwrap();
     for ordinal in 0..2 * FAMILY {
@@ -129,16 +129,22 @@ fn coordinate_groups_split_chemistry_and_preserve_calls_across_spill_settings() 
         assert_eq!(molecule.groups, 2);
         assert_eq!(molecule.duplicates, 2 * FAMILY - 1);
         assert_eq!(
-            molecule.class_size_histogram.as_ref().unwrap().get(&FAMILY),
-            Some(&1)
+            molecule
+                .class_size_histogram
+                .as_ref()
+                .unwrap()
+                .get(&FAMILY)
+                .unwrap(),
+            Some(1)
         );
         assert_eq!(
             molecule
                 .class_size_histogram
                 .as_ref()
                 .unwrap()
-                .get(&(FAMILY + 1)),
-            Some(&1)
+                .get(&(FAMILY + 1))
+                .unwrap(),
+            Some(1)
         );
         let details = summary
             .execution_summary
@@ -220,7 +226,7 @@ fn export_fixture_with_override(
     let catalog =
         RunSemanticCatalog::new(reference.reference_id(), AnalysisMode::Meth, entry).unwrap();
     let artifact = temp.path().join("mapping.citlali-fragments");
-    let memory = MemoryBudget::new(16 << 20).unwrap();
+    let memory = Capacity::new(16 << 20).unwrap();
     let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
     let mut writer = ArtifactWriter::create(&artifact, &metadata, 32 << 10, &memory).unwrap();
     for (ordinal, record) in records.iter().enumerate() {
@@ -401,7 +407,7 @@ fn chimera_component_confidence_survives_export_and_shared_molecule_reduction() 
         let catalog =
             RunSemanticCatalog::new(reference.reference_id(), AnalysisMode::Meth, entry).unwrap();
         let artifact = temp.path().join(format!("{label}.citlali-fragments"));
-        let memory = MemoryBudget::new(memory_bytes).unwrap();
+        let memory = Capacity::new(memory_bytes).unwrap();
         let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
         let mut writer = ArtifactWriter::create(&artifact, &metadata, 32 << 10, &memory).unwrap();
         for record in &records {
@@ -566,7 +572,7 @@ fn paired_dna_and_wgbs_share_duplication_and_exclude_only_terminal_methylation_c
         };
         let catalog = RunSemanticCatalog::new(reference.reference_id(), mode, entry).unwrap();
         let artifact = temp.path().join(format!("{name}.citlali-fragments"));
-        let memory = MemoryBudget::new(16 << 20).unwrap();
+        let memory = Capacity::new(16 << 20).unwrap();
         let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
         let mut writer = ArtifactWriter::create(&artifact, &metadata, 32 << 10, &memory).unwrap();
         for ordinal in 0..2 {
@@ -923,7 +929,7 @@ fn cli_fragment_length_methylation_partitions_coverage_with_either_grouping_poli
     entry.molecule_grouping = MoleculeGroupingPolicy::Coordinate;
     let catalog =
         RunSemanticCatalog::new(reference.reference_id(), AnalysisMode::Meth, entry).unwrap();
-    let memory = MemoryBudget::new(16 << 20).unwrap();
+    let memory = Capacity::new(16 << 20).unwrap();
     let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
     let mut writer = ArtifactWriter::create(&artifact, &metadata, 32 << 10, &memory).unwrap();
     for (ordinal, contig) in [(0, 0), (1, 0), (2, 1), (3, 2)] {
@@ -1091,8 +1097,8 @@ fn a_pair_represents_the_copies_with_only_one_placed_mate() {
                 (4, 1, 3)
             );
             assert_eq!(
-                groups.class_size_histogram,
-                Some(BTreeMap::from([(2, 1)])),
+                serde_json::to_value(&groups.class_size_histogram).unwrap(),
+                serde_json::json!({"2": 1}),
                 "a copy without its mate belongs to no particular pair"
             );
         }
@@ -1136,7 +1142,10 @@ fn the_best_copy_with_one_placed_mate_keeps_all_its_calls() {
         assert!(!membership["best"]);
         assert_eq!(duplicates(&membership).len(), 7);
         let groups = summary.execution_summary.molecule_summary.unwrap();
-        assert_eq!(groups.class_size_histogram, Some(BTreeMap::from([(8, 1)])));
+        assert_eq!(
+            serde_json::to_value(&groups.class_size_histogram).unwrap(),
+            serde_json::json!({"8": 1})
+        );
     }
 
     let mut low_confidence = only_mate(ReadRole::R1, "low-confidence");
@@ -1622,7 +1631,7 @@ fn pat_export_limits_the_called_span() {
     entry.molecule_grouping = MoleculeGroupingPolicy::None;
     let catalog =
         RunSemanticCatalog::new(reference.reference_id(), AnalysisMode::Meth, entry).unwrap();
-    let memory = MemoryBudget::new(16 << 20).unwrap();
+    let memory = Capacity::new(16 << 20).unwrap();
     let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
     let artifact = root.join("mapping.citlali-fragments");
     let mut writer = ArtifactWriter::create(&artifact, &metadata, 32 << 10, &memory).unwrap();

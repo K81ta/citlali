@@ -2,13 +2,13 @@
 use self::{
     diagnostics::{InputCycles, PlacementDiagnostics, PlacementProfile},
     plan::{Condition, Plan},
-    records::PlacementRecords,
     report::{Comparison, ConditionRow, PlacementRow, Report},
 };
 use super::command::{
     external_sort_config, fragment_interpreter, make_catalog, open_mapping, AdapterPlan,
     AdapterPreset,
 };
+use crate::fragment_record::artifact::{ArtifactMetadata, ArtifactReader, ArtifactWriter};
 use crate::fragment_record::{
     AnalysisMode, FragmentEndIntervals, LibraryMetadata, MoleculeGroupingPolicy,
 };
@@ -18,7 +18,7 @@ use crate::methylation::aggregation::{BismarkCoverageConfig, MolecularMethylatio
 use crate::molecule::MoleculeConsumer;
 use crate::reference::CanonicalReference;
 use crate::runtime::{
-    budget::resolve_memory_budget, external_sort::SpillDiskTracker, memory::MemoryBudget,
+    budget::resolve_memory_budget, external_sort::SpillDiskTracker, memory::Capacity,
     publish::StagedDir, status,
 };
 use std::{
@@ -31,7 +31,6 @@ use std::{
 mod calls;
 mod diagnostics;
 mod plan;
-mod records;
 mod report;
 pub(crate) use plan::{Axis, SweepRange};
 
@@ -119,12 +118,17 @@ fn native_args(request: &Request) -> Vec<String> {
 fn quantify(
     reference: &CanonicalReference,
     source: &LibraryMetadata,
-    records: &PlacementRecords,
+    records: &Path,
     scratch: &Path,
-    memory: &MemoryBudget,
+    memory: &Capacity,
     calls_path: Option<PathBuf>,
     spill: &SpillDiskTracker,
 ) -> Result<Counts, String> {
+    let mut reader = ArtifactReader::open(records, reference, memory)?;
+    let reader_bytes = reader.plan_blocks(0)?;
+    let remaining = memory.after(reader_bytes)?;
+    let grouping = remaining.share(3)?;
+    let evidence = remaining.after(grouping.limit_bytes())?;
     let coverage = BismarkCoverageConfig::calibration(calls_path);
     let ends = source.end_intervals;
     let mut meth = MolecularMethylationConsumer::new(
@@ -133,22 +137,23 @@ fn quantify(
         ends,
         ends.end_3p,
         &external_sort_config(scratch.join("quant-sort")),
-        memory,
+        &evidence,
         spill,
     )?;
     let mut groups = MoleculeConsumer::new(
         source.molecule_grouping,
         external_sort_config(scratch.join("molecule-sort")),
-        memory,
+        &grouping,
         spill,
     )?;
-    records.replay(reference, memory, |record| {
+    while let Some(record) = reader.next_record()? {
         crate::runtime::cancel::check()?;
         let prepared = groups
             .grouping()
-            .prepare(record, Some(|| meth.builder().prepare(record)))?;
-        groups.push(prepared, Some(&mut meth))
-    })?;
+            .prepare(&record, Some(|| meth.builder().prepare(&record)))?;
+        groups.push(prepared, Some(&mut meth))?;
+    }
+    reader.finish()?;
     groups.finish(None, Some(&mut meth))?;
     let metrics = meth.finish()?;
     let cg = metrics.details.context_calls.cg;
@@ -158,6 +163,49 @@ fn quantify(
         no_calls: cg.no_call,
         sites: cg.callable_sites.expect("CpG sites are counted"),
     })
+}
+
+/// The complete prefix is on disk, so the longest raw read of each
+/// mate is known. Every trim retains at most four end profiles per mate.
+/// One more set overlaps flattening, and the common raw profile has two.
+fn profile_bytes(
+    plan: &Plan,
+    lengths: [usize; 2],
+    reference: &CanonicalReference,
+) -> Result<usize, String> {
+    let overflow = "calibration profile size overflow";
+    let groups = plan.groups.len();
+    let cycles = lengths[0]
+        .checked_add(lengths[1])
+        .and_then(|n| n.checked_mul(size_of::<diagnostics::DiagnosticCycle>()))
+        .and_then(|n| n.checked_mul(groups.saturating_mul(4).saturating_add(6)))
+        .ok_or(overflow)?;
+    // The contig counters can only address dictionary names. Finished
+    // length histograms keep the dense prefix and a handle to their tail.
+    let dictionary = reference
+        .contigs()
+        .iter()
+        .try_fold(0usize, |sum, c| {
+            sum.checked_add(size_of::<(String, u64)>() + c.name.len())
+        })
+        .ok_or(overflow)?;
+    let retained = dictionary
+        .checked_add(
+            size_of::<PlacementProfile>() + crate::report::qc::GroupSizes::MAX_PREFIX_BYTES,
+        )
+        .and_then(|n| n.checked_mul(groups))
+        .and_then(|n| n.checked_add(reference.contigs().len() * size_of::<u64>()))
+        .ok_or(overflow)?;
+    let settings = plan
+        .conditions
+        .len()
+        .saturating_mul(size_of::<ConditionRow>() + size_of::<Counts>())
+        .saturating_add(plan.edges.len().saturating_mul(2 * size_of::<Comparison>()))
+        .saturating_add(plan.names.iter().flatten().map(String::capacity).sum());
+    cycles
+        .checked_add(retained)
+        .and_then(|n| n.checked_add(settings))
+        .ok_or_else(|| overflow.into())
 }
 
 pub(crate) fn execute(request: Request) -> Result<(), String> {
@@ -200,12 +248,16 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         .tempdir_in(request.temp_dir.as_deref().unwrap_or(staged.parent()))
         .map_err(|e| e.to_string())?;
     let scratch = temp.path();
+    let mut lengths = [0; 2];
     let (prefix, actual, prefix_id) = crate::input::fastq_prefix(
         inputs,
         scratch,
         request.pairs,
         opened.with_indexes / 4,
         |records| {
+            for (role, raw) in records.iter() {
+                lengths[role.index()] = lengths[role.index()].max(raw.sequence.len());
+            }
             if let Some(detector) = &mut detector {
                 detector.observe(records);
             }
@@ -227,8 +279,20 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
     }
     let n = plan.conditions.len();
     let mut at = vec![0; n];
-    let mut profiles: Vec<PlacementProfile> = Vec::new();
-    let mut input_cycles = InputCycles::default();
+    let working = Capacity::new(opened.with_indexes)
+        .map_err(|e| e.to_string())?
+        .after(profile_bytes(&plan, lengths, &opened.reference)?)
+        .map_err(|e| format!("calibration diagnostics: {e}"))?;
+    let (runtime, stream) = crate::mapper::production::runtime_config(
+        request.max_mate_gap,
+        opened.threads,
+        working.limit_bytes(),
+    )?;
+    let stream = Capacity::new(stream).map_err(|e| e.to_string())?;
+    let length_capacity = stream.share(8)?;
+    let capture_budget = stream.after(length_capacity.limit_bytes())?;
+    let mut profiles: Vec<PlacementProfile> = Vec::with_capacity(plan.groups.len());
+    let mut input_cycles = InputCycles::with_lengths(lengths);
     let mut counts = vec![Counts::default(); n];
     let mut ready = vec![false; n];
     let mut compared = BTreeMap::new();
@@ -249,8 +313,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
     let mut map_elapsed = std::time::Duration::ZERO;
     let mut quant_elapsed = std::time::Duration::ZERO;
     for (j, (trim, members)) in plan.groups.iter().enumerate() {
-        // The adaptive record cache belongs solely to this placement. Release
-        // it before advancing to another trim, including its spill artifact.
+        // Only one trim is live. All ignore settings replay the same journal.
         let dir = tempfile::tempdir_in(scratch).map_err(|e| e.to_string())?;
         let setting = Condition {
             trim: *trim,
@@ -275,23 +338,38 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
             reference: &opened.reference,
             index: &opened.indexes,
         };
-        let capture_budget =
-            MemoryBudget::new(opened.streaming_bytes).map_err(|e| e.to_string())?;
-        let mut cache = PlacementRecords::new(dir.path());
+        let mut contig_counts = vec![0; opened.reference.contigs().len()];
+        let mut length_qc = crate::report::qc::GroupSizes::new(
+            &external_sort_config(dir.path().join("length-sort")),
+            &length_capacity,
+            &spill,
+        )?;
+        let path = dir.path().join("placement.citlali-fragments");
+        let metadata = ArtifactMetadata::new(&catalog, &opened.reference, &capture_budget)?;
+        let mut writer = ArtifactWriter::create(&path, &metadata, 1024 * 1024, &capture_budget)?;
+        drop(metadata);
         let mut diagnostics =
-            PlacementDiagnostics::new(scratch, setting, journal_trims.contains(trim))?;
+            PlacementDiagnostics::new(scratch, setting, journal_trims.contains(trim), lengths)?;
         let start = Instant::now();
-        run_captured_records(vec![prefix.clone()], ctx, opened.runtime, |record| {
+        run_captured_records(vec![prefix.clone()], ctx, runtime, |record| {
             // Mapping preserves the raw FASTQ bytes, including unmapped mates.
             if j == 0 {
                 input_cycles.observe(record.as_record());
             }
-            diagnostics.observe(record.as_record(), &opened.reference)?;
-            cache.push(record, &opened.reference, &catalog, &capture_budget)
+            diagnostics.observe(
+                record.as_record(),
+                &opened.reference,
+                &mut length_qc,
+                &mut contig_counts,
+            )?;
+            writer.push_captured(&record).map_err(String::from)
         })
         .map_err(|e| e.to_string())?;
-        cache.finish()?;
-        profiles.push(diagnostics.finish(&input_cycles)?);
+        writer.complete()?;
+        let mut profile = diagnostics.finish(&input_cycles)?;
+        profile.counts.lengths.known = length_qc.finish()?;
+        profile.counts.set_contigs(&opened.reference, contig_counts);
+        profiles.push(profile);
         map_elapsed += start.elapsed();
         let start = Instant::now();
         for &id in members {
@@ -301,17 +379,12 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
                 end_intervals: plan.conditions[id].intervals(end_3p),
                 ..catalog.library().clone()
             };
-            let quant_budget = MemoryBudget::with_sort_threads(
-                opened.with_indexes - cache.retained_bytes(),
-                opened.threads,
-            )
-            .map_err(|e| e.to_string())?;
             counts[id] = quantify(
                 &opened.reference,
                 &source,
-                &cache,
+                &path,
                 dir.path(),
-                &quant_budget,
+                &working,
                 must_compare.then(|| call_file(id)),
                 &spill,
             )?;

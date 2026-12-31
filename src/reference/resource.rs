@@ -21,8 +21,8 @@ pub(super) struct ReferenceBuildPlan {
 }
 
 pub(super) fn canonical_memory_bytes(contigs: &[ContigRecord]) -> Result<u64> {
-    // Each name is owned once. Include allocation overhead and parsing buffers.
-    let per_contig = size_of::<ContigRecord>() + 32;
+    // The validated dictionary is compacted before it enters this stage.
+    let per_contig = size_of::<ContigRecord>();
     checked_sum(
         &[
             base_count(contigs).div_ceil(2),
@@ -31,7 +31,7 @@ pub(super) fn canonical_memory_bytes(contigs: &[ContigRecord]) -> Result<u64> {
                 per_contig as u64,
                 "contig metadata size",
             )?,
-            contigs.iter().map(|c| c.name.len() as u64).sum(),
+            contigs.iter().map(|c| c.name.capacity() as u64).sum(),
             16 * KIB,
         ],
         "canonical reference memory estimate",
@@ -56,7 +56,7 @@ pub(super) fn plan_reference_resources(
     if let Some(&space) = selected.first() {
         let bytes = build_memory_bound(bases)
             .ok_or_else(|| resource("search index exceeds platform address space"))?;
-        let needed = with_reserve(genome + bytes);
+        let needed = with_reserve(genome.saturating_add(bytes));
         if needed > budget {
             return Err(resource(format!(
                 "the {} index needs {needed} bytes of memory, but the memory budget is {budget} bytes",
@@ -66,7 +66,7 @@ pub(super) fn plan_reference_resources(
     }
     for workers in (1..=threads).rev() {
         if sharded_memory_bound(bases, workers)
-            .is_some_and(|bytes| with_reserve(genome + bytes) <= budget)
+            .is_some_and(|bytes| with_reserve(genome.saturating_add(bytes)) <= budget)
         {
             return Ok(ReferenceBuildPlan {
                 threads: workers,
@@ -81,7 +81,7 @@ pub(super) fn plan_reference_resources(
 }
 
 fn with_reserve(bytes: u64) -> u64 {
-    bytes + (bytes / 10).max(MIN_RESERVE_BYTES)
+    bytes.saturating_add((bytes / 10).max(MIN_RESERVE_BYTES))
 }
 
 fn checked_mul(left: u64, right: u64, label: &str) -> Result<u64> {

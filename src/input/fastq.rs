@@ -179,26 +179,39 @@ impl FastqReader {
         let mut lines = RecordLines::default();
         lines.0[0] = bytes.len();
         for i in 0..4 {
-            let n = self
-                .reader
-                .by_ref()
-                .take((limit - bytes.len()) as u64)
-                .read_until(b'\n', bytes)
-                .map_err(|e| invalid(e.to_string()))?;
-            // At an exact boundary distinguish a complete line or EOF from a
-            // line that continues. Do not grow the scratch just to read a sentinel.
-            if bytes.len() == limit
-                && (n == 0 || bytes.last() != Some(&b'\n'))
-                && !self
-                    .reader
-                    .fill_buf()
-                    .map_err(|e| invalid(e.to_string()))?
-                    .is_empty()
-            {
-                return Err(invalid(format!(
-                    "fragment exceeds the {limit}-byte FASTQ limit; check for missing line breaks"
-                )));
+            // Grow within one physical fragment slot, including both mates.
+            // At the boundary inspect the next buffer without consuming a byte.
+            let start = bytes.len();
+            loop {
+                let buffer = match self.reader.fill_buf() {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    other => other.map_err(|e| invalid(e.to_string()))?,
+                };
+                if buffer.is_empty() {
+                    break;
+                }
+                let newline = buffer.iter().position(|&b| b == b'\n');
+                let n = newline.map_or(buffer.len(), |pos| pos + 1);
+                if n > limit - bytes.len() {
+                    return Err(invalid(format!(
+                        "fragment exceeds the {limit}-byte FASTQ limit; check for missing line breaks"
+                    )));
+                }
+                if bytes.len() + n > bytes.capacity() {
+                    let capacity = (bytes.len() + n)
+                        .max(bytes.capacity().saturating_mul(2))
+                        .min(limit);
+                    bytes
+                        .try_reserve_exact(capacity - bytes.len())
+                        .map_err(|e| invalid(format!("cannot allocate FASTQ scratch: {e}")))?;
+                }
+                bytes.extend_from_slice(&buffer[..n]);
+                self.reader.consume(n);
+                if newline.is_some() {
+                    break;
+                }
             }
+            let n = bytes.len() - start;
             if n == 0 {
                 return if i == 0 {
                     Ok(None)
