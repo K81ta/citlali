@@ -269,14 +269,21 @@ fn disjoint_representatives_match_an_exhaustive_fragment_product() {
                 }
                 all.extend(left.hits.iter().chain(&right.hits).cloned());
                 let mut compact = job.combine(ctx, gap, [left, right]);
-                let expected =
-                    emit::capture(&reference, evidence, &mut all, std::iter::empty(), false);
+                let expected = emit::capture(
+                    &reference,
+                    evidence,
+                    &mut all,
+                    std::iter::empty(),
+                    false,
+                    None,
+                );
                 let actual = emit::capture(
                     &reference,
                     evidence,
                     &mut compact.hits,
                     compact.product.iter().flat_map(pairs::Product::rivals),
                     false,
+                    None,
                 );
                 assert_eq!(
                     expected.as_record(),
@@ -360,13 +367,14 @@ fn clipping_each_mate_preserves_the_measured_endpoints_and_order() {
         }
         all.extend(l.hits.iter().chain(&r.hits).cloned());
         let mut compact = job.combine(ctx, 100, [l, r]);
-        let expected = emit::capture(&reference, ev, &mut all, std::iter::empty(), false);
+        let expected = emit::capture(&reference, ev, &mut all, std::iter::empty(), false, None);
         let actual = emit::capture(
             &reference,
             ev,
             &mut compact.hits,
             compact.product.iter().flat_map(pairs::Product::rivals),
             false,
+            None,
         );
         assert_eq!(expected.as_record(), actual.as_record());
         let r = actual.as_record();

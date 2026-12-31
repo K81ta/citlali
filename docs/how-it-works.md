@@ -16,7 +16,7 @@ In bisulfite sequencing, an unmethylated cytosine generally appears as T after c
 
 CITLALI uses conversion-neutral comparisons when looking for placements. For the relevant strand, C and T can support the same reference cytosine, or G and A the corresponding reverse-strand observation. The library orientation limits which strand interpretations are possible. Ordinary DNA mapping uses the original alphabet without this allowance.
 
-In non-directional mode the original conversion is unknown. Each candidate uses one conversion in fragment order, including across a change of genomic origin. A change of reference strand can therefore change the comparison on the reference. Switching a C to a T in the input can affect the competing interpretation, even when both bases are equivalent under the true conversion.
+In non-directional mode the original conversion is unknown. Each candidate uses one conversion in fragment order, including across a change of genomic origin. A change of reference strand can therefore change the comparison on the reference. Choose the known library direction when possible. Switching a C to a T in the input can affect the competing interpretation, even when both bases are equivalent under the true conversion.
 
 ## Find and compare fragment placements
 
@@ -26,7 +26,9 @@ The mapper considers key frequency and base quality across the fragment. It matc
 
 Before limiting the number of placements to verify, the mapper considers nearby partners and partners from a different genomic region. It charges for a change of origin in both candidate selection and final scoring. The two ends of a proposal compete together for space. The mapper reassesses partners using the measured sequence matches before allocating the more expensive gapped alignments.
 
-For frequent keys, the mapper searches compatible windows directly. It also samples the highest-priority list still unread for each observed span and strand. Sampling is deterministic. In a non-directional library, the two original conversions have separate limits on index lookups and initial candidates. When no part of a fragment supplies a matching index key, the fragment remains unmapped. This also applies to very short DNA sequences on small references.
+For frequent keys, the mapper searches compatible windows directly. It also samples the highest-priority list still unread for each observed span and strand. Sampling is deterministic. When no part of a fragment supplies a matching index key, the fragment remains unmapped. This also applies to very short DNA sequences on small references.
+
+For a non-directional library, each possible original conversion has its own search budget from key lookup through fragment assembly. Both ends compete together within each search. The mapper then compares the measured fragment placements from both searches. A repetitive key under one conversion cannot use up the alignment slots for the other conversion.
 
 The mapper scores the original observations along the proposed fragment path. Both measurements in an overlap inform the score. A shared sequence variant or gap is charged once. When a fragment has pieces from different genomic regions, its score includes the cost of changing origin.
 
@@ -35,6 +37,8 @@ The mapper scores the original observations along the proposed fragment path. Bo
 The search is heuristic. The mapper can skip positions in long lists and limit how many paths it aligns. MAPQ describes support for the selected placement relative to alternatives actually evaluated. An unvisited position supplies no competing score. A high MAPQ can still accompany a missed alternative, especially in repeated sequence. Changing the order of contigs in a reference can change which copies of a frequent key are sampled.
 
 The score difference to the best competing placement is measured in half a natural-log unit per point. The mapper multiplies this difference by approximately 2.17 to estimate MAPQ, with a ceiling of 60 and a further limit from the number of aligned physical columns. A tie between distinct placements gives zero. Without an observed competitor the support ceiling applies. These heuristic estimates can overstate confidence, particularly for short or split fragments.
+
+Non-directional mapping also checks how well the selected fragment distinguishes the two conversions. It compares their losses only where the original observations have a fixed correspondence to the reference. Overlapping observations contribute a joint loss. If these columns favor the opposite conversion, the fragment remains unmapped. A tie gives MAPQ zero and excludes the fragment from duplicate grouping and methylation. A positive difference limits MAPQ, and methylation requires a difference of at least six points.
 
 For methylation, a source needs at least 20 aligned physical columns. The mapper checks which original read cycles support the same reference cytosine and strand across all competitors fewer than six points behind the winning fragment. Two placements can agree on one part of the molecule and disagree on another. This allows a supported part to contribute even if the complete placement is ambiguous. Applying a uniform MAPQ threshold to the BAM can give different counts.
 

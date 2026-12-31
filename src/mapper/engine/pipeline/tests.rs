@@ -775,6 +775,7 @@ fn opposite_conversion_cannot_change_the_sample_of_a_repetitive_run() {
             &mut result.hits,
             std::iter::empty(),
             result.limited,
+            None,
         );
         let r = record.as_record();
         assert!(r.search_limited && r.equal_best_distinct_identity);
@@ -850,6 +851,7 @@ fn an_unplaced_run_within_r1_costs_the_same_with_and_without_mate_overlap() {
         &mut result.hits,
         result.product.iter().flat_map(pairs::Product::rivals),
         result.limited,
+        None,
     );
     assert!(record.as_record().equal_best_distinct_identity);
     assert_eq!(record.as_record().mapq, 0);
@@ -1019,15 +1021,359 @@ fn two_measured_mate_clips_never_turn_into_a_self_rival() {
     let ev = FragmentEvidenceView::new(raw, job.span_interpretation());
     let mut all = result.hits.clone();
     all.extend(rivals);
-    let expected = emit::capture(&reference, ev, &mut all, std::iter::empty(), result.limited);
+    let expected = emit::capture(
+        &reference,
+        ev,
+        &mut all,
+        std::iter::empty(),
+        result.limited,
+        None,
+    );
     let actual = emit::capture(
         &reference,
         ev,
         &mut result.hits,
         result.product.iter().flat_map(pairs::Product::rivals),
         result.limited,
+        None,
     );
     assert_eq!(expected.as_record(), actual.as_record());
     assert_eq!(expected.evidence().fragment, actual.evidence().fragment);
     assert_eq!(expected.evidence().sources, actual.evidence().sources);
+}
+
+#[test]
+fn raw_cpg_exchange_preserves_each_conversions_fragment_candidates_and_tie_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("idx");
+    let fasta = dir.path().join("ref.fa");
+    // More tied copies than affine slots. An insertion on the first span
+    // makes the selected traceback depend on which bands were admitted.
+    let mut genome = Vec::new();
+    for i in 0..=align::bands() {
+        genome.extend(format!(">copy{i}\n").bytes());
+        genome.extend(TEMPLATE);
+        genome.push(b'\n');
+    }
+    std::fs::write(&fasta, genome).unwrap();
+    crate::reference::prepare_reference(&fasta, &root).unwrap();
+    let reference = CanonicalReference::open(&root).unwrap();
+    let indexes = [SearchSpace::C2t, SearchSpace::G2a]
+        .map(|space| SearchIndex::open(&root, space, &reference).unwrap());
+    let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+    let ctx = MapperRunContext {
+        reference: &reference,
+        index: &indexes,
+        mode: AnalysisMode::Meth,
+        interpreter,
+    };
+    let mut pipeline = Pipeline::default();
+    for xr in [ChemistryComparison::C2T, ChemistryComparison::G2A] {
+        let [m, u] = [false, true].map(|converted| {
+            let mut molecule = TEMPLATE.to_vec();
+            if converted {
+                for (i, pair) in TEMPLATE.windows(2).enumerate() {
+                    if pair == b"CG" {
+                        if xr == ChemistryComparison::C2T {
+                            molecule[i] = b'T';
+                        } else {
+                            molecule[i + 1] = b'A';
+                        }
+                    }
+                }
+            }
+            molecule.insert(32, b'A');
+            let batch = pair(&molecule, 72, &[]);
+            let raw = batch.fragment(0).unwrap();
+            let mut job = Job::new(raw, interpreter.interpret_meth(raw));
+            assert_eq!(job.separated().len(), 2);
+            pipeline
+                .search(std::slice::from_mut(&mut job), ctx)
+                .unwrap();
+            let mut events = Events::default();
+            let result = pipeline.solve(&mut job, ctx, 100, &mut events).unwrap();
+            let anchors = job
+                .anchors
+                .iter()
+                .filter(|a| a.arm.original_conversion() == xr)
+                .map(|a| (a.part, a.arm, a.start, a.support))
+                .collect::<Vec<_>>();
+            let candidates = |h: Hypothesis| {
+                (source_arm(&h.sources[0]).original_conversion() == xr)
+                    .then_some((h.score, h.sources))
+            };
+            let ranked = result
+                .hits
+                .into_iter()
+                .filter_map(candidates)
+                .collect::<Vec<_>>();
+            let rivals = result
+                .product
+                .iter()
+                .flat_map(pairs::Product::rivals)
+                .filter_map(candidates)
+                .collect::<Vec<_>>();
+            assert!(anchors.len() > align::bands());
+            assert!(ranked[0]
+                .1
+                .iter()
+                .flat_map(|s| &s.intervals)
+                .any(|i| i.op == AlignedOp::Insertion));
+            assert!(rivals.iter().any(|r| r.0 == ranked[0].0));
+            (anchors, ranked, rivals)
+        });
+        assert_eq!(m, u);
+    }
+}
+
+#[test]
+fn direction_support_uses_shared_columns_once_and_never_nominates_a_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("idx");
+    let fasta = dir.path().join("ref.fa");
+    let mut genome = [b'A'; 61];
+    genome[10] = b'C';
+    genome[40..42].copy_from_slice(b"CG");
+    std::fs::write(&fasta, [b">x\n".as_slice(), &genome, b"\n"].concat()).unwrap();
+    crate::reference::test_support::prepare_reference_base(&fasta, &root).unwrap();
+    let reference = CanonicalReference::open(&root).unwrap();
+    let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+    let ctx = MapperRunContext {
+        reference: &reference,
+        index: &[],
+        mode: AnalysisMode::Meth,
+        interpreter,
+    };
+    let mut sequence = genome.to_vec();
+    sequence[40] = b'T'; // neutral CpG shared by both reads
+    sequence.remove(30);
+    let mut ops = vec![MATCH; 61];
+    ops[30] = AlignedOp::Deletion;
+    for (base, chemistry, margin) in [
+        (b'C', ChemistryComparison::C2T, 0),
+        (b'T', ChemistryComparison::C2T, 8),
+        (b'T', ChemistryComparison::G2A, -8),
+    ] {
+        sequence[10] = base;
+        let batch = pair(&sequence, 60, &[]);
+        let raw = batch.fragment(0).unwrap();
+        let interpretation = interpreter.interpret_meth(raw).with_reference_length(60);
+        let job = Job::new(raw, interpretation);
+        let evidence = FragmentEvidenceView::new(raw, &interpretation);
+        let arm = Arm {
+            orientation: GenomicOrientation::Forward,
+            chemistry,
+        };
+        let source = job.parts[0]
+            .source(&reference, arm, 0, 0..60, &ops)
+            .unwrap();
+        let sources = vec![source];
+        let support = fragment::direction_margin(ctx, evidence, &sources);
+        assert_eq!(support, margin);
+        let mut hits = [Hypothesis::new(
+            fragment::score(ctx, evidence, &sources),
+            sources,
+        )];
+        let captured = emit::capture(
+            &reference,
+            evidence,
+            &mut hits,
+            std::iter::empty(),
+            false,
+            Some(ctx),
+        );
+        let record = captured.as_record();
+        use crate::fragment_record::{
+            KeyUnavailableReason, MoleculeGroupingPolicy, MoleculeKeyDerivability,
+        };
+        let key = record.molecule_key(MoleculeGroupingPolicy::Coordinate);
+        assert_eq!(record.mapq, if margin > 0 { 17 } else { 0 });
+        if margin < 0 {
+            assert!(record.sources.is_empty());
+            assert!(!record.equal_best_distinct_identity);
+            assert_eq!(
+                key,
+                MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::NoPlacement)
+            );
+            assert!(captured.evidence().fragment.is_none());
+            continue;
+        }
+        if margin == 0 {
+            assert_eq!(
+                key,
+                MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::EqualBest)
+            );
+        } else {
+            assert!(matches!(key, MoleculeKeyDerivability::Complete(_)));
+        }
+        assert_eq!(record.sources[0].chemistry, chemistry);
+        assert_eq!(record.sources[0].mapq, record.mapq);
+        assert_eq!(record.equal_best_distinct_identity, margin == 0);
+        assert_eq!(record.sources[0].tied, margin == 0);
+        assert_eq!(record.sources[0].acceptance.is_some(), margin > 0);
+        let measured = captured.evidence().fragment.as_ref().unwrap();
+        assert_eq!(measured.observed_competitors, 0);
+        assert_eq!(measured.best_competitor_score, None);
+    }
+}
+
+#[test]
+fn independent_conversions_compete_even_when_each_path_identifies_its_chemistry() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("idx");
+    let fasta = dir.path().join("ref.fa");
+    // The same observed fragment fits one copy under CT and the other
+    // under GA. At either copy the other conversion has non-CpG losses.
+    let mut ct = TEMPLATE.to_vec();
+    let mut ga = TEMPLATE.to_vec();
+    for (i, pair) in TEMPLATE.windows(2).enumerate() {
+        if pair == b"TT" {
+            ct[i] = b'C';
+        }
+        if pair == b"AA" {
+            ga[i + 1] = b'G';
+        }
+    }
+    std::fs::write(
+        &fasta,
+        [b">ct\n".as_slice(), &ct, b"\n>ga\n", &ga, b"\n"].concat(),
+    )
+    .unwrap();
+    crate::reference::prepare_reference(&fasta, &root).unwrap();
+    let reference = CanonicalReference::open(&root).unwrap();
+    let indexes = [SearchSpace::C2t, SearchSpace::G2a]
+        .map(|space| SearchIndex::open(&root, space, &reference).unwrap());
+    let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+    let batch = pair(TEMPLATE, 72, &[]);
+    let raw = batch.fragment(0).unwrap();
+    let mut pipeline = Pipeline::default();
+    for mode in [
+        AnalysisMode::MethDirectional,
+        AnalysisMode::MethPbat,
+        AnalysisMode::Meth,
+    ] {
+        let ctx = MapperRunContext {
+            reference: &reference,
+            index: &indexes,
+            mode,
+            interpreter,
+        };
+        let interpretation = interpreter.interpret_meth(raw);
+        let mut job = Job::new(raw, interpretation);
+        pipeline
+            .search(std::slice::from_mut(&mut job), ctx)
+            .unwrap();
+        let captured = pipeline
+            .finish(job, ctx, 100, &mut Events::default())
+            .unwrap();
+        let record = captured.as_record();
+        let source = &record.sources[0];
+        let ev = captured.evidence().fragment.as_ref().unwrap();
+        assert_eq!(ev.best_score, crate::mapper::mapq::fixed_score(4 * 72));
+        if mode == AnalysisMode::Meth {
+            let evidence = FragmentEvidenceView::new(raw, &interpretation);
+            assert!(fragment::direction_margin(ctx, evidence, &record.sources) > 0);
+            assert_eq!(ev.best_competitor_score, Some(ev.best_score));
+            assert!(record.equal_best_distinct_identity);
+            assert_eq!(record.mapq, 0);
+            assert!(source.acceptance.is_none());
+        } else {
+            assert_eq!(source.contig_id, u64::from(mode == AnalysisMode::MethPbat));
+            assert!(record.mapq > 0 && source.acceptance.is_some());
+        }
+    }
+}
+
+#[test]
+fn movable_insertions_and_disputed_breakpoints_do_not_identify_conversion() {
+    use crate::fragment_record::{
+        KeyUnavailableReason, MoleculeGroupingPolicy, MoleculeKeyDerivability,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("idx");
+    let fasta = dir.path().join("ref.fa");
+    let mut genome = [b'A'; 60];
+    genome[10] = b'C';
+    std::fs::write(&fasta, [b">x\n".as_slice(), &genome, b"\n"].concat()).unwrap();
+    crate::reference::test_support::prepare_reference_base(&fasta, &root).unwrap();
+    let reference = CanonicalReference::open(&root).unwrap();
+    let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+    let ctx = MapperRunContext {
+        reference: &reference,
+        index: &[],
+        mode: AnalysisMode::Meth,
+        interpreter,
+    };
+    let arm = Arm {
+        orientation: GenomicOrientation::Forward,
+        chemistry: ChemistryComparison::C2T,
+    };
+    // Either C or T can be the inserted base. Also test a fixed insertion
+    // with discordant C/T observations, and duplicate nominations with
+    // different breakpoint guards.
+    for insertion in [Some(10), Some(11), Some(24), None] {
+        let mut molecule = genome.to_vec();
+        let mut ops = vec![MATCH; genome.len()];
+        if insertion != Some(24) {
+            molecule[10] = b'T';
+        }
+        if let Some(i) = insertion {
+            molecule.insert(if i == 24 { i } else { 10 }, b'C');
+            ops.insert(i, AlignedOp::Insertion);
+        }
+        let n = molecule.len();
+        let batch = if insertion == Some(24) {
+            let mut mate: Vec<_> = molecule
+                .iter()
+                .rev()
+                .copied()
+                .map(crate::output::complement_base)
+                .collect();
+            mate[n - 1 - 24] = b'A';
+            super::super::regression::adapter_pair(&molecule, &mate)
+        } else {
+            pair(&molecule, n, &[])
+        };
+        let raw = batch.fragment(0).unwrap();
+        let interpretation = interpreter.interpret_meth(raw).with_reference_length(n);
+        let job = Job::new(raw, interpretation);
+        let evidence = FragmentEvidenceView::new(raw, &interpretation);
+        let path = |ops: &[AlignedOp]| {
+            let source = job.parts[0].source(&reference, arm, 0, 0..n, ops).unwrap();
+            Hypothesis::new(
+                fragment::score(ctx, evidence, std::slice::from_ref(&source)),
+                vec![source],
+            )
+        };
+        let mut hits = vec![path(&ops)];
+        if insertion.is_none() {
+            ops[10] = AlignedOp::Match { certain: false };
+            hits.push(path(&ops));
+        }
+        let captured = emit::capture(
+            &reference,
+            evidence,
+            &mut hits,
+            std::iter::empty(),
+            false,
+            Some(ctx),
+        );
+        let record = captured.as_record();
+        assert!(record.equal_best_distinct_identity);
+        assert_eq!(record.mapq, 0);
+        assert!(record.sources[0].acceptance.is_none());
+        assert_eq!(
+            record.molecule_key(MoleculeGroupingPolicy::Coordinate),
+            MoleculeKeyDerivability::Unavailable(KeyUnavailableReason::EqualBest)
+        );
+        assert_eq!(
+            captured
+                .evidence()
+                .fragment
+                .as_ref()
+                .unwrap()
+                .observed_competitors,
+            0
+        );
+    }
 }

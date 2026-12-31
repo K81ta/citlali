@@ -386,7 +386,7 @@ pub(crate) struct Pipeline {
 #[derive(Default)]
 struct Choices {
     hits: Vec<Hypothesis>,
-    product: Option<pairs::Product>,
+    product: Vec<pairs::Product>,
     limited: bool,
 }
 
@@ -420,24 +420,8 @@ impl Choices {
             .sort_unstable_by(|a, b| emit::compare(reference, a, b));
     }
 }
-fn opposite(chemistry: ChemistryComparison) -> ChemistryComparison {
-    match chemistry {
-        ChemistryComparison::Dna => unreachable!(),
-        ChemistryComparison::C2T => ChemistryComparison::G2A,
-        ChemistryComparison::G2A => ChemistryComparison::C2T,
-    }
-}
-
-fn hit_scores(ctx: MapperRunContext<'_>, query: &Prepared, hit: &Hit) -> (i32, i32) {
-    let delta = if ctx.mode == AnalysisMode::Meth {
-        residual::opposite_delta(query, hit, ctx.reference)
-    } else {
-        0
-    };
-    (
-        hit.score - residual::clip_cost(hit, query.bases().len()),
-        delta,
-    )
+fn hit_score(query: &Prepared, hit: &Hit) -> i32 {
+    hit.score - residual::clip_cost(hit, query.bases().len())
 }
 
 fn source_arm(s: &AlignedSource) -> Arm {
@@ -528,13 +512,48 @@ impl Pipeline {
         job.nominate(ctx, gap, events)?;
         #[cfg(feature = "diagnostics")]
         trace::anchors(job, ctx.reference);
-        let [mut single, second, third] = self.align(job, ctx, gap, events);
+        // Nomination already spends a separate budget per original conversion.
+        // Keep both orientations and every geometry together until assembly.
+        let mut groups = job
+            .anchors
+            .chunk_by(|a, b| a.arm.original_conversion() == b.arm.original_conversion());
+        let (mut result, mut interpretation) =
+            self.assemble(job, groups.next().unwrap_or_default(), ctx, gap, events);
+        for anchors in groups {
+            let (mut other, geometry) = self.assemble(job, anchors, ctx, gap, events);
+            if other.hits.first().is_some_and(|b| {
+                result
+                    .hits
+                    .first()
+                    .is_none_or(|a| emit::compare(ctx.reference, b, a).is_lt())
+            }) {
+                interpretation = geometry;
+            }
+            result.limited |= other.limited;
+            result.product.append(&mut other.product);
+            result.hits.append(&mut other.hits);
+            result.rank(ctx.reference);
+        }
+        job.interpretation = interpretation;
+        Ok(result)
+    }
+
+    fn assemble(
+        &mut self,
+        job: &Job<'_>,
+        anchors: &[seeds::Anchor],
+        ctx: MapperRunContext<'_>,
+        gap: u64,
+        events: &mut Events,
+    ) -> (Choices, FragmentInterpretation) {
+        let mut interpretation = job.interpretation;
+        let [mut single, second, third] = self.align(job, anchors, ctx, gap, events);
         if job.open.is_none() {
             if job.parts.len() == 2 {
-                return Ok(job.combine(ctx, gap, [single, second]));
+                return (job.combine(ctx, gap, [single, second]), interpretation);
             }
             single.limited |= job.limited;
-            return Ok(single);
+            return (single, interpretation);
         }
         events.alternative_geometry = true;
         let mut other = if job.separated().len() == 2 {
@@ -551,14 +570,14 @@ impl Pipeline {
             if other.hits.first().and_then(Hypothesis::overlap_length)
                 != job.interpretation.length()
             {
-                job.interpretation = job.open.unwrap();
+                interpretation = job.open.unwrap();
             }
         }
         single.limited |= job.limited || other.limited;
         single.product = other.product;
         single.hits.append(&mut other.hits);
         single.rank(ctx.reference);
-        Ok(single)
+        (single, interpretation)
     }
 
     pub(crate) fn finish<'a>(
@@ -583,6 +602,7 @@ impl Pipeline {
             &mut result.hits,
             result.product.iter().flat_map(pairs::Product::rivals),
             result.limited,
+            (ctx.mode == AnalysisMode::Meth).then_some(ctx),
         );
         events.split = captured.as_record().sources.len() > 1;
         Ok(captured)

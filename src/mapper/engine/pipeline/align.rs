@@ -78,7 +78,7 @@ impl Job<'_> {
         &self,
         ctx: MapperRunContext<'_>,
         anchors: &[seeds::Anchor],
-        mut visit: impl FnMut(Trial, i32),
+        mut visit: impl FnMut(Trial),
     ) {
         let mut cursor = crate::search::ContigCursor::new(ctx.reference);
         for (m, q) in self.parts.iter().enumerate() {
@@ -87,29 +87,13 @@ impl Job<'_> {
             if n > MAX_BASES {
                 for (id, a) in anchors.iter().enumerate().filter(|(_, a)| a.part == m) {
                     let score = q.measure_long(ctx, a.arm, a.start).unwrap_or(i32::MIN);
-                    let other = if neutral {
-                        q.measure_long(
-                            ctx,
-                            Arm {
-                                chemistry: opposite(a.arm.chemistry),
-                                ..a.arm
-                            },
-                            a.start,
-                        )
-                        .unwrap_or(i32::MIN)
-                    } else {
-                        i32::MIN
-                    };
-                    visit(
-                        Trial {
-                            anchor: id,
-                            read: 0,
-                            score,
-                            flank: [u32::MAX; 2],
-                            potential: score.max(0),
-                        },
-                        other,
-                    );
+                    visit(Trial {
+                        anchor: id,
+                        read: 0,
+                        score,
+                        flank: [u32::MAX; 2],
+                        potential: score.max(0),
+                    });
                 }
                 continue;
             }
@@ -145,29 +129,17 @@ impl Job<'_> {
                         profile.get_or_init(|| NeutralProfile::new(read, ctx.reference));
                         profile.get_mut().unwrap().rank(start).or_else(|| {
                             let ev = read.verify(ctx.reference, start)?;
-                            let other = q
-                                .arms
-                                .iter()
-                                .find(|r| r.arm.orientation == arm.orientation && r.arm != arm)
-                                .unwrap();
-                            let o = other.verify(ctx.reference, start)?;
                             let mut ev = ev;
                             residual::neutralize(read, start, &mut ev, ctx.reference);
                             let left = ev.prefix_cost(read, n / 2);
-                            Some((
-                                [
-                                    q.perfect() - ev.cost as i32,
-                                    residual::neutral_score(other, start, &o, ctx.reference),
-                                ],
-                                [left, ev.cost - left],
-                            ))
+                            Some((q.perfect() - ev.cost as i32, [left, ev.cost - left]))
                         })
                     } else {
                         flank
                             .score(ctx.reference, &mut cursor, start)
-                            .map(|f| ([q.perfect() - (f[0] + f[1]) as i32, i32::MIN], f))
+                            .map(|f| (q.perfect() - (f[0] + f[1]) as i32, f))
                     };
-                    let ([score, other], costs) = ranked.unwrap_or_else(|| {
+                    let (score, costs) = ranked.unwrap_or_else(|| {
                         let c = &ctx.reference.contigs()[a.contig];
                         let mut ev = read.partial(
                             ctx.reference,
@@ -178,7 +150,7 @@ impl Job<'_> {
                             residual::neutralize(read, start, &mut ev, ctx.reference);
                         }
                         let left = ev.prefix_cost(read, n / 2);
-                        ([i32::MIN; 2], [left, ev.cost - left])
+                        (i32::MIN, [left, ev.cost - left])
                     });
                     let mut costs = costs.map(|v| v as i32);
                     if let Some(j) = &q.joint
@@ -192,16 +164,13 @@ impl Job<'_> {
                     if reverse {
                         costs.reverse();
                     }
-                    visit(
-                        Trial {
-                            anchor: id,
-                            read: idx,
-                            score,
-                            flank: costs.map(|v| v.max(0) as u32),
-                            potential,
-                        },
-                        other,
-                    );
+                    visit(Trial {
+                        anchor: id,
+                        read: idx,
+                        score,
+                        flank: costs.map(|v| v.max(0) as u32),
+                        potential,
+                    });
                 }
             }
         }
@@ -209,31 +178,23 @@ impl Job<'_> {
 
     pub(super) fn rank_dense(&self, ctx: MapperRunContext<'_>, votes: &mut [seeds::Anchor]) {
         let mut scores = vec![0; votes.len()];
-        self.scan(ctx, votes, |t, _| scores[t.anchor] = t.potential as u32);
+        self.scan(ctx, votes, |t| scores[t.anchor] = t.potential as u32);
         for (a, score) in votes.iter_mut().zip(scores) {
             a.support = score;
         }
     }
-    fn diagonals(&self, ctx: MapperRunContext<'_>, found: &mut [Choices; 3]) -> Vec<Trial> {
-        let mut trials = Vec::with_capacity(self.anchors.len());
-        self.scan(ctx, &self.anchors, |t, other| {
-            let a = self.anchors[t.anchor];
+    fn diagonals(
+        &self,
+        anchors: &[seeds::Anchor],
+        ctx: MapperRunContext<'_>,
+        found: &mut [Choices; 3],
+    ) -> Vec<Trial> {
+        let mut trials = Vec::with_capacity(anchors.len());
+        self.scan(ctx, anchors, |t| {
+            let a = anchors[t.anchor];
             let q = &self.parts[a.part];
             let evidence = self.evidence(a.part);
             q.project(ctx, evidence, a.arm, a.start, t.score, &mut found[a.part]);
-            if ctx.mode == AnalysisMode::Meth {
-                q.project(
-                    ctx,
-                    evidence,
-                    Arm {
-                        chemistry: opposite(a.arm.chemistry),
-                        ..a.arm
-                    },
-                    a.start,
-                    other,
-                    &mut found[a.part],
-                );
-            }
             trials.push(t);
         });
         trials
@@ -242,6 +203,7 @@ impl Job<'_> {
     fn schedule(
         &self,
         ctx: MapperRunContext<'_>,
+        anchors: &[seeds::Anchor],
         trials: &[Trial],
         gap: u64,
         found: &mut [Choices; 3],
@@ -259,14 +221,14 @@ impl Job<'_> {
         let spans = self.separated();
         if spans.len() == 2 {
             let offset = self.parts.len() - 2;
-            let left = trials.partition_point(|t| self.anchors[t.anchor].part < offset);
-            let right = trials.partition_point(|t| self.anchors[t.anchor].part <= offset);
+            let left = trials.partition_point(|t| anchors[t.anchor].part < offset);
+            let right = trials.partition_point(|t| anchors[t.anchor].part <= offset);
             for i in left..right {
-                let a = self.anchors[trials[i].anchor];
+                let a = anchors[trials[i].anchor];
                 let reverse = a.arm.orientation == GenomicOrientation::Reverse;
                 let range = seeds::distance(spans, reverse, gap);
                 for j in right..trials.len() {
-                    let b = self.anchors[trials[j].anchor];
+                    let b = anchors[trials[j].anchor];
                     let delta = b.start - a.start;
                     if a.arm != b.arm || a.contig != b.contig || !range.contains(&delta) {
                         continue;
@@ -281,7 +243,7 @@ impl Job<'_> {
                     }
                     for (x, y) in [(i, j), (j, i)] {
                         let partner_key = |k: usize| {
-                            let a = self.anchors[trials[k].anchor];
+                            let a = anchors[trials[k].anchor];
                             (potential(k), a.support, Reverse(a.location(ctx.reference)))
                         };
                         if partners[x]
@@ -298,7 +260,7 @@ impl Job<'_> {
             }
         }
         self.consider_splits(ctx, &mut partners, |i| {
-            (self.anchors[trials[i].anchor], potential(i) as u32)
+            (anchors[trials[i].anchor], potential(i) as u32)
         });
         let full = spans.iter().map(Query::perfect).sum::<i32>().max(
             self.parts
@@ -310,7 +272,7 @@ impl Job<'_> {
         let profiles = [const { std::cell::OnceCell::new() }; 12];
         let mut work = Vec::with_capacity(trials.len());
         for (i, t) in trials.iter().enumerate() {
-            let a = self.anchors[t.anchor];
+            let a = anchors[t.anchor];
             let q = &self.parts[a.part];
             if q.raw.len() > MAX_BASES || t.score == q.perfect() {
                 continue;
@@ -334,11 +296,11 @@ impl Job<'_> {
             (
                 Reverse(score),
                 loss,
-                Reverse(self.anchors[trials[i].anchor].support),
+                Reverse(anchors[trials[i].anchor].support),
             )
         };
         let location = |i: usize| {
-            let a = self.anchors[trials[i].anchor];
+            let a = anchors[trials[i].anchor];
             (a.location(ctx.reference), a.part, i)
         };
         work.sort_unstable_by(|x, y| {
@@ -393,19 +355,20 @@ impl Pipeline {
     pub(super) fn align(
         &mut self,
         job: &Job<'_>,
+        anchors: &[seeds::Anchor],
         ctx: MapperRunContext<'_>,
         gap: u64,
         events: &mut Events,
     ) -> [Choices; 3] {
         self.corridor.neutral = ctx.mode == AnalysisMode::Meth;
         let mut found = Default::default();
-        let trials = job.diagonals(ctx, &mut found);
-        let selected = job.schedule(ctx, &trials, gap, &mut found);
+        let trials = job.diagonals(anchors, ctx, &mut found);
+        let selected = job.schedule(ctx, anchors, &trials, gap, &mut found);
         let mut finalists: [Vec<Diagonal<'_>>; 3] = Default::default();
         let profiles = [const { std::cell::OnceCell::new() }; 12];
         for i in selected {
             let t = trials[i];
-            let a = job.anchors[t.anchor];
+            let a = anchors[t.anchor];
             let m = a.part;
             let q = &job.parts[m];
             let query = &q.arms[t.read];
@@ -422,28 +385,11 @@ impl Pipeline {
                     &mut self.corridor.scratch,
                 );
                 for hit in std::iter::once(hit).chain(other.as_ref()) {
-                    let (score, delta) = hit_scores(ctx, query, hit);
+                    let score = hit_score(query, hit);
                     let Some(source) = q.hit_source(ctx.reference, a.arm, hit) else {
                         continue;
                     };
-                    for flip in [false, true] {
-                        if flip && ctx.mode != AnalysisMode::Meth {
-                            continue;
-                        }
-                        let mut s = source.clone();
-                        let mut actual = score;
-                        if flip {
-                            s.chemistry = opposite(a.arm.chemistry);
-                            actual += delta;
-                        }
-                        if actual < 24 {
-                            continue;
-                        }
-                        if let Some(e) = job.evidence(m) {
-                            actual = fragment::score(ctx, e, std::slice::from_ref(&s));
-                        }
-                        found[m].offer(actual, vec![s]);
-                    }
+                    found[m].offer_path(ctx, job.evidence(m), score, vec![source]);
                 }
             }
             let c = &ctx.reference.contigs()[a.contig];
@@ -491,16 +437,6 @@ impl Pipeline {
             else {
                 return;
             };
-            if ctx.mode == AnalysisMode::Meth {
-                let mut other = sources.clone();
-                let mut flipped = score;
-                for (s, (arm, h)) in other.iter_mut().zip(pieces) {
-                    s.chemistry = opposite(s.chemistry);
-                    let read = q.arms.iter().find(|d| d.arm == *arm).unwrap();
-                    flipped += residual::opposite_delta(read, h, ctx.reference);
-                }
-                result.offer_path(ctx, evidence, flipped, other);
-            }
             result.offer_path(ctx, evidence, score, sources);
         });
         result.limited |= limited;

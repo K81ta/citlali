@@ -234,7 +234,7 @@ impl Job<'_> {
             rows.swap_remove(winner);
             result.hits.push(path);
             if !rows.is_empty() {
-                result.product = Some(Product {
+                result.product.push(Product {
                     left: left.hits.clone(),
                     right: right.hits.clone(),
                     rows,
@@ -337,17 +337,12 @@ impl Pipeline {
                     Some(before),
                 );
                 for hit in hits {
-                    let (score, delta) = hit_scores(ctx, query, hit);
-                    let Some(mut s) = q.hit_source(ctx.reference, arm, hit) else {
+                    let score = hit_score(query, hit);
+                    let Some(s) = q.hit_source(ctx.reference, arm, hit) else {
                         continue;
                     };
                     if !fits(&s) {
                         continue;
-                    }
-                    if ctx.mode == AnalysisMode::Meth && score + delta >= 24 {
-                        s.chemistry = opposite(arm.chemistry);
-                        own.offer(score + delta, vec![s.clone()]);
-                        s.chemistry = arm.chemistry;
                     }
                     if score >= 24 {
                         let before = own.hits.len();

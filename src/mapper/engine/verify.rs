@@ -283,15 +283,6 @@ impl Prepared {
     }
 }
 
-/// Score both bisulfite alphabets from the same reference words. This is
-/// used for ranking, not traceback. A scalar verification still handles
-/// ambiguous reference blocks and contig boundaries.
-#[derive(Default, Clone, Copy)]
-struct ScoreWord {
-    accept: [u64; 2],
-    weights: u64,
-}
-
 #[inline]
 pub(super) fn weighted_loss(weights: u64, mask: u64) -> u32 {
     // Expand each mismatch bit into a nibble, then sum adjacent
@@ -365,33 +356,27 @@ impl<'a> FlankProfile<'a> {
 pub(super) struct NeutralProfile<'a> {
     reference: &'a CanonicalReference,
     contigs: ContigCursor<'a>,
-    words: [[ScoreWord; WORDS]; 2],
+    words: [[Word; WORDS]; 2],
     packable: bool,
-    first: usize,
+    c2t: bool,
     len: usize,
 }
 
 impl<'a> NeutralProfile<'a> {
     pub(super) fn new(query: &Prepared, reference: &'a CanonicalReference) -> Self {
         let len = query.len;
-        let mut words = [[ScoreWord::default(); WORDS]; 2];
+        let mut words = [[Word::default(); WORDS]; 2];
         // One flanking cycle on either side of the alignment. The odd
         // start has the same padding as the prepared odd phase.
-        let first = usize::from(query.arm.chemistry == ChemistryComparison::G2A);
-        let other = [ChemistryComparison::G2A, ChemistryComparison::C2T][first];
-        for (j, &base) in (1..).zip(query.bases()) {
-            words[0][j / 16].accept[1 - first] |=
-                u64::from(accepted(base, other)) << (4 * (15 - j % 16));
-        }
-        let mut carry = ScoreWord::default();
+        let mut carry = Word::default();
         for (i, q) in query.phases[1][..(len + 3).div_ceil(16)].iter().enumerate() {
             let w = &mut words[0][i];
-            w.accept[first] = q.accept.to_be();
+            w.accept = q.accept.to_be();
             w.weights = q.weights.to_be();
             let w = *w;
             let shift = |previous: u64, current: u64| previous << 60 | current >> 4;
-            words[1][i] = ScoreWord {
-                accept: std::array::from_fn(|j| shift(carry.accept[j], w.accept[j])),
+            words[1][i] = Word {
+                accept: shift(carry.accept, w.accept),
                 weights: shift(carry.weights, w.weights),
             };
             carry = w;
@@ -401,15 +386,15 @@ impl<'a> NeutralProfile<'a> {
             contigs: ContigCursor::new(reference),
             words,
             packable: query.packable,
-            first,
+            c2t: query.arm.chemistry == ChemistryComparison::C2T,
             len,
         }
     }
 
     #[inline]
-    pub(super) fn rank(&mut self, start: i64) -> Option<([i32; 2], [u32; 2])> {
+    pub(super) fn rank(&mut self, start: i64) -> Option<(i32, [u32; 2])> {
         let start = u64::try_from(start).ok()?;
-        // None requests both exact scalar comparisons from the caller.
+        // None requests an exact scalar comparison from the caller.
         if !self.packable {
             return None;
         }
@@ -432,7 +417,7 @@ impl<'a> NeutralProfile<'a> {
         if !CanonicalReference::definite(word) {
             return None;
         }
-        let mut score = [2 * self.len as i32; 2];
+        let mut total = 0;
         let mut previous = 0u64;
         let mut left = 0;
         let split = offset + self.len / 2;
@@ -449,28 +434,22 @@ impl<'a> NeutralProfile<'a> {
             // C and G are encoded by bits 1 and 2 of each nibble.
             let g = packed >> 2;
             let c = packed >> 1;
-            let at_g = g & ((c >> 4) | ((previous >> 1) << 60));
-            let at_c = c & ((g << 4) | (next >> 62));
-            let bad = w.accept.map(|a| !occupied(packed & a));
-            // A is the only query symbol with bit 0 in C2T.
-            // T is the only one with bit 3 in G2A.
-            const LOW: u64 = 0x1111_1111_1111_1111;
-            let refund = [at_g & w.accept[0] & LOW, at_c & (w.accept[1] >> 3) & LOW];
+            // Only A under C2T or T under G2A can receive a CpG refund.
+            let refund = if self.c2t {
+                g & ((c >> 4) | ((previous >> 1) << 60)) & w.accept
+            } else {
+                c & ((g << 4) | (next >> 62)) & (w.accept >> 3)
+            };
+            let bad = !occupied(packed & w.accept) & !refund;
             if i == split / 16 {
                 let right = u64::MAX >> (4 * (split % 16));
-                left = (2 * self.len as i32 - score[self.first]) as u32
-                    + weighted_loss(w.weights, bad[self.first] & !refund[self.first] & !right);
+                left = total + weighted_loss(w.weights, bad & !right);
             }
-            score[0] -= weighted_loss(w.weights, bad[0] & !refund[0]) as i32;
-            score[1] -= weighted_loss(w.weights, bad[1] & !refund[1]) as i32;
+            total += weighted_loss(w.weights, bad);
             previous = packed;
             word = next;
         }
-        let total = (2 * self.len as i32 - score[self.first]) as u32;
-        Some((
-            [score[self.first], score[1 - self.first]],
-            [left, total - left],
-        ))
+        Some((2 * self.len as i32 - total as i32, [left, total - left]))
     }
 }
 
@@ -636,12 +615,11 @@ mod tests {
                 if start == 0 || reference.may_be_irregular(start - 1..end + 1) {
                     assert!(scores.is_none(), "start={start}, len={n}");
                 } else {
-                    let (scored, _) = scores.unwrap();
                     for (j, q) in queries.iter().enumerate() {
                         let ev = q.scalar(&reference, start);
-                        assert_eq!(scored[j], neutral_score(q, start as i64, &ev, &reference));
+                        let expected = neutral_score(q, start as i64, &ev, &reference);
                         let fast = if j == 0 { &mut profile } else { &mut opposite };
-                        let (both, raw) = fast.rank(start as i64).unwrap();
+                        let (score, raw) = fast.rank(start as i64).unwrap();
                         let left = (0..n / 2)
                             .filter(|&i| {
                                 ev.mismatches[i / 64] & (1 << (i % 64)) != 0
@@ -654,8 +632,8 @@ mod tests {
                             })
                             .map(|i| u32::from(q.penalties()[i]))
                             .sum::<u32>();
-                        assert_eq!(both, [scored[j], scored[1 - j]]);
-                        assert_eq!(raw, [left, (2 * n as i32 - scored[j]) as u32 - left]);
+                        assert_eq!(score, expected);
+                        assert_eq!(raw, [left, (2 * n as i32 - expected) as u32 - left]);
                         if j == 0 {
                             let left = ev.prefix_cost(q, n / 2);
                             assert_eq!(

@@ -764,6 +764,7 @@ pub(crate) fn capture<'a>(
     hypotheses: &mut [Hypothesis],
     extra: impl Iterator<Item = Hypothesis>,
     search_limited: bool,
+    unknown_direction: Option<crate::mapper::runtime::MapperRunContext<'_>>,
 ) -> CapturedFragmentRecord<&'a [u8]> {
     let mut record = build_record_shell(evidence);
     record.search_limited = search_limited;
@@ -781,6 +782,23 @@ pub(crate) fn capture<'a>(
             && compare(reference, &rivals[k], best).is_lt()
         {
             std::mem::swap(best, &mut rivals[k]);
+        }
+        // Identity reduction intersects breakpoint guards. Mask movable
+        // insertions before testing the selected conversion on fixed columns.
+        let direction = unknown_direction.map(|ctx| {
+            for selected in &mut best.sources {
+                mask_insertions(&record, selected);
+            }
+            super::fragment::direction_margin(ctx, evidence, &best.sources)
+        });
+        if direction.is_some_and(|margin| margin < 0) {
+            // The observed columns contradict this conversion. No other
+            // placement has won, so emit the usual unplaced record.
+            return CapturedFragmentRecord::from_mapper(
+                record,
+                #[cfg(any(test, feature = "diagnostics"))]
+                diagnostics,
+            );
         }
         let origin = if rivals.is_empty() {
             None
@@ -826,8 +844,10 @@ pub(crate) fn capture<'a>(
         #[cfg(any(test, feature = "diagnostics"))]
         let mut count = 0;
         let mut sources = std::mem::take(&mut best.sources);
-        for selected in &mut sources {
-            mask_insertions(&record, selected);
+        if direction.is_none() {
+            for selected in &mut sources {
+                mask_insertions(&record, selected);
+            }
         }
         let mut measured: Vec<SourceEvidence> = (0..sources.len())
             .map(|_| SourceEvidence::default())
@@ -851,8 +871,20 @@ pub(crate) fn capture<'a>(
         for h in extra {
             observe(&h);
         }
-        record.equal_best_distinct_identity = runner == Some(best.score);
-        let ev = confidence(best.score, runner, sources.iter().map(aligned).sum());
+        // A missing seed is no evidence for a conversion. Bound confidence
+        // by its measured support without inventing a competing placement.
+        let direction_tie = direction == Some(0);
+        let confidence = |runner, atoms| {
+            let mut ev = confidence(best.score, runner, atoms);
+            if let Some(margin) = direction {
+                ev.support_cap = ev.support_cap.min(
+                    crate::mapper::mapq::margin_phred(fixed_score(margin), 0).clamp(0, 60) as u8,
+                );
+            }
+            ev
+        };
+        record.equal_best_distinct_identity = direction_tie || runner == Some(best.score);
+        let ev = confidence(runner, sources.iter().map(aligned).sum());
         record.mapq = ev.mapq(record.equal_best_distinct_identity);
         #[cfg(any(test, feature = "diagnostics"))]
         {
@@ -863,10 +895,12 @@ pub(crate) fn capture<'a>(
         }
         for (selected, ev) in sources.iter_mut().zip(measured) {
             let atoms = aligned(selected);
-            let support = confidence(best.score, ev.runner, atoms);
-            selected.tied = ev.runner == Some(best.score);
+            let support = confidence(ev.runner, atoms);
+            selected.tied = direction_tie || ev.runner == Some(best.score);
             selected.mapq = support.mapq(selected.tied);
-            if atoms >= MIN_ALIGNED_COLUMNS {
+            if atoms >= MIN_ALIGNED_COLUMNS
+                && direction.is_none_or(|margin| margin >= AGREEMENT_MARGIN)
+            {
                 selected.acceptance = match ev.shared {
                     None => Some(BaseAcceptance::Unrivaled),
                     Some(mask) => {
@@ -961,6 +995,7 @@ mod tests {
             &mut queries,
             std::iter::empty(),
             search_limited,
+            None,
         )
         .into_owned()
     }

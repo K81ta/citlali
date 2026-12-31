@@ -209,40 +209,25 @@ fn packed_neutral_ranking_matches_both_scalar_chemistries_and_flanks() {
                     &costs,
                 )
             });
-            for (i, q) in queries.iter().enumerate() {
+            for q in &queries {
                 let mut profile = verify::NeutralProfile::new(q, &reference);
                 assert!(profile.rank(2040).is_none());
                 for x in 513..580 {
-                    let (scored, _) = profile.rank(x).unwrap();
-                    let hit = corridor::Hit {
-                        score: 0,
-                        read: 0..n,
-                        reference: x as u64..x as u64 + n as u64,
-                        ops: vec![crate::fragment_record::AlignedOp::Match { certain: true }; n],
-                    };
+                    let (score, flank) = profile.rank(x).unwrap();
+                    let mut ev = q.verify(&reference, x).unwrap();
+                    let left = ev.prefix_cost(q, n / 2);
                     assert_eq!(
-                        scored[1] - scored[0],
-                        residual::opposite_delta(q, &hit, &reference)
+                        verify::FlankProfile::new(q).score(
+                            &reference,
+                            &mut crate::search::ContigCursor::new(&reference),
+                            x,
+                        ),
+                        Some([left, ev.cost - left])
                     );
-                    for (j, tile) in queries.iter().enumerate() {
-                        let ev = tile.verify(&reference, x).unwrap();
-                        assert_eq!(
-                            scored[i ^ j],
-                            residual::neutral_score(tile, x, &ev, &reference)
-                        );
-                        if i == j {
-                            let left = ev.prefix_cost(tile, n / 2);
-                            let costs = [left, ev.cost - left];
-                            assert_eq!(
-                                verify::FlankProfile::new(q).score(
-                                    &reference,
-                                    &mut crate::search::ContigCursor::new(&reference),
-                                    x,
-                                ),
-                                Some(costs)
-                            );
-                        }
-                    }
+                    residual::neutralize(q, x, &mut ev, &reference);
+                    let left = ev.prefix_cost(q, n / 2);
+                    assert_eq!(score, 2 * n as i32 - ev.cost as i32);
+                    assert_eq!(flank, [left, ev.cost - left]);
                 }
             }
         }

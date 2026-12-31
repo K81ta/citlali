@@ -263,13 +263,40 @@ pub(super) fn score(
     evidence: FragmentEvidenceView<'_, '_>,
     sources: &[AlignedSource],
 ) -> i32 {
-    let mut score = -(sources.len().saturating_sub(1) as i32)
-        * residual::global_split(ctx.mode, ctx.reference.base_count());
+    evaluate::<false>(ctx, evidence, sources)
+}
+
+/// Only observations with a fixed reference correspondence distinguish
+/// conversions. Gap, junction and clip prices cancel. A shared
+/// column contributes one joint loss under each conversion.
+pub(super) fn direction_margin(
+    ctx: MapperRunContext<'_>,
+    evidence: FragmentEvidenceView<'_, '_>,
+    sources: &[AlignedSource],
+) -> i32 {
+    debug_assert_eq!(ctx.mode, AnalysisMode::Meth);
+    evaluate::<true>(ctx, evidence, sources)
+}
+
+fn evaluate<const MARGIN: bool>(
+    ctx: MapperRunContext<'_>,
+    evidence: FragmentEvidenceView<'_, '_>,
+    sources: &[AlignedSource],
+) -> i32 {
+    let mut score = if MARGIN {
+        0
+    } else {
+        -(sources.len().saturating_sub(1) as i32)
+            * residual::global_split(ctx.mode, ctx.reference.base_count())
+    };
     let mut spans = [(u64::MAX, 0); 2];
     for s in sources {
         let origin = ctx.reference.contigs()[s.contig_id as usize].base_offset;
         let mut gap = None;
         for run in &s.intervals {
+            if MARGIN && !run.is_certain() {
+                continue;
+            }
             if !run.is_match() {
                 score -= 2 * run.length as i32;
                 if gap != Some(run.op) {
@@ -285,9 +312,11 @@ pub(super) fn score(
             let reads = ReadRole::ALL.map(|role| {
                 let reverse = s.orientation.reverses(role);
                 let range = run.read_range(role, reverse)?;
-                let span = &mut spans[role.index()];
-                span.0 = span.0.min(range.start);
-                span.1 = span.1.max(range.end);
+                if !MARGIN {
+                    let span = &mut spans[role.index()];
+                    span.0 = span.0.min(range.start);
+                    span.1 = span.1.max(range.end);
+                }
                 Some((evidence.read(role).unwrap(), reverse, range))
             });
             for k in 0..u64::from(run.length) {
@@ -306,23 +335,34 @@ pub(super) fn score(
                     Observation::new(b, read.quality()[i] - 33, s.chemistry)
                 });
                 let a = obs.next().unwrap();
-                if run.op == AlignedOp::Insertion {
-                    if let Some(b) = obs.next() {
-                        score -= joint_loss(a, b, 15, s.chemistry);
+                let b = obs.next();
+                let loss = |chemistry| {
+                    if run.op == AlignedOp::Insertion {
+                        return b.map_or(0, |b| joint_loss(a, b, 15, chemistry));
                     }
-                    continue;
-                }
-                let allowed = allowed_bases(ctx, s.chemistry, origin + run.reference_start + k);
-                if let Some(b) = obs.next() {
-                    score += 4 - joint_loss(a, b, allowed, s.chemistry);
-                } else {
-                    score += 2;
-                    if verify::accepted(a.base, s.chemistry) & allowed == 0 {
-                        score -= a.cost;
+                    let allowed = allowed_bases(ctx, chemistry, origin + run.reference_start + k);
+                    match b {
+                        Some(b) => joint_loss(a, b, allowed, chemistry),
+                        None => {
+                            a.cost * i32::from(verify::accepted(a.base, chemistry) & allowed == 0)
+                        }
                     }
+                };
+                score -= loss(s.chemistry);
+                if MARGIN {
+                    score += loss(match s.chemistry {
+                        ChemistryComparison::C2T => ChemistryComparison::G2A,
+                        ChemistryComparison::G2A => ChemistryComparison::C2T,
+                        ChemistryComparison::Dna => unreachable!(),
+                    });
+                } else if run.is_match() {
+                    score += if b.is_some() { 4 } else { 2 };
                 }
             }
         }
+    }
+    if MARGIN {
+        return score;
     }
     for role in ReadRole::ALL {
         let (lo, hi) = spans[role.index()];

@@ -107,33 +107,6 @@ pub(crate) fn neutral_score(
     query.bases().len() as i32 * 2 - ev.cost as i32
 }
 
-/// Change of a fixed neutral path under the opposite conversion.
-/// Gaps, clips and CpG conversions have identical prices in both.
-pub(super) fn opposite_delta(query: &Prepared, hit: &Hit, reference: &CanonicalReference) -> i32 {
-    let (mut i, mut x) = (hit.read.start, hit.reference.start);
-    let mut delta = 0;
-    let bytes = reference.packed_bases();
-    for op in &hit.ops {
-        if matches!(op, AlignedOp::Match { .. }) {
-            let penalty = i32::from(query.penalties()[i]);
-            match (query.bases()[i], crate::reference::packed_base_at(bytes, x)) {
-                (b'T', 2) if neutral_base(ChemistryComparison::G2A, b'T', x, reference) => {}
-                (b'A', 4) if neutral_base(ChemistryComparison::C2T, b'A', x, reference) => {}
-                (b'C', 8) | (b'T', 2) => delta += penalty,
-                (b'G', 1) | (b'A', 4) => delta -= penalty,
-                _ => {}
-            }
-        }
-        i += usize::from(*op != AlignedOp::Deletion);
-        x += u64::from(*op != AlignedOp::Insertion);
-    }
-    if query.arm.chemistry == ChemistryComparison::C2T {
-        -delta
-    } else {
-        delta
-    }
-}
-
 fn orient(arm: Arm, len: usize, range: Range<usize>) -> Range<usize> {
     if arm.orientation == GenomicOrientation::Reverse {
         len - range.end..len - range.start
@@ -735,7 +708,10 @@ mod tests {
                 assert_eq!(hit.read, 0..24);
                 assert_eq!(hit.reference, 0..24);
                 assert_eq!(hit.score, 48);
-                assert_eq!(opposite_delta(&q, &hit, &reference), 0);
+                assert!(hit
+                    .ops
+                    .iter()
+                    .all(|op| matches!(op, AlignedOp::Match { .. })));
             }
         }
         let q = query(OT, &b"AAG".repeat(8));

@@ -562,6 +562,13 @@ impl Job<'_> {
                 true
             });
         }
+        // Injected anchors arrive in query order. Restore the same contiguous
+        // conversion groups as the posting loop, preserving within-group order.
+        #[cfg(feature = "diagnostics")]
+        if self.parts.iter().any(|q| !q.injected.is_empty()) {
+            self.anchors
+                .sort_by_key(|a| a.arm.original_conversion() as u8);
+        }
         for a in &self.anchors {
             if let Ok(start) = u64::try_from(a.start) {
                 ctx.reference.prefetch(start);

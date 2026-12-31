@@ -76,7 +76,7 @@ impl<'a> Blocks<'a> {
         let mut cost = 7;
         let mut remaining = 0;
         let all = u64::MAX << (63 - 2 * banded_sw::W);
-        let both = matches!(self.mode, AnalysisMode::Meth | AnalysisMode::Dna);
+        let both = self.mode == AnalysisMode::Dna;
         let first = if both || self.read.arm.chemistry == ChemistryComparison::C2T {
             all
         } else {

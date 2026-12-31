@@ -34,7 +34,8 @@ impl Pipeline {
                 0
             };
         let resident = size_of::<Self>() + Corridor::workspace_bytes(paired.then_some(gap));
-        let anchors = seeds::capacity() * (arms / 2);
+        let conversions = arms / 2;
+        let anchors = seeds::capacity();
         let sampled = seeds::samples().min((base_count as usize).saturating_mul(arms * spans));
         let scratch = (seeds::postings() + 2 * seeds::capacity() + sampled)
             .max((seeds::postings() + 2 * seeds::capacity()).next_power_of_two());
@@ -42,14 +43,9 @@ impl Pipeline {
         // Keep room for the window deque or the rank order and seen mask.
         let discovery = scratch
             * (size_of::<Anchor>() + size_of::<Partner>() + 2 * size_of::<usize>())
-            + 2 * anchors * size_of::<[usize; 4]>()
+            + 2 * anchors * conversions * size_of::<[usize; 4]>()
             + 2 * bases;
         let bands = align::bands();
-        let projections = if mode == AnalysisMode::Meth {
-            2 * anchors
-        } else {
-            anchors
-        };
         let trace = bands
             * (2 * Corridor::trace_bytes(n)
                 + size_of::<Hit>()
@@ -62,21 +58,28 @@ impl Pipeline {
         let regular = size_of::<Hypothesis>() * 2
             + size_of::<AlignedSource>()
             + 3 * size_of::<AlignedInterval>();
-        let paths = projections * regular
+        let paths = anchors * regular
             + 2 * bands * (regular + banded_sw::max_ops(n) * size_of::<AlignedInterval>());
         let resolve = residual::workspace_bytes(bands + scaled(16, 4), n) + trace + plans;
         // One in-place agreement mask and at most one final range per
         // observed column, even when every close rival changes the mask.
         let reporting = bases * (size_of::<bool>() + size_of::<Range<u64>>()) + paths;
-        let extra = if paired {
-            let materialize =
-                shared_paths() + 2 * banded_sw::max_ops(n) * size_of::<AlignedInterval>();
-            paths + materialize + Corridor::growth_bytes(gap)
+        // Only measured fragment paths (including the disjoint product)
+        // survive the switch to the next conversion. Scratch is sequential.
+        let retained = if paired {
+            2 * paths + shared_paths() + 2 * banded_sw::max_ops(n) * size_of::<AlignedInterval>()
+        } else {
+            paths
+        };
+        let growth = if paired {
+            Corridor::growth_bytes(gap)
         } else {
             0
         };
-        let work =
-            paths + extra + discovery.max(resolve).max(reporting) + diagnostics(bases, anchors);
+        let work = conversions * retained
+            + growth
+            + discovery.max(resolve).max(reporting)
+            + diagnostics(bases, anchors * conversions);
         (slot, resident, work)
     }
 }
