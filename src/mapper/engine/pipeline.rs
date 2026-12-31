@@ -583,7 +583,6 @@ impl<'a> Job<'a> {
                     continue;
                 }
                 let mut part = Query::single((range.end - range.start) as usize);
-                part.separated = raw.reads().len() == 2;
                 for i in 0..range.end - range.start {
                     let offset = if role == ReadRole::R1 {
                         range.start + i
@@ -609,6 +608,12 @@ impl<'a> Job<'a> {
                     part.phred.drain(..lo);
                     parts.push(part);
                 }
+            }
+            // Only a real join can price the projections and deferred
+            // bands outside the independent shortlist.
+            if let [left, right] = parts.as_mut_slice() {
+                left.separated = true;
+                right.separated = true;
             }
         }
         Self {

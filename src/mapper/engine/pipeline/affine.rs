@@ -570,23 +570,27 @@ mod tests {
             fasta.extend(copy);
         }
         with_reference(&fasta, |ctx| {
-            let mut job = Job::new(raw, ctx.interpreter.interpret_meth(raw));
+            let prepare = |raw, count| {
+                let mut job = Job::new(raw, ctx.interpreter.interpret_meth(raw));
+                Pipeline::default()
+                    .search(std::slice::from_mut(&mut job), ctx)
+                    .unwrap();
+                assert_eq!(job.parts.len(), count);
+                let mut q = job.parts.remove(0);
+                q.arms
+                    .retain(|a| a.read.arm.orientation == GenomicOrientation::Forward);
+                add_decoys(&mut q, ctx);
+                let a = &mut q.arms[0];
+                a.decision.capped = false;
+                a.decision.overflow = false;
+                a.decision.residual = false;
+                a.candidates
+                    .retain(|c| c.projected_start % TEMPLATE.len() as i64 == 0);
+                q
+            };
             let mut pipeline = Pipeline::default();
             let mut events = Events::default();
-            pipeline
-                .search(std::slice::from_mut(&mut job), ctx)
-                .unwrap();
-            assert_eq!(job.parts.len(), 2);
-            let q = &mut job.parts[0];
-            q.arms
-                .retain(|a| a.read.arm.orientation == GenomicOrientation::Forward);
-            add_decoys(q, ctx);
-            let a = &mut q.arms[0];
-            a.decision.capped = false;
-            a.decision.overflow = false;
-            a.decision.residual = false;
-            a.candidates
-                .retain(|c| c.projected_start % TEMPLATE.len() as i64 == 0);
+            let q = &mut prepare(raw, 2);
             let best = q.perfect();
             let runner = best - 8;
             let mut end = pipeline.place(q, ctx, &mut events).unwrap();
@@ -596,9 +600,12 @@ mod tests {
             end.refresh(q);
             assert_eq!(end.unseen, Some(runner));
             assert!(!end.near_repeat(q));
-            // In isolation there is no pending join, so the same extra
+            // An entirely uncalled mate leaves no pending join. The same
             // copy is now an actual discarded witness.
-            q.separated = false;
+            let qualities = (0..n).map(|i| (i, 0)).collect::<Vec<_>>();
+            let batch = reads(&TEMPLATE[..n], &vec![b'N'; n], &qualities);
+            let raw = batch.fragment(0).unwrap();
+            let q = &prepare(raw, 1);
             let mut single = pipeline.place(q, ctx, &mut events).unwrap();
             assert_eq!(single.omitted, Some(runner));
             for deficit in [8, 7, 6, 4] {
