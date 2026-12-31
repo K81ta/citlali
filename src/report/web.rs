@@ -56,19 +56,27 @@ pub(crate) fn table(html: &mut String, rows: &[(String, String)]) {
 
 /// Columns of numbers. The first column holds the row labels.
 pub(crate) fn number_table(html: &mut String, head: &[&str], rows: &[Vec<String>]) {
-    html.push_str("<div class=\"scroll\"><table class=\"num\"><thead><tr>");
+    number_rows(html, head, rows.iter().map(|row| (&row[0], &row[1..]))).unwrap();
+}
+
+pub(crate) fn number_rows<L: std::fmt::Display, V: AsRef<[String]>>(
+    html: &mut impl std::fmt::Write,
+    head: &[&str],
+    rows: impl IntoIterator<Item = (L, V)>,
+) -> std::fmt::Result {
+    html.write_str(r#"<div class="scroll"><table class="num"><thead><tr>"#)?;
     for name in head {
-        write!(html, "<th scope=\"col\">{name}</th>").unwrap();
+        write!(html, r#"<th scope="col">{name}</th>"#)?;
     }
-    html.push_str("</tr></thead><tbody>");
-    for row in rows {
-        write!(html, "<tr><th scope=\"row\">{}</th>", row[0]).unwrap();
-        for value in &row[1..] {
-            write!(html, "<td>{value}</td>").unwrap();
+    html.write_str("</tr></thead><tbody>")?;
+    for (label, values) in rows {
+        write!(html, r#"<tr><th scope="row">{label}</th>"#)?;
+        for value in values.as_ref() {
+            write!(html, "<td>{value}</td>")?;
         }
-        html.push_str("</tr>");
+        html.write_str("</tr>")?;
     }
-    html.push_str("</tbody></table></div>");
+    html.write_str("</tbody></table></div>")
 }
 
 // Hold only a possible leading E2 or E2 80 between writes. All other UTF-8
@@ -139,7 +147,7 @@ fn script_data(
 pub(crate) fn write(
     out: &mut impl std::io::Write,
     title: &str,
-    body: &str,
+    body: impl std::fmt::Display,
     data: &impl serde::Serialize,
     page: &str,
 ) -> std::io::Result<()> {
@@ -156,9 +164,9 @@ pub(crate) fn write(
         include_str!("assets/TSLIB-LICENSE"),
     );
     for (key, value) in [
-        ("{title}", escape_html(title).as_str()),
+        ("{title}", ""),
         ("{css}", include_str!("web/style.css")),
-        ("{body}", body),
+        ("{body}", ""),
         ("{data}", ""),
         ("{licenses}", licenses),
         ("{engine}", include_str!("assets/echarts.min.js")),
@@ -170,10 +178,11 @@ pub(crate) fn write(
             .split_once(key)
             .expect("ordered bundled report fields");
         out.write_all(before.as_bytes())?;
-        if key == "{data}" {
-            script_data(out, data)?;
-        } else {
-            out.write_all(value.as_bytes())?;
+        match key {
+            "{title}" => write!(out, "{}", escape_html(title))?,
+            "{body}" => write!(out, "{body}")?,
+            "{data}" => script_data(out, data)?,
+            _ => out.write_all(value.as_bytes())?,
         }
         template = rest;
     }

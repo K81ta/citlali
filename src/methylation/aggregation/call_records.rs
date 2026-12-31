@@ -1,6 +1,6 @@
 //! Transient CpG calls of single molecules for condition-to-condition comparisons.
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -51,6 +51,37 @@ impl SortRecordCodec<Row> for Codec {
     }
 }
 
+// A zero length cannot describe a Row. It introduces the mandatory
+// trailer, even for an empty comparison. Cover lengths as well as payloads
+// so that losing a whole group cannot look like a clean EOF.
+#[derive(Default)]
+struct JournalCheck {
+    bytes: u64,
+    crc: crc32fast::Hasher,
+}
+
+impl JournalCheck {
+    fn record(&mut self, payload: &[u8]) -> Result<[u8; 8], String> {
+        let n = payload.len() as u64;
+        self.bytes = self
+            .bytes
+            .checked_add(8)
+            .and_then(|b| b.checked_add(n))
+            .ok_or("calibration journal size overflow")?;
+        let header = n.to_le_bytes();
+        self.crc.update(&header);
+        self.crc.update(payload);
+        Ok(header)
+    }
+
+    fn trailer(self) -> [u8; 12] {
+        let mut trailer = [0; 12];
+        trailer[..8].copy_from_slice(&self.bytes.to_le_bytes());
+        trailer[8..].copy_from_slice(&self.crc.finalize().to_le_bytes());
+        trailer
+    }
+}
+
 pub(crate) struct CallRecords<'a> {
     rows: ExternalSorter<'a, Row, Codec>,
 }
@@ -75,16 +106,21 @@ impl<'a> CallRecords<'a> {
             .map_err(|e| e.to_string())
     }
     pub(super) fn finish(self, path: &Path) -> Result<(), String> {
-        let mut writer = BufWriter::new(File::create(path).map_err(|e| e.to_string())?);
+        let mut writer = BufWriter::new(File::create_new(path).map_err(|e| e.to_string())?);
+        let mut check = JournalCheck::default();
         self.rows
             .finish_borrowed(|_, _, payload| {
                 writer
-                    .write_all(&(payload.len() as u64).to_le_bytes())
+                    .write_all(&check.record(payload)?)
                     .and_then(|()| writer.write_all(payload))
                     .map_err(|e| e.to_string())
             })
             .map_err(|e| e.to_string())?;
-        writer.flush().map_err(|e| e.to_string())
+        writer
+            .write_all(&0u64.to_le_bytes())
+            .and_then(|()| writer.write_all(&check.trailer()))
+            .and_then(|()| writer.flush())
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -92,6 +128,7 @@ impl<'a> CallRecords<'a> {
 /// Each row must fit together with its encoded frame while being read.
 pub(crate) struct Cursor {
     reader: BufReader<File>,
+    check: JournalCheck,
     capacity: Capacity,
     pub row: Option<Row>,
 }
@@ -102,6 +139,7 @@ impl Cursor {
         let mut this = Self {
             reader: BufReader::with_capacity(BUFFER, File::open(path).map_err(|e| e.to_string())?),
             capacity,
+            check: JournalCheck::default(),
             row: None,
         };
         this.advance()?;
@@ -116,16 +154,21 @@ impl Cursor {
         Ok(row)
     }
     fn advance(&mut self) -> Result<(), String> {
-        if self
-            .reader
-            .fill_buf()
-            .map_err(|e| e.to_string())?
-            .is_empty()
-        {
+        let n = read_u64(&mut self.reader)
+            .map_err(|e| format!("read calibration row or trailer: {e}"))?;
+        if n == 0 {
+            let mut trailer = [0; 12];
+            self.reader
+                .read_exact(&mut trailer)
+                .map_err(|e| format!("read calibration trailer: {e}"))?;
+            if trailer != std::mem::take(&mut self.check).trailer()
+                || self.reader.read(&mut [0]).map_err(|e| e.to_string())? != 0
+            {
+                return Err("calibration journal integrity check failed".into());
+            }
             self.row = None;
             return Ok(());
         }
-        let n = read_u64(&mut self.reader).map_err(|e| e.to_string())?;
         let n = usize::try_from(n).map_err(|e| e.to_string())?;
         self.capacity.check(n).map_err(|e| e.to_string())?;
         let mut buffer = Vec::new();
@@ -134,6 +177,7 @@ impl Cursor {
         self.reader
             .read_exact(&mut buffer)
             .map_err(|e| e.to_string())?;
+        self.check.record(&buffer)?;
         let mut row = RowDecoder::new(&buffer, self.capacity.limit_bytes() - n);
         let key = row.list(|r| r.take())?;
         let item = match row.take::<u32>()? {
@@ -184,6 +228,26 @@ mod tests {
             .err()
             .unwrap()
             .contains("truncated"));
+    }
+
+    #[test]
+    fn empty_journal_is_distinct_from_an_incomplete_or_damaged_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let memory = Capacity::new(64 << 10).unwrap();
+        let config = ExternalSortConfig::dedicated(temp.path().join("sort"));
+        let tracker = SpillDiskTracker::new();
+        let path = temp.path().join("calls");
+        let empty = CallRecords::new(&config, &memory, &tracker).unwrap();
+        empty.finish(&path).unwrap();
+        assert!(Cursor::open(&path, memory).unwrap().row.is_none());
+        let mut bytes = std::fs::read(&path).unwrap();
+        for n in 0..bytes.len() {
+            std::fs::write(&path, &bytes[..n]).unwrap();
+            assert!(Cursor::open(&path, memory).is_err());
+        }
+        bytes.push(1);
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(Cursor::open(&path, memory).is_err());
     }
 
     #[test]
