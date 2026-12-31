@@ -17,6 +17,10 @@ pub(super) struct Trial {
     potential: i32,
 }
 
+fn directional(mode: AnalysisMode) -> bool {
+    matches!(mode, AnalysisMode::MethDirectional | AnalysisMode::MethPbat)
+}
+
 impl Trial {
     fn diagonal<'a>(
         self,
@@ -291,13 +295,33 @@ impl Job<'_> {
                 .and_then(|q| q.joint.as_ref())
                 .map_or(0, fragment::Joint::perfect),
         );
-        let target = full.saturating_sub(top) + crate::mapper::mapq::SATURATING_GAP;
+        let margin = crate::mapper::mapq::SATURATING_GAP;
+        let target = full.saturating_sub(top) + margin;
+        let split = residual::global_split(ctx.mode, ctx.reference.base_count());
         let profiles = [const { std::cell::OnceCell::new() }; 12];
         let mut work = Vec::with_capacity(trials.len());
         for (i, t) in trials.iter().enumerate() {
             let a = anchors[t.anchor];
             let q = &self.parts[a.part];
-            if q.raw.len() > MAX_BASES || t.score == q.perfect() {
+            // Don't reserve a band for a projection that we keep as is.
+            // In directional libraries we accept up to one gap opening
+            // of loss. This can miss a competing clip at the very end.
+            let tolerance = if directional(ctx.mode) {
+                banded_sw::GAP_OPEN
+            } else {
+                0
+            };
+            if q.raw.len() > MAX_BASES || t.score >= q.perfect() - tolerance {
+                continue;
+            }
+            let score = potential(i) + partners[i].value as i32;
+            // Keep unmeasured overhangs and a clean flank. A short indel can
+            // shift one side of an otherwise well supported projection.
+            if directional(ctx.mode)
+                && t.score != i32::MIN
+                && score < top - margin
+                && t.flank[0].min(t.flank[1]) > margin as u32
+            {
                 continue;
             }
             let query = &q.arms[t.read];
@@ -306,13 +330,9 @@ impl Job<'_> {
                 .loss(ctx.reference, a.start, target);
             // A block can exclude only a local continuous path. Do not
             // use this screen to discard supported breakpoint flanks.
-            if q.joint.is_none()
-                && loss >= target
-                && target <= residual::global_split(ctx.mode, ctx.reference.base_count())
-            {
+            if q.joint.is_none() && loss >= target && target <= split {
                 continue;
             }
-            let score = potential(i) + partners[i].value as i32;
             work.push((i, score, loss));
         }
         let quality = |&(i, score, loss): &(usize, i32, i32)| {
@@ -408,6 +428,12 @@ impl Pipeline {
             let a = anchors[t.anchor];
             let m = a.part;
             let q = &job.parts[m];
+            finalists[m].push(t.diagonal(job, ctx, a));
+            // Keep clips and splits for near matches. At two gap opens
+            // an indel can tie a substitution path, so include the boundary.
+            if directional(ctx.mode) && t.score > q.perfect() - 2 * banded_sw::GAP_OPEN {
+                continue;
+            }
             let query = &q.arms[t.read];
             let profile = profiles[4 * m + t.read].get_or_init(|| banded_sw::Profile::new(query));
             let h = self
@@ -429,7 +455,6 @@ impl Pipeline {
                     found[m].offer_path(ctx, job.evidence(m), score, vec![source]);
                 }
             }
-            finalists[m].push(t.diagonal(job, ctx, a));
         }
         for (m, q) in job.parts.iter().enumerate() {
             Self::resolve_into(q, ctx, job.evidence(m), &finalists[m], &mut found[m]);

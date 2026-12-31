@@ -43,7 +43,68 @@ pub(super) struct Seed {
     end: usize,
 }
 
+/// A necessary condition for a whole-span hit. Inspect one packed word
+/// away from the seed. Shift the query window by one base for an odd
+/// address so both phases use a single unaligned eight-byte load.
+struct SpanFilter {
+    offset: usize,
+    accept: [u64; 2],
+}
+
+impl SpanFilter {
+    fn new(read: &Prepared, mode: AnalysisMode, right_seed: bool) -> Self {
+        let bases = read.bases();
+        let offset = if right_seed {
+            0
+        } else {
+            bases.len().saturating_sub(17)
+        };
+        let accept = std::array::from_fn(|phase| {
+            let Some(window) = bases.get(offset + phase..offset + phase + 16) else {
+                return u64::MAX;
+            };
+            let mut word = 0u64;
+            for &base in window {
+                let mut mask = super::super::verify::accepted(base, read.arm.chemistry);
+                // Allow the other chemistry's possible refunds even without
+                // CpG context. Only the full verifier can award them.
+                if mode == AnalysisMode::Meth {
+                    match (read.arm.chemistry, base) {
+                        (ChemistryComparison::C2T, b'A') => mask |= 4,
+                        (ChemistryComparison::G2A, b'T') => mask |= 2,
+                        _ => {}
+                    }
+                }
+                word = (word << 4) | u64::from(mask);
+            }
+            word.to_be()
+        });
+        Self { offset, accept }
+    }
+
+    #[inline]
+    fn possible(&self, reference: &CanonicalReference, start: i64, limit: usize) -> bool {
+        let x = start.wrapping_add(self.offset as i64) as u64;
+        let Some(bytes) = reference
+            .packed_bases()
+            .get(x.div_ceil(2) as usize..)
+            .and_then(|b| b.first_chunk::<8>())
+        else {
+            return true;
+        };
+        // Ambiguous reference codes may intersect the mask, never causing
+        // a false rejection. Each empty intersection proves one error.
+        let hits =
+            crate::reference::occupied(u64::from_ne_bytes(*bytes) & self.accept[(x & 1) as usize]);
+        hits.count_ones() as usize + limit >= 16
+    }
+}
+
 impl Seed {
+    fn half(&self, len: usize) -> usize {
+        usize::from(self.run.read_offset + self.end >= len)
+    }
+
     fn priority(&self) -> (u32, usize, Reverse<u32>, usize) {
         let n = self.run.range.len();
         // One lost quality class is worth a factor of two in frequency.
@@ -68,26 +129,51 @@ impl Seed {
         let total = self.run.range.len();
         let n = total.min(samples() * 8);
         let mut counts = [0; CLASSES];
-        for k in 0..n {
-            let i = self.run.range.start + sample_offset(k, total, n);
-            let start = index.projected_at(i, self.run.read_offset)?;
-            let Some(mut ev) = read.verify(ctx.reference, start) else {
-                continue;
-            };
-            if ctx.mode == AnalysisMode::Meth {
-                residual::neutralize(read, start, &mut ev, ctx.reference);
-            }
-            let errors = ev.mismatches.iter().map(|m| m.count_ones()).sum::<u32>() as usize;
-            if errors < CLASSES && counts[errors] < COPIES {
-                counts[errors] += 1;
-                votes.push(Anchor {
-                    support: 0,
-                    ..self.vote(start, ctx)
-                });
-                if counts[0] == COPIES {
-                    return Ok(k + 1);
+        let mut limit = CLASSES - 1;
+        let filter = SpanFilter::new(read, ctx.mode, self.half(read.bases().len()) == 1);
+
+        const BATCH: usize = 32;
+        let mut starts = [0; BATCH];
+        for begin in (0..n).step_by(BATCH) {
+            let batch = &mut starts[..(n - begin).min(BATCH)];
+            // Preserve the first error in posting order. An earlier exact
+            // match may fill the quota before the failed row is needed.
+            let mut ready = 0;
+            let loaded: SearchResult<()> = batch.iter_mut().try_for_each(|slot| {
+                let i = self.run.range.start + sample_offset(begin + ready, total, n);
+                *slot = index.projected_at(i, self.run.read_offset)?;
+                ctx.reference
+                    .prefetch(slot.wrapping_add(filter.offset as i64) as u64);
+                ready += 1;
+                Ok(())
+            });
+            for (j, &start) in batch[..ready].iter().enumerate() {
+                if !filter.possible(ctx.reference, start, limit) {
+                    continue;
+                }
+                let Some(mut ev) = read.verify(ctx.reference, start) else {
+                    continue;
+                };
+                if ctx.mode == AnalysisMode::Meth {
+                    residual::neutralize(read, start, &mut ev, ctx.reference);
+                }
+                let errors = ev.mismatches.iter().map(|m| m.count_ones()).sum::<u32>() as usize;
+                if errors < CLASSES && counts[errors] < COPIES {
+                    counts[errors] += 1;
+                    votes.push(Anchor {
+                        support: 0,
+                        ..self.vote(start, ctx)
+                    });
+                    if counts[0] == COPIES {
+                        return Ok(begin + j + 1);
+                    }
+                    // Only classes with room left can add another vote.
+                    while counts[limit] == COPIES {
+                        limit -= 1;
+                    }
                 }
             }
+            loaded?;
         }
         Ok(n)
     }
@@ -99,6 +185,10 @@ impl Seed {
             .contigs()
             .partition_point(|c| c.base_offset <= x)
             - 1;
+        self.at(start, contig, ctx)
+    }
+
+    fn at(&self, start: i64, contig: usize, ctx: MapperRunContext<'_>) -> Anchor {
         let information = (ctx.reference.base_count().max(1).ilog2() + 1)
             .saturating_sub(self.run.range.len().ilog2())
             .max(1);
@@ -219,18 +309,24 @@ impl Pipeline {
                 }
             }
         }
-        for seed in jobs.iter_mut().flat_map(|j| &mut j.seeds) {
-            let index = search_index(ctx, seed.arm);
-            seed.run.range = index.bucket_range(seed.key);
-            index.prefetch_bucket(&seed.run.range);
-        }
-        for job in jobs {
-            // Reversible overlap and the original end masks often share
-            // an entire key. Its tag interval is independent of the offset.
+        for job in &mut *jobs {
             if job.open.is_some() {
                 job.seeds
                     .sort_unstable_by_key(|s| (s.arm.chemistry as u8, s.key));
             }
+            for group in job
+                .seeds
+                .chunk_by_mut(|a, b| a.arm.chemistry == b.arm.chemistry && a.key == b.key)
+            {
+                let seed = &mut group[0];
+                let index = search_index(ctx, seed.arm);
+                seed.run.range = index.bucket_range(seed.key);
+                index.prefetch_bucket(&seed.run.range);
+            }
+        }
+        for job in jobs {
+            // Reversible overlap and the original end masks often share
+            // an entire key. Its tag interval is independent of the offset.
             for group in job
                 .seeds
                 .chunk_by_mut(|a, b| a.arm.chemistry == b.arm.chemistry && a.key == b.key)
@@ -441,14 +537,22 @@ fn repetitive(
             }
         }
     }
-    // Sample the highest-priority run that is still unread. A short,
-    // complete run may support a different part of the same molecule.
-    // Give short runs their entire range and divide the remainder
-    // among longer ones. The two-span window join above has its own budget.
+    // Sample spans without a complete posting list. In methylation
+    // searches the join above and whole-span checks below also inspect
+    // the long lists. DNA and tiled reads have no whole-span pass.
     let mut lanes = groups
         .iter()
         .flatten()
-        .filter_map(|v| v.iter().copied().find(|&i| !seeds[i].loaded))
+        .filter_map(|v| {
+            let part = seeds[*v.first()?].part;
+            if ctx.mode != AnalysisMode::Dna
+                && job.parts[part].raw.len() <= MAX_BASES
+                && v.iter().any(|&i| seeds[i].loaded)
+            {
+                return None;
+            }
+            v.iter().copied().find(|&i| !seeds[i].loaded)
+        })
         .collect::<Vec<_>>();
     lanes.sort_unstable_by_key(|&i| (seeds[i].run.range.len(), i));
     let mut remaining = samples();
@@ -459,18 +563,46 @@ fn repetitive(
         .sum::<usize>();
     available = available.min(remaining);
     votes.reserve_exact(available + whole_limit(ctx.mode));
+    // Views with identical strata need only one index walk. Reuse the
+    // posting's contig even if the projection crosses a contig boundary.
+    // At most one lane per orientation and part.
+    let mut complete = [None; 2 * 3];
     for (k, id) in lanes.into_iter().enumerate() {
-        let seed = &mut seeds[id];
+        let seed = &seeds[id];
         let index = search_index(ctx, seed.arm);
         let n = seed.run.range.len().min(remaining / (count - k));
+        let begin = votes.len();
+        let key = (seed.arm.chemistry, seed.key, n);
+        let source = complete[..k]
+            .iter()
+            .flatten()
+            .find(|&&(other, _, _)| other == key)
+            .copied();
+        let mut cursor = seen.partition_point(|&(j, _)| j < id);
         for i in 0..n {
-            let offset = sample_offset(i, seed.run.range.len(), n);
-            let x = index.projected_at(seed.run.range.start + offset, seed.run.read_offset)?;
-            if seen.binary_search(&(id, x)).is_err() {
-                votes.push(seed.vote(x, ctx));
+            let anchor = if let Some((_, first, offset)) = source {
+                let previous: Anchor = votes[first + i];
+                seed.at(
+                    previous.start + offset - seed.run.read_offset as i64,
+                    previous.contig,
+                    ctx,
+                )
+            } else {
+                let offset = sample_offset(i, seed.run.range.len(), n);
+                let x = index.projected_at(seed.run.range.start + offset, seed.run.read_offset)?;
+                seed.vote(x, ctx)
+            };
+            while cursor < seen.len() && seen[cursor] < (id, anchor.start) {
+                cursor += 1;
+            }
+            if seen.get(cursor) != Some(&(id, anchor.start)) {
+                votes.push(anchor);
             }
         }
-        seed.loaded = n == seed.run.range.len();
+        if source.is_none() && votes.len() - begin == n {
+            complete[k] = Some((key, begin, seed.run.read_offset as i64));
+        }
+        seeds[id].loaded = n == seed.run.range.len();
         remaining -= n;
         probes += n;
     }
@@ -544,8 +676,7 @@ impl Job<'_> {
                         .iter()
                         .filter(|s| s.part == part && s.arm == read.arm && s.views[view])
                     {
-                        let right = s.run.read_offset + s.end >= read.bases().len();
-                        let slot = &mut halves[usize::from(right)];
+                        let slot = &mut halves[s.half(read.bases().len())];
                         if slot.is_none_or(|old| s.run.range.len() < old.run.range.len()) {
                             *slot = Some(s);
                         }
@@ -558,6 +689,38 @@ impl Job<'_> {
         }
         debug_assert!(votes.len() - before <= whole_limit(ctx.mode));
         Ok(probes)
+    }
+
+    // Process keys in frequency/quality order. As long as their read
+    // intervals intersect, a single base change can affect all of them.
+    // Keep this prefix through the first disjoint pair in each view,
+    // plus all lists that fit an equal share of the nomination budget.
+    // These are discovery heuristics, not a completeness guarantee.
+    fn select_keys<'s>(&self, seeds: &'s mut [Seed]) -> &'s mut [Seed] {
+        if seeds.iter().map(|s| s.run.range.len()).sum::<usize>() <= capacity() {
+            return seeds;
+        }
+        let cheap = capacity() / seeds.len();
+        let mut shared = [[[(0, usize::MAX); 2]; 3]; 2];
+        let mut kept = 0;
+        for i in 0..seeds.len() {
+            let seed = &seeds[i];
+            let mut keep =
+                seed.run.range.len() <= cheap || self.parts[seed.part].raw.len() > MAX_BASES;
+            let ranges = &mut shared[seed.arm.orientation as usize][seed.part];
+            for ((start, end), present) in ranges.iter_mut().zip(seed.views) {
+                if present && *start < *end {
+                    *start = (*start).max(seed.run.read_offset);
+                    *end = (*end).min(seed.end);
+                    keep = true;
+                }
+            }
+            if keep {
+                seeds.swap(i, kept);
+                kept += 1;
+            }
+        }
+        &mut seeds[..kept]
     }
 
     pub(super) fn nominate(
@@ -612,6 +775,11 @@ impl Job<'_> {
         for group in
             seeds.chunk_by_mut(|a, b| a.arm.original_conversion() == b.arm.original_conversion())
         {
+            let group = if ctx.mode == AnalysisMode::Dna {
+                group
+            } else {
+                self.select_keys(group)
+            };
             let mut votes = Vec::new();
             let mut remaining = postings();
             for s in &mut *group {
@@ -772,6 +940,97 @@ mod tests {
     use super::*;
     use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
     use crate::search::{SearchIndex, SearchSpace};
+
+    #[test]
+    fn support_must_be_independent_in_each_span_orientation_and_view() {
+        let pair = pair(TEMPLATE, 70, &[]);
+        let raw = pair.fragment(0).unwrap();
+        let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+        let job = Job::new(raw, interpreter.interpret_meth(raw));
+        assert_eq!(job.parts.len(), 2);
+        let key = |key, part, start, count, views, reverse| Seed {
+            part,
+            key,
+            arm: if reverse {
+                Arm {
+                    chemistry: ChemistryComparison::G2A,
+                    orientation: GenomicOrientation::Reverse,
+                }
+            } else {
+                Arm {
+                    chemistry: ChemistryComparison::C2T,
+                    orientation: GenomicOrientation::Forward,
+                }
+            },
+            weight: 8,
+            run: TagRun {
+                read_offset: start,
+                range: 0..count,
+            },
+            end: start + 20,
+            loaded: false,
+            views,
+        };
+        let primary = [true, false];
+        let many = capacity() + 1;
+        // The first four keys all depend on position 10. Only key 5
+        // gives independent evidence for this view. Key 8 is redundant,
+        // but the alternate view still needs key 9.
+        let mut seeds = [
+            key(0, 0, 0, 1, primary, false),
+            key(1, 0, 1, 2, primary, false),
+            key(2, 0, 3, many, primary, false),
+            key(3, 0, 4, many + 1, [true, true], false),
+            key(4, 1, 0, many + 1, primary, false),
+            key(5, 0, 50, many + 1, primary, false),
+            key(6, 0, 5, many + 1, primary, true),
+            key(7, 1, 1, many + 1, primary, false),
+            key(8, 0, 7, many + 1, primary, false),
+            key(9, 0, 49, many + 1, [false, true], false),
+        ];
+        let kept = job.select_keys(&mut seeds);
+        assert_eq!(
+            kept.iter().map(|s| s.key).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4, 5, 6, 7, 9]
+        );
+    }
+
+    #[test]
+    fn span_filter_preserves_both_phases_and_refundable_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("reference.fa");
+        let root = dir.path().join("index");
+        let genome = b"CG".repeat(40);
+        std::fs::write(&fasta, [b">a\n".as_slice(), &genome, b"\n"].concat()).unwrap();
+        crate::reference::test_support::prepare_reference_base(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        for chemistry in [ChemistryComparison::C2T, ChemistryComparison::G2A] {
+            let arm = Arm {
+                orientation: GenomicOrientation::Forward,
+                chemistry,
+            };
+            for start in [0, 1, 46, 47] {
+                for len in [16, 17, 32, 33] {
+                    let mut bases = genome[start..start + len].to_vec();
+                    for b in &mut bases {
+                        *b = match (chemistry, *b) {
+                            (ChemistryComparison::C2T, b'G') => b'A',
+                            (ChemistryComparison::G2A, b'C') => b'T',
+                            _ => *b,
+                        };
+                    }
+                    for errors in 0..CLASSES {
+                        bases[..errors].fill(b'N');
+                        let read = Prepared::new(arm, &bases, &[30; 33][..len], &COSTS);
+                        for right in [false, true] {
+                            let filter = SpanFilter::new(&read, AnalysisMode::Meth, right);
+                            assert!(filter.possible(&reference, start as i64, errors));
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn whole_span_respects_the_same_conversion_evidence_as_scoring() {

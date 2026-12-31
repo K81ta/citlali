@@ -328,6 +328,82 @@ fn check_deletion_competition(reversed: bool) {
 }
 
 #[test]
+fn a_near_copy_cannot_hide_the_indel_on_one_side_of_a_fragment() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("idx");
+    let fasta = dir.path().join("ref.fa");
+    let mut state = 12345_u64;
+    let target: Vec<_> = (0..400)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            b"ACGT"[(state >> 60) as usize & 3]
+        })
+        .collect();
+    // The true copy needs one deletion. The other has the deletion
+    // in the reference, but disagrees with one base on each end.
+    let mut molecule = target.clone();
+    molecule.remove(40);
+    let mut decoy = molecule.clone();
+    for i in [100, 300] {
+        decoy[i] = match decoy[i] {
+            b'A' | b'G' => b'C',
+            b'C' => b'A',
+            _ => b'G',
+        };
+    }
+    // Price a change of origin above the competition window, without
+    // adding any other matching keys to this two-copy reference.
+    let mut genome = [
+        b">target\n".as_slice(),
+        &target,
+        b"\n>decoy\n",
+        &decoy,
+        b"\n>pad\n",
+    ]
+    .concat();
+    genome.extend(std::iter::repeat_n(b'N', 1_500_000));
+    genome.push(b'\n');
+    std::fs::write(&fasta, genome).unwrap();
+    crate::reference::prepare_reference(&fasta, &root).unwrap();
+    let reference = CanonicalReference::open(&root).unwrap();
+    let index = SearchSpace::ALL.map(|s| SearchIndex::open(&root, s, &reference).unwrap());
+    let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+    let ctx = MapperRunContext {
+        reference: &reference,
+        index: &index,
+        mode: AnalysisMode::MethDirectional,
+        interpreter,
+    };
+    let batch = pair(&molecule, 125, &[]);
+    let raw = batch.fragment(0).unwrap();
+    let mut job = Job::new(raw, interpreter.interpret_meth(raw));
+    let mut pipeline = Pipeline::default();
+    pipeline
+        .search(std::slice::from_mut(&mut job), ctx)
+        .unwrap();
+    let result = pipeline
+        .solve(&mut job, ctx, 1000, &mut Events::default())
+        .unwrap();
+    let best = &result.hits[0];
+    assert_eq!(best.sources.len(), 1);
+    assert_eq!(
+        best.sources[0].contig_id, 0,
+        "fragment score {}",
+        best.score
+    );
+    let path = &best.sources[0].intervals;
+    assert!(path
+        .iter()
+        .any(|i| i.op == AlignedOp::Deletion && i.length == 1));
+    for mate in 0..2 {
+        let observed = path.iter().filter(|i| i.read_start[mate].is_some());
+        assert_eq!(observed.map(|i| i.length).sum::<u32>(), 125);
+    }
+}
+
+#[test]
 fn a_discovered_deletion_competes_with_an_isolated_substitution() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("idx");
