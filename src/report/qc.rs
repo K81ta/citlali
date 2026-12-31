@@ -356,6 +356,11 @@ impl Histogram {
 
 impl PartialEq for Histogram {
     fn eq(&self, other: &Self) -> bool {
+        // Identity and clones must remain reflexive even if replay fails.
+        // The dense allocation and tail are immutable after construction.
+        if self.column == other.column && Arc::ptr_eq(&self.rows.dense, &other.rows.dense) {
+            return true;
+        }
         let mut right = other.iter();
         for left in self.iter() {
             let Ok(entry) = left else { return false };
@@ -488,6 +493,7 @@ mod tests {
                 }
             }
             drop(f);
+            assert_eq!(histogram, histogram.clone());
             assert!(serde_json::to_vec(&histogram).is_err());
         }
     }

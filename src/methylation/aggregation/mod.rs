@@ -13,6 +13,7 @@ pub(crate) mod call_records;
 mod coverage;
 mod cpg_counts;
 mod cytosine_report;
+mod decode;
 mod fragment_length;
 mod mbias;
 mod molecule;

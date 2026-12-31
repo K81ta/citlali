@@ -51,12 +51,31 @@ impl Drop for PartialFileGuard {
     }
 }
 
+// Track what reached the staging stream independently of its file length.
+// A truncated file can still end at a perfectly valid row boundary.
+struct StagedRows {
+    file: BufWriter<File>,
+    bytes: u64,
+    crc: crc32fast::Hasher,
+}
+impl Write for StagedRows {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.file.write(buf)?;
+        self.bytes += n as u64;
+        self.crc.update(&buf[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
 /// Overlapping tables either fit together, or all stage their rows and
 /// compress sequentially once the site and depth sorts have closed.
 enum TableSink {
     Direct(Box<BgzfWriter<BufWriter<File>>>),
     Deferred {
-        rows: BufWriter<File>,
+        rows: StagedRows,
         target: File,
         level: u32,
     },
@@ -71,7 +90,10 @@ impl TableSink {
                 target,
                 level,
             } => {
-                let mut rows = rows.into_inner().map_err(|e| e.into_error())?;
+                let expected = (rows.bytes, rows.crc.finalize());
+                let mut bytes = 0;
+                let mut crc = crc32fast::Hasher::new();
+                let mut rows = rows.file.into_inner().map_err(|e| e.into_error())?;
                 rows.rewind()?;
                 let mut writer = BgzfWriter::new(
                     BufWriter::with_capacity(TABLE_IO_BUFFER_BYTES, target),
@@ -86,7 +108,15 @@ impl TableSink {
                     if n == 0 {
                         break;
                     }
+                    bytes += n as u64;
+                    crc.update(&buffer[..n]);
                     writer.write_all(&buffer[..n])?;
+                }
+                if (bytes, crc.finalize()) != expected {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "damaged staged cytosine table",
+                    ));
                 }
                 writer.finish()
             }
@@ -147,7 +177,11 @@ impl TableWriter {
             )
             .map_err(|e| io_error("stage cytosine rows", &partial, e))?;
             TableSink::Deferred {
-                rows: BufWriter::with_capacity(TABLE_IO_BUFFER_BYTES, scratch),
+                rows: StagedRows {
+                    file: BufWriter::with_capacity(TABLE_IO_BUFFER_BYTES, scratch),
+                    bytes: 0,
+                    crc: crc32fast::Hasher::new(),
+                },
                 target: file,
                 level,
             }
@@ -455,6 +489,34 @@ mod tests {
         ] {
             let percent = CoveragePercent::new(methylated, unmethylated).unwrap();
             assert_eq!(percent.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn damaged_staged_rows_are_never_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("coverage.gz");
+        for damage in 0..3 {
+            let mut writer =
+                TableWriter::create(&path, 6, 0, &Capacity::new(64 << 10).unwrap()).unwrap();
+            writer.write_row(format_args!("abc")).unwrap();
+            writer.write_row(format_args!("def")).unwrap();
+            let TableSink::Deferred { rows, .. } = &mut writer.encoder else {
+                panic!()
+            };
+            rows.flush().unwrap();
+            let file = rows.file.get_mut();
+            match damage {
+                0 => file.set_len(4).unwrap(),
+                1 => file.write_all(b"ghi\n").unwrap(),
+                _ => {
+                    file.rewind().unwrap();
+                    file.write_all(b"x").unwrap();
+                }
+            }
+            assert!(writer.finish().is_err());
+            assert!(!path.exists());
+            assert!(!partial_path(&path).exists());
         }
     }
 

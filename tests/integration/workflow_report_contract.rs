@@ -109,6 +109,7 @@ fn export_reports_recorded_confidence_and_rejects_a_truncated_artifact() {
         "mapper_memory_budget_high_water_bytes",
         "downstream_memory_budget_bytes",
         "downstream_memory_budget_high_water_bytes",
+        "observed_projection_and_counts_bytes",
         "reported_sort_spill_high_water_bytes",
         "streaming_wall_time_ms",
         "molecule_finish_wall_time_ms",

@@ -3,6 +3,7 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use super::calls::CallDifference;
 use super::diagnostics::{DiagnosticCounts, PlacementDelta};
@@ -48,7 +49,7 @@ impl Report {
 }
 #[derive(serde::Serialize)]
 pub(super) struct ConditionRow {
-    pub run_argv: Vec<String>,
+    pub run_argv: Arguments,
     pub setting: Condition,
     pub placement: usize,
     pub names: Vec<String>,
@@ -86,10 +87,20 @@ fn table(
 fn text_json<T: serde::Serialize + ?Sized>(s: &T) -> String {
     serde_json::to_string(s).expect("calibration report fields are strings and integers")
 }
-pub(super) fn arguments(common: &[String], condition: &Condition, paired: bool) -> Vec<String> {
-    let mut args = common.to_vec();
-    args.extend(condition.native_args(paired));
-    args
+pub(super) struct Arguments {
+    common: Arc<[String]>,
+    local: Vec<String>,
+}
+impl serde::Serialize for Arguments {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.common.iter().chain(&self.local))
+    }
+}
+pub(super) fn arguments(common: &Arc<[String]>, condition: &Condition, paired: bool) -> Arguments {
+    Arguments {
+        common: Arc::clone(common),
+        local: condition.native_args(paired),
+    }
 }
 fn end_values(k: [u32; 4]) -> String {
     format!("{}\t{}\t{}\t{}", k[0], k[1], k[2], k[3])
@@ -471,7 +482,10 @@ mod tests {
     fn source_counts_and_offline_figures_share_measured_values() {
         let cases = vec!["</script><test>".to_owned()];
         let mk = |t: u32, m, u, names| ConditionRow {
-            run_argv: vec!["citlali".into(), "run".into(), "meth".into()],
+            run_argv: Arguments {
+                common: Arc::from(["citlali".into(), "run".into(), "meth".into()]),
+                local: Vec::new(),
+            },
             setting: Condition {
                 trim: [t, 0, 0, 0],
                 ignore: [0; 4],

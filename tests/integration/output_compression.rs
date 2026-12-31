@@ -193,7 +193,7 @@ fn export_all_outputs_byte_identical_across_threads_and_tight_memory() {
         assert!(summary.runtime.methylation_finish_wall_time_ms.is_some());
         assert_eq!(summary.runtime.downstream_memory_budget_bytes, memory_bytes);
         assert!(
-            summary.runtime.downstream_memory_budget_high_water_bytes <= memory_bytes as u64,
+            summary.runtime.observed_projection_and_counts_bytes <= memory_bytes as u64,
             "{label}: peak exceeded budget"
         );
 

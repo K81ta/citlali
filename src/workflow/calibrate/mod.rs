@@ -148,9 +148,10 @@ fn quantify(
     )?;
     while let Some(record) = reader.next_record()? {
         crate::runtime::cancel::check()?;
-        let prepared = groups
-            .grouping()
-            .prepare(&record, Some(|| meth.builder().prepare(&record)))?;
+        let prepared = groups.grouping().prepare(
+            &record,
+            Some(|| meth.builder().prepare(&record, evidence.limit_bytes())),
+        )?;
         groups.push(prepared, Some(&mut meth))?;
     }
     reader.finish()?;
@@ -393,7 +394,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
                 if ready[from] && ready[to] {
                     compared.insert(
                         (from, to),
-                        calls::compare(&call_file(from), &call_file(to))?,
+                        calls::compare(&call_file(from), &call_file(to), working)?,
                     );
                     for endpoint in [from, to] {
                         neighbors[endpoint].remove(&(from, to));
@@ -431,6 +432,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
             diagnostics: p.counts,
         })
         .collect();
+    let common_args = std::sync::Arc::from(common_args);
     let conditions = plan
         .conditions
         .into_iter()

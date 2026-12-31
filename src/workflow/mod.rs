@@ -113,6 +113,7 @@ struct DownstreamConsumers<'a> {
     read_qc: read_qc::Counts<'a>,
     fragment_qc: fragment_qc::Counts<'a>,
     projection: Capacity,
+    fixed: usize,
     peak: usize,
     contigs: ContigTally<'a>,
     molecule: Option<MoleculeConsumer<'a>>,
@@ -137,6 +138,10 @@ impl DownstreamConsumers<'_> {
         {
             strands.observe(vote);
         }
+        let projection_bytes = self
+            .projection
+            .limit_bytes()
+            .saturating_sub(scratch.capacity());
         let mut rows = self
             .molecule
             .as_ref()
@@ -144,7 +149,9 @@ impl DownstreamConsumers<'_> {
             .unwrap_or_default()
             .prepare(
                 record,
-                self.meth.as_mut().map(|m| || m.builder().prepare(record)),
+                self.meth
+                    .as_mut()
+                    .map(|m| || m.builder().prepare(record, projection_bytes)),
             )
             .map_err(String::from)?;
         if let Some(bam) = &self.bam {
@@ -161,7 +168,11 @@ impl DownstreamConsumers<'_> {
         self.projection
             .check(live)
             .map_err(|e| format!("project fragment {}: {e}", record.ordinal))?;
-        self.peak = self.peak.max(live);
+        let retained = self
+            .meth
+            .as_ref()
+            .map_or(0, MolecularMethylationConsumer::retained_bytes);
+        self.peak = self.peak.max(self.fixed + live + retained);
         if let Some(bam) = &mut self.bam {
             bam.push(std::mem::take(&mut rows.bam))
                 .map_err(|e| e.to_string())?;
@@ -189,7 +200,7 @@ struct OutputPlan {
 impl OutputPlan {
     fn new(
         stream: Capacity,
-        contigs: usize,
+        reference: &CanonicalReference,
         final_bytes: usize,
         kinds: Outputs,
         grouping: bool,
@@ -228,14 +239,25 @@ impl OutputPlan {
         // fragment QC in full to include its fixed MAPQ and span arrays.
         let dense = 1 + usize::from(grouping) + usize::from(meth) + usize::from(meth && mbias);
         let calls = if meth {
-            contigs
+            reference
+                .contigs()
+                .len()
                 .checked_mul(size_of::<crate::methylation::aggregation::ContextBreakdown>())
                 .ok_or("contig call table size overflow")?
         } else {
             0
         };
-        let retained = (2 * unit.limit_bytes() + dense * (unit.limit_bytes() / 4))
-            .saturating_add(calls)
+        // After BAM only the QC summaries and the optional call table
+        // coexist with the final report. The original tallies and catalog
+        // have already been deducted from final_bytes.
+        let summaries =
+            (unit.limit_bytes() + dense * (unit.limit_bytes() / 4)).saturating_add(calls);
+        Capacity::new(final_bytes)
+            .map_err(|e| e.to_string())?
+            .check(summaries.saturating_add(ContigTally::report_bytes(reference)?))
+            .map_err(|e| format!("contig report: {e}"))?;
+        let retained = summaries
+            .saturating_add(unit.limit_bytes())
             .saturating_add(states);
         let bam_writer = if bam {
             Capacity::new(final_bytes)
@@ -286,7 +308,7 @@ fn make_consumers<'a>(
         .ok_or("contig tally size overflow")?;
     let plan = OutputPlan::new(
         memory.after(fixed)?,
-        reference.contigs().len(),
+        reference,
         config
             .memory_bytes
             .checked_sub(fixed)
@@ -348,6 +370,7 @@ fn make_consumers<'a>(
             spill_tracker,
         )?,
         projection: plan.unit,
+        fixed,
         peak: fixed,
         contigs,
         molecule,
@@ -390,6 +413,7 @@ fn finalize(
     let streaming_wall_time_ms = elapsed_ms();
     let DownstreamConsumers {
         projection: _,
+        fixed,
         mut peak,
         read_qc,
         fragment_qc,
@@ -409,7 +433,7 @@ fn finalize(
         (None, DuplicateStates::default())
     };
     if let Some(meth) = &meth {
-        peak = peak.max(meth.retained_bytes());
+        peak = peak.max(fixed + meth.retained_bytes());
     }
     let grouped_ms = elapsed_ms();
     let methylation_settings = meth.as_ref().map(MolecularMethylationConsumer::settings);
@@ -450,7 +474,7 @@ fn finalize(
             .map(|_| grouped_ms - streaming_wall_time_ms),
         methylation_finish_wall_time_ms,
         bam_finish_wall_time_ms,
-        downstream_memory_budget_high_water_bytes: peak as u64,
+        observed_projection_and_counts_bytes: peak as u64,
         reported_sort_spill_high_water_bytes: Some(spill_tracker.high_water_bytes()),
         wall_time_ms,
     };

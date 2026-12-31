@@ -257,9 +257,9 @@ pub struct ExecutionTelemetry {
     pub mapper_memory_budget_bytes: Option<usize>,
     pub mapper_memory_budget_high_water_bytes: Option<usize>,
     pub downstream_memory_budget_bytes: usize,
-    /// Largest observed retained payload at stage boundaries and during ordered
-    /// projection, excluding codec internals and filesystem caches.
-    pub downstream_memory_budget_high_water_bytes: u64,
+    /// Maximum sampled sum of catalog and tallies, per-record projections,
+    /// weights and methylation counts. Excludes sorters, QC and codec storage.
+    pub observed_projection_and_counts_bytes: u64,
     /// Peak bytes reported for completed external-sort spill files.
     pub reported_sort_spill_high_water_bytes: Option<u64>,
     pub streaming_wall_time_ms: u64,

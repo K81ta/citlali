@@ -101,7 +101,12 @@ enum SortedCandidate {
 }
 
 impl SortedCandidate {
-    fn decode(key: &[u8], tie: &[u8], payload: &[u8], keep_evidence: bool) -> Result<Self, String> {
+    fn decode(
+        key: &[u8],
+        tie: &[u8],
+        payload: &[u8],
+        evidence: Option<Capacity>,
+    ) -> Result<Self, String> {
         // KeyKind is the byte following the shared endpoint in MoleculeKey::encode.
         const SINGLE: usize = MoleculeKey::MARKER_BYTES + 9;
         match (key.get(MoleculeKey::END_BYTES), key.len()) {
@@ -116,16 +121,14 @@ impl SortedCandidate {
         if tie.len() != 17 || tie[0] > 1 {
             return Err("invalid molecule rank".into());
         }
-        if keep_evidence && payload.is_empty() {
+        if evidence.is_some() && payload.is_empty() {
             return Err("missing molecular evidence".into());
         }
         Ok(Self::Fragment {
             ordinal: u64::from_be_bytes(*tie.last_chunk().expect("checked rank length")),
-            evidence: if keep_evidence {
-                Some(postcard::from_bytes(payload).map_err(|error| error.to_string())?)
-            } else {
-                None
-            },
+            evidence: evidence
+                .map(|limit| MolecularEvidence::decode(payload, limit))
+                .transpose()?,
         })
     }
 }
@@ -331,7 +334,7 @@ impl<'a> MoleculeConsumer<'a> {
             {
                 group.size += 1;
                 return emit(
-                    SortedCandidate::decode(key, tie, bytes, false)?,
+                    SortedCandidate::decode(key, tie, bytes, None)?,
                     group_ordinal,
                     DuplicateState::Duplicate,
                     states.as_mut(),
@@ -369,7 +372,7 @@ impl<'a> MoleculeConsumer<'a> {
                 // A pair with this end represents the molecule. Several can
                 // share the end, so the copy belongs to none in particular.
                 return emit(
-                    SortedCandidate::decode(key, tie, bytes, false)?,
+                    SortedCandidate::decode(key, tie, bytes, None)?,
                     group_ordinal,
                     DuplicateState::Duplicate,
                     states.as_mut(),
@@ -377,7 +380,12 @@ impl<'a> MoleculeConsumer<'a> {
                     None,
                 );
             }
-            let payload = SortedCandidate::decode(key, tie, bytes, meth.is_some())?;
+            let payload = SortedCandidate::decode(
+                key,
+                tie,
+                bytes,
+                meth.as_ref().map(|m| m.evidence_capacity()),
+            )?;
             if matches!(payload, SortedCandidate::Fragment { .. }) {
                 group_key.clear();
                 group_key.extend_from_slice(key);
@@ -446,7 +454,7 @@ mod tests {
     fn only_a_bare_pair_end_blocks_an_endpoint() {
         let mut key = [0; MoleculeKey::MARKER_BYTES];
         key[MoleculeKey::END_BYTES] = 1;
-        for keep in [false, true] {
+        for keep in [None, Some(Capacity::new(4096).unwrap())] {
             assert_eq!(
                 SortedCandidate::decode(&key, &[], &[], keep).unwrap(),
                 SortedCandidate::EndpointBlocked
@@ -456,15 +464,15 @@ mod tests {
         }
         for kind in [0, 2, 3] {
             key[MoleculeKey::END_BYTES] = kind;
-            assert!(SortedCandidate::decode(&key, &[], &[], false).is_err());
+            assert!(SortedCandidate::decode(&key, &[], &[], None).is_err());
             assert_eq!(
-                SortedCandidate::decode(&key, &[0; 17], &[], false).is_ok(),
+                SortedCandidate::decode(&key, &[0; 17], &[], None).is_ok(),
                 kind == 2
             );
         }
-        assert!(SortedCandidate::decode(&[], &[0; 17], &[], false).is_err());
+        assert!(SortedCandidate::decode(&[], &[0; 17], &[], None).is_err());
         assert!(
-            SortedCandidate::decode(&[2; MoleculeKey::MAX_BYTES], &[0; 17], &[], false).is_err()
+            SortedCandidate::decode(&[2; MoleculeKey::MAX_BYTES], &[0; 17], &[], None).is_err()
         );
     }
 
@@ -475,25 +483,30 @@ mod tests {
         let mut tie = [0; 17];
         tie[9..].copy_from_slice(&ordinal.to_be_bytes());
         assert_eq!(
-            SortedCandidate::decode(key, &tie, &[], false).unwrap(),
+            SortedCandidate::decode(key, &tie, &[], None).unwrap(),
             SortedCandidate::Fragment {
                 ordinal,
                 evidence: None
             }
         );
-        assert!(SortedCandidate::decode(key, &tie, &[], true).is_err());
-        assert!(SortedCandidate::decode(key, &tie[..16], &[], false).is_err());
-        assert!(SortedCandidate::decode(key, &[0; 18], &[], false).is_err());
-        assert!(SortedCandidate::decode(key, &tie, &[0xff], true).is_err());
+        assert!(
+            SortedCandidate::decode(key, &tie, &[], Some(Capacity::new(4096).unwrap())).is_err()
+        );
+        assert!(SortedCandidate::decode(key, &tie[..16], &[], None).is_err());
+        assert!(SortedCandidate::decode(key, &[0; 18], &[], None).is_err());
+        assert!(
+            SortedCandidate::decode(key, &tie, &[0xff], Some(Capacity::new(4096).unwrap()))
+                .is_err()
+        );
         assert_eq!(
-            SortedCandidate::decode(key, &tie, &[0xff], false).unwrap(),
+            SortedCandidate::decode(key, &tie, &[0xff], None).unwrap(),
             SortedCandidate::Fragment {
                 ordinal,
                 evidence: None
             }
         );
         tie[0] = 2;
-        assert!(SortedCandidate::decode(key, &tie, &[], false).is_err());
+        assert!(SortedCandidate::decode(key, &tie, &[], None).is_err());
     }
 
     #[test]
@@ -593,7 +606,8 @@ mod tests {
                     .grouping()
                     .prepare(
                         &record,
-                        meth.as_mut().map(|m| || m.builder().prepare(&record)),
+                        meth.as_mut()
+                            .map(|m| || m.builder().prepare(&record, memory.limit_bytes())),
                     )
                     .unwrap();
                 groups.push(rows, meth.as_mut()).unwrap();
@@ -667,7 +681,7 @@ mod tests {
                         sorted_key,
                         tie,
                         bytes,
-                        representative && methylation,
+                        (representative && methylation).then_some(memory),
                     )?;
                     match &row {
                         SortedCandidate::EndpointBlocked => {
@@ -735,7 +749,7 @@ mod tests {
         sorter
             .finish_borrowed(|key, tie, payload| {
                 assert_eq!(key, [0; MoleculeKey::MARKER_BYTES + 9]);
-                read.push(SortedCandidate::decode(key, tie, payload, true)?);
+                read.push(SortedCandidate::decode(key, tie, payload, Some(memory))?);
                 Ok(())
             })
             .unwrap();

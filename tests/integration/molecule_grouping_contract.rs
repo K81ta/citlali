@@ -115,7 +115,7 @@ fn coordinate_groups_split_chemistry_and_preserve_calls_across_spill_settings() 
             &SpillDiskTracker::new(),
         )
         .unwrap();
-        assert!(summary.runtime.downstream_memory_budget_high_water_bytes <= memory_bytes as u64);
+        assert!(summary.runtime.observed_projection_and_counts_bytes <= memory_bytes as u64);
         assert_eq!(unavailable_keys(&summary), 1);
         assert_eq!(
             summary

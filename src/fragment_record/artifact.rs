@@ -668,25 +668,24 @@ impl ArtifactReader {
     pub(crate) fn plan_blocks(&mut self, downstream_min: usize) -> Result<usize> {
         let total = self.memory.limit_bytes();
         let maximum = self.metadata_bytes + 2 * MAX_BLOCK + DECOMPRESSION_WORKSPACE;
-        let available = total.saturating_sub(downstream_min);
+        // Without a header pass keep the same fixed split. Each block is
+        // checked against the reader half before reading its body.
         let mut required = self.metadata_bytes.max(total / 2);
-        if maximum > required {
-            if let Ok(start) = self.input.stream_position() {
-                let mut ordinal = 0;
-                // Defer malformed or truncated input to the ordered read.
-                while let Ok(Some((count, lengths, _))) = self.read_header(ordinal) {
-                    let (stored, decoded) = block_sizes(&lengths);
-                    required = required
-                        .max(self.metadata_bytes + stored + decoded + DECOMPRESSION_WORKSPACE);
-                    if self.input.seek(SeekFrom::Current(stored as i64)).is_err() {
-                        break;
-                    }
-                    ordinal += u64::from(count);
+        if maximum > required
+            && let Ok(start) = self.input.stream_position()
+        {
+            let mut ordinal = 0;
+            // Defer malformed or truncated input to the ordered read.
+            while let Ok(Some((count, lengths, _))) = self.read_header(ordinal) {
+                let (stored, decoded) = block_sizes(&lengths);
+                required =
+                    required.max(self.metadata_bytes + stored + decoded + DECOMPRESSION_WORKSPACE);
+                if self.input.seek(SeekFrom::Current(stored as i64)).is_err() {
+                    break;
                 }
-                self.input.seek(SeekFrom::Start(start)).map_err(err)?;
-            } else {
-                required = available.max(self.metadata_bytes);
+                ordinal += u64::from(count);
             }
+            self.input.seek(SeekFrom::Start(start)).map_err(err)?;
         }
         self.memory
             .check(required.saturating_add(downstream_min))
@@ -1415,7 +1414,7 @@ mod tests {
         source.write_all(&body).unwrap();
         drop(source);
         reader.input = BufReader::with_capacity(IO_BUFFER_BYTES, File::from(OwnedFd::from(sink)));
-        assert_eq!(reader.plan_blocks(4096).unwrap(), (1 << 20) - 4096);
+        assert_eq!(reader.plan_blocks(4096).unwrap(), 1 << 19);
         assert_eq!(*reader.next_record().unwrap().unwrap(), unmapped(0));
         assert!(reader.next_record().unwrap().is_none());
         assert_eq!(reader.finish().unwrap().fragments, 1);
