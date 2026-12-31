@@ -895,9 +895,19 @@ class EndToEndTest(unittest.TestCase):
                 self.assertEqual(result['calls']['correct'][1], calls.total())
                 table = score.markdown({panel: result})
                 if panel == 'paralog_mu':
-                    # Exercise the production trace reader even when the tied copies
-                    # correctly produce no wrong high-confidence BAM placements.
-                    fragment = next(f for f in trace if f['report']['equal_best_distinct_identity'])
+                    # Neither copy has a uniquely supported span. The saved tie flag
+                    # applies to reported spans, while the trace retains both scores.
+                    for f in trace:
+                        report = f['report']
+                        self.assertFalse(report['mapped'])
+                        self.assertFalse(report['equal_best_distinct_identity'])
+                        evidence = report['mapq_evidence']
+                        self.assertEqual(evidence['best_score'], evidence['best_competitor_score'])
+                        starts = {(w['components'][0]['contig'], w['components'][0]['start'])
+                                  for w in f['mapping']['placement']['witnesses']
+                                  if w['score'] == evidence['best_score']}
+                        self.assertGreaterEqual(len(starts), 2)
+                    fragment = trace[0]
                     runs = fragment['mapping']['placement']['witnesses'][0]['components']
                     winner = next(c for c in runs if c['reads'][0] is not None)
                     segment = SimpleNamespace(contig=winner['contig'], reverse=winner['orientation'] == '-',
