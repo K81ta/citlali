@@ -99,20 +99,6 @@ impl RepeatPlan {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Continuation {
-    // Two strands, up to two chemistries each.
-    plans: [RepeatPlan; 4],
-    pub(super) cost: usize,
-    limited: bool,
-}
-
-impl Continuation {
-    pub(super) fn priority(&self) -> (bool, usize) {
-        (self.limited, self.cost)
-    }
-}
-
 impl Search {
     pub(super) fn has_split_rivals(&self) -> bool {
         self.decision.capped || self.split_pruned != 0
@@ -422,80 +408,56 @@ pub(super) enum Refinement {
 }
 
 impl Query {
-    pub(super) fn continuation(&mut self, ctx: MapperRunContext<'_>) -> Continuation {
-        let mut plan = Continuation::default();
-        if self.coordinated || !self.arms.iter().any(Search::needs_work) {
-            return plan;
+    // Only an unpaired or merged query needs its own discovery pass.
+    // Separated mates share the posting windows in coordinate().
+    pub(super) fn extend_alone(&mut self, ctx: MapperRunContext<'_>) -> SearchResult<()> {
+        if !self.arms.iter().any(Search::needs_work) {
+            return Ok(());
         }
-        // Non-directional arms have separate budgets and incumbents.
-        // In the other modes the cheapest arm spends shared credit first.
         let independent = ctx.mode == AnalysisMode::Meth;
-        let incumbent = if independent {
-            None
-        } else {
-            self.arms.iter().filter_map(Search::loss).min()
-        };
+        let incumbent = (!independent)
+            .then(|| self.arms.iter().filter_map(Search::loss).min())
+            .flatten();
         if ctx.mode == AnalysisMode::Dna
             && incumbent.is_some_and(|loss| loss > 8)
             && self.raw.len() >= 48
         {
-            return plan;
+            return Ok(());
         }
         let perfect = self.perfect();
-        let budget = if independent {
-            arm_budget()
-        } else {
-            continuation_budget()
-        };
+        let mut budget = continuation_budget();
+        let share = if independent { arm_budget() } else { budget };
+        let mut plans: [RepeatPlan; 4] = Default::default();
         for (i, s) in self.arms.iter_mut().enumerate() {
-            if !s.needs_work() {
-                continue;
-            }
-            let loss = if independent { s.loss() } else { incumbent }.unwrap_or(perfect);
-            if s.decision.exhausted_cost < (loss + MARGIN).max(9) {
+            let loss = incumbent.or_else(|| s.loss()).unwrap_or(perfect);
+            if s.needs_work() && s.decision.exhausted_cost < (loss + MARGIN).max(9) {
                 s.price(ctx, false);
-                let arm = s.discover(i, loss, budget, independent || self.joint.is_some());
-                plan.limited |= !independent && arm.selected == 0;
-                plan.cost += arm.cost;
-                plan.plans[i] = arm;
+                plans[i] = s.discover(i, loss, share, independent || self.joint.is_some());
+                #[cfg(feature = "diagnostics")]
+                if !independent && plans[i].selected == 0 {
+                    crate::diagnostics::anchor_budget_reached();
+                }
             }
         }
         if !independent {
-            plan.limited |= plan.cost > budget;
-            plan.plans[..self.arms.len()].sort_unstable_by_key(|a| (a.cost, a.arm));
+            plans[..self.arms.len()].sort_unstable_by_key(|a| (a.cost, a.arm));
         }
-        plan
-    }
-
-    pub(super) fn extend_alone(&mut self, ctx: MapperRunContext<'_>) -> SearchResult<bool> {
-        let plan = self.continuation(ctx);
-        self.extend(ctx, plan, &mut continuation_budget())
-    }
-
-    pub(super) fn extend(
-        &mut self,
-        ctx: MapperRunContext<'_>,
-        plan: Continuation,
-        budget: &mut usize,
-    ) -> SearchResult<bool> {
         #[cfg(feature = "diagnostics")]
-        if plan.limited || plan.cost > *budget {
+        if plans.iter().map(|p| p.cost).sum::<usize>() > budget {
             crate::diagnostics::anchor_budget_reached();
         }
-        let mut changed = false;
-        for mut arm in plan.plans.into_iter().filter(|arm| arm.selected != 0) {
+        for mut arm in plans.into_iter().filter(|arm| arm.selected != 0) {
             let s = &mut self.arms[arm.arm];
-            arm.fit(&s.runs, *budget);
+            arm.fit(&s.runs, budget);
             if arm.selected != 0 {
                 let mut quota = arm.cost;
-                *budget -= s.consume(ctx, &arm, 24, &mut quota)?.0;
+                budget -= s.consume(ctx, &arm, 24, &mut quota)?.0;
                 if s.decision.capped {
                     s.update_representative_loss(ctx);
                 }
-                changed = true;
             }
         }
-        Ok(changed)
+        Ok(())
     }
 
     // Use original qualities throughout refinement. DNA verification
@@ -572,8 +534,7 @@ impl Query {
             // An unanchored prefix intersection may have missed a better
             // independent copy. A complete affordable run can expose it
             // even when one key alone cannot certify the entire margin.
-            if plan.selected == 0 && self.coordinated && a.decision.intersected && required > MARGIN
-            {
+            if plan.selected == 0 && self.separated && a.decision.intersected && required > MARGIN {
                 plan = RepeatPlan::affordable(&a.runs, *budget);
             }
             if plan.selected == 0 {

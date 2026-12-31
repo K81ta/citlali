@@ -214,7 +214,6 @@ struct Query {
     screened: Option<i32>,
     alternate: Option<Candidate>,
     separated: bool,
-    coordinated: bool,
     // Spend the display allowance once per query, even after continuation.
     affine: std::cell::RefCell<Vec<(usize, i64, Option<Hit>)>>,
     #[cfg(feature = "diagnostics")]
@@ -2745,36 +2744,6 @@ impl Pipeline {
         Ok(choices)
     }
 
-    fn continue_pair(
-        &mut self,
-        parts: &mut [Query],
-        choices: &mut [Choices; 2],
-        ctx: MapperRunContext<'_>,
-        events: &mut Events,
-        budget: &mut usize,
-    ) -> SearchResult<()> {
-        if choices.iter().any(Choices::clear_lead) {
-            return Ok(());
-        }
-        let mut plans = [parts[0].continuation(ctx), parts[1].continuation(ctx)];
-        let first = usize::from(plans[1].priority() < plans[0].priority());
-        for i in [first, 1 - first] {
-            if parts[i].extend(ctx, std::mem::take(&mut plans[i]), budget)? {
-                choices[i].augment(
-                    self.place(&parts[i], ctx, events)?,
-                    &parts[i],
-                    ctx.reference,
-                );
-                // A local search beside a clear anchor can recover a copy
-                // without replaying the other mate's global posting lists.
-                if choices[i].clear_lead() {
-                    break;
-                }
-            }
-        }
-        Ok(())
-    }
-
     fn consensus(
         &mut self,
         job: &Job<'_>,
@@ -2877,14 +2846,9 @@ impl Pipeline {
                         .into_iter()
                         .all(|role| mask.range(role).end == length as u64)
                 });
-        if ctx.mode == AnalysisMode::Meth {
-            q1.extend_alone(ctx)?;
-            q2.extend_alone(ctx)?;
-        }
+        // coordinate consumes the affordable runs for both mates, including
+        // pending keys. Only refinement may spend the remaining credit.
         let mut placements = [self.place(q1, ctx, events)?, self.place(q2, ctx, events)?];
-        if ctx.mode != AnalysisMode::Meth {
-            self.continue_pair(&mut job.parts, &mut placements, ctx, events, &mut budget)?;
-        }
         let mut scanned = [Vec::new(), Vec::new()];
         let mut quota = 2 * arm_budget();
         // Every restart visits a new insert/window, changes a key proof,
@@ -2982,31 +2946,6 @@ impl Pipeline {
             }
             if restarted {
                 continue;
-            }
-            if ctx.mode != AnalysisMode::Meth
-                && (anchored_a || anchored_b)
-                && !a.hits.first().zip(b.hits.first()).is_some_and(|(l, r)| {
-                    l.sources.len() == 1
-                        && r.sources.len() == 1
-                        && concordant
-                        && !a.missing_flank(q1)
-                        && !b.missing_flank(q2)
-                })
-            {
-                for (m, anchored) in [anchored_a, anchored_b].into_iter().enumerate() {
-                    if anchored {
-                        let q = &mut job.parts[m];
-                        let plan = q.continuation(ctx);
-                        if q.extend(ctx, plan, &mut budget)? {
-                            placements[m].augment(self.place(q, ctx, events)?, q, ctx.reference);
-                            restarted = true;
-                            break;
-                        }
-                    }
-                }
-                if restarted {
-                    continue;
-                }
             }
             break (concordant, anchored_a, anchored_b, pricing, affine_bounds);
         };
@@ -3685,9 +3624,8 @@ mod tests {
         s.decision.winner = None;
         s.decision.residual = false;
         s.candidates.clear();
-        let plan = q.continuation(ctx);
-        assert_eq!(plan.cost, 2);
-        assert!(q.extend(ctx, plan, &mut continuation_budget()).unwrap());
+        q.extend_alone(ctx).unwrap();
+        assert_eq!(q.arms[0].continued, 2);
         let s = &q.arms[0];
         assert_eq!(
             s.candidates.iter().map(|c| c.score).collect::<Vec<_>>(),
@@ -3842,7 +3780,7 @@ mod tests {
     }
 
     #[test]
-    fn cheaper_mate_anchors_both_converted_states_without_probing_the_partner() {
+    fn paired_discovery_charges_both_runs_once_in_either_conversion_state() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("idx");
         let fasta = dir.path().join("genome.fa");
@@ -3915,23 +3853,25 @@ mod tests {
                 }];
                 choices[i] = pipeline.place(q, ctx, &mut events).unwrap();
                 assert!(!choices[i].clear_lead());
-                assert_eq!(q.continuation(ctx).cost, [111, 71][i]);
             }
-            let original: Vec<_> = job.parts.iter().map(|q| q.raw.clone()).collect();
-            let mut budget = continuation_budget();
-            for _ in 0..2 {
-                pipeline
-                    .continue_pair(&mut job.parts, &mut choices, ctx, &mut events, &mut budget)
-                    .unwrap();
-                assert!(job.parts[0].arms[0].decision.capped);
-                assert!(!job.parts[1].arms[0].decision.capped);
-                assert!(choices[1].clear_lead());
-                assert_eq!(budget, continuation_budget() - 71);
-                assert!(job
-                    .parts
-                    .iter()
-                    .zip(&original)
-                    .all(|(q, raw)| &q.raw == raw));
+            let [left, right] = job.parts.as_mut_slice() else {
+                panic!()
+            };
+            let budget = postings::coordinate([left, right], ctx, 500).unwrap();
+            assert_eq!(budget, continuation_budget() - 111 - 71);
+            for (q, spent) in job.parts.iter_mut().zip([111, 71]) {
+                assert!(pipeline.place(q, ctx, &mut events).unwrap().clear_lead());
+                assert_eq!(q.arms[0].continued, spent);
+                assert!(q.arms[0].runs.is_empty());
+                assert!(!q.arms[0].decision.capped);
+                let mut credit = budget;
+                assert!(
+                    q.refine(ctx, [9; 2], 9, true, &mut credit, &mut arm_budget())
+                        .unwrap()
+                        == Refinement::Unchanged
+                );
+                assert_eq!(credit, budget);
+                assert_eq!(q.arms[0].continued, spent);
             }
         }
     }
@@ -4736,8 +4676,7 @@ mod tests {
         search.decision.overflow = false;
         let capacity = search.candidates.capacity();
         q.arms = arms;
-        let plan = q.continuation(ctx);
-        assert!(q.extend(ctx, plan, &mut continuation_budget()).unwrap());
+        q.extend_alone(ctx).unwrap();
         let search = q
             .arms
             .iter()

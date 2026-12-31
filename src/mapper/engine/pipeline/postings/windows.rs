@@ -422,9 +422,6 @@ pub(in super::super) fn coordinate(
 }
 
 fn discover_pair([a, b]: [&mut Query; 2], ctx: MapperRunContext<'_>, gap: u64) -> SearchResult<()> {
-    if a.coordinated || b.coordinated {
-        return Ok(());
-    }
     let active = |s: &Search| s.decision.capped && !s.decision.overflow && !s.runs.is_empty();
     let arms = a.arms.iter().chain(&b.arms).filter(|s| active(s)).count();
     if arms == 0 {
@@ -455,7 +452,6 @@ fn discover_pair([a, b]: [&mut Query; 2], ctx: MapperRunContext<'_>, gap: u64) -
                 query_mate(s, ctx, gap, first, &other, share)?;
             }
         }
-        side.coordinated = true;
     }
     Ok(())
 }
@@ -669,7 +665,7 @@ mod tests {
         let next = s.runs[0].1.len();
         assert!(next < rest);
         s.decision.intersected = true;
-        q.coordinated = true;
+        assert!(q.separated);
         let mut quota = rest;
         let mut budget = next;
         q.refine(
