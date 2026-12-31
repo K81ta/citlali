@@ -148,13 +148,7 @@ impl fmt::Display for AnalysisRunError {
 impl Error for AnalysisRunError {}
 
 pub(super) fn external_sort_config(root: PathBuf) -> ExternalSortConfig {
-    ExternalSortConfig {
-        temp_root: root,
-        // Molecules, BAM records and methylation rows can coexist. Leave
-        // a fourth share for merge heads, record decoding and codecs.
-        run_budget_divisor: 4,
-        merge_fan_in: ExternalSortConfig::ADAPTIVE_MERGE_FAN_IN,
-    }
+    ExternalSortConfig::dedicated(root)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

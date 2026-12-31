@@ -81,7 +81,7 @@ fn run_sort(
     let mut sorter = ExternalSorter::new(TestCodec, &config, &budget, &tracker).unwrap();
     for item in records {
         sorter.push(item).unwrap();
-        assert!(sorter.buffer.bytes() <= sorter.run_share_bytes());
+        assert!(sorter.buffer.bytes() <= sorter.run_bytes);
     }
     let mut output = Vec::new();
     sorter
@@ -320,7 +320,7 @@ fn serial_spills_merge_the_sorted_tail_without_writing_it() {
             }
         }
         let bytes = tracker.high_water_bytes();
-        assert!(sorter.buffer.bytes() <= sorter.run_share_bytes());
+        assert!(sorter.buffer.bytes() <= sorter.run_bytes);
         assert_eq!(sorter.runs.len(), 2);
         assert_eq!(sorter.buffer.records.len(), 6000);
         let mut output = Vec::new();
@@ -1569,4 +1569,51 @@ fn exact_row_limit_checks_capacity_before_writing_and_never_restarts_a_codec() {
         .unwrap();
     assert_eq!(seen, 1);
     assert_eq!(tracker.live_bytes(), 0);
+}
+
+#[test]
+fn dedicated_run_charges_the_writer_only_during_spill() {
+    let root = tempfile::tempdir().unwrap();
+    let config = ExternalSortConfig::dedicated(root.path().to_owned());
+    let tracker = SpillDiskTracker::new();
+    let cap = Capacity::new(8 << 20).unwrap();
+    let mut sorter = ExternalSorter::new(TestCodec, &config, &cap, &tracker).unwrap();
+    let retained = cap.limit_bytes() - writer_bytes();
+    assert_eq!(sorter.run_bytes, retained);
+    let row = size_of::<BufferedRecord>();
+    let first = 1 << 20;
+    for (key, size) in [(1, first), (0, retained - 2 * row - first)] {
+        sorter
+            .push(TestRecord {
+                key,
+                tie: 0,
+                payload: vec![7; size - 20],
+            })
+            .unwrap();
+    }
+    assert_eq!(sorter.buffer.bytes(), retained);
+    assert_eq!(tracker.high_water_bytes(), 0);
+    sorter.push(record(2, 0)).unwrap();
+    assert!(tracker.high_water_bytes() > 0);
+    let mut keys = Vec::new();
+    sorter
+        .finish(|r| {
+            keys.push(r.key);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(keys, [0, 1, 2]);
+    assert_eq!(tracker.live_bytes(), 0);
+}
+
+#[test]
+fn growth_counts_only_simultaneous_allocations() {
+    let row = size_of::<BufferedRecord>();
+    let mut b = RunBuffer::default();
+    b.append(&TestCodec, &record(1, 0), 0, [4, 8, 27], (1, 27))
+        .unwrap();
+    let peak = (row + 27) + (2 * row).max(row + 54);
+    assert_eq!(b.growth(27, 2 * row + 54, peak), Some((1, 27)));
+    assert_eq!(b.growth(27, 2 * row + 54, peak - 1), None);
+    assert_eq!(b.growth(27, 2 * row + 53, peak), None);
 }

@@ -101,6 +101,8 @@ pub trait SortRecordCodec<R> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalSortConfig {
     pub temp_root: PathBuf,
+    /// Optional caller restriction on retained run bytes. One uses the
+    /// entire dedicated workspace, subject to the spill writer bound.
     pub run_budget_divisor: usize,
     /// Strict maximum merge width (at least two). Use
     /// [Self::ADAPTIVE_MERGE_FAN_IN] for automatic memory and file limits.
@@ -108,6 +110,15 @@ pub struct ExternalSortConfig {
 }
 
 impl ExternalSortConfig {
+    /// Production consumers already have disjoint capacities.
+    pub fn dedicated(temp_root: PathBuf) -> Self {
+        Self {
+            temp_root,
+            run_budget_divisor: 1,
+            merge_fan_in: Self::ADAPTIVE_MERGE_FAN_IN,
+        }
+    }
+
     /// Size merges by available memory and open file limits.
     pub const ADAPTIVE_MERGE_FAN_IN: usize = usize::MAX;
 }
@@ -226,17 +237,33 @@ impl RunBuffer {
         });
     }
 
-    // Include both allocations while reallocating either array. Once a row
-    // won't fit, close the run before writing any part of that row.
-    fn fits(&self, len: usize, limit: usize) -> bool {
-        let mut peak = self.bytes();
-        if self.records.len() == self.records.capacity() {
-            peak = peak.saturating_add((self.records.len() + 1) * size_of::<BufferedRecord>());
+    // Grow descriptors first, then data. Each reallocation overlaps only
+    // its own old allocation. The spill writer starts after both have ended.
+    fn growth(&self, len: usize, retained: usize, peak: usize) -> Option<(usize, usize)> {
+        let row = size_of::<BufferedRecord>();
+        let old_rows = self.records.capacity() * row;
+        let old_data = self.data.capacity();
+        let min_rows = old_rows.max((self.records.len() + 1).checked_mul(row)?);
+        let min_data = old_data.max(self.data.len().checked_add(len)?);
+        let mut rows = old_rows;
+        if min_rows > old_rows {
+            let mut limit = retained
+                .checked_sub(min_data)?
+                .min(peak.checked_sub(self.bytes())?);
+            if min_data > old_data {
+                limit = limit.min(peak.checked_sub(old_data)?.checked_sub(min_data)?);
+            }
+            let extra = (old_rows / 2).min(limit.checked_sub(min_rows)?);
+            rows = min_rows + extra / row * row;
         }
-        if self.data.capacity() - self.data.len() < len {
-            peak = peak.saturating_add(self.data.len()).saturating_add(len);
+        let mut data = old_data;
+        if min_data > old_data {
+            let limit = retained
+                .min(peak.checked_sub(old_data)?)
+                .checked_sub(rows)?;
+            data = min_data + (self.data.len() / 2).min(limit.checked_sub(min_data)?);
         }
-        peak <= limit
+        Some((rows / row - self.records.len(), data - self.data.len()))
     }
 
     fn append<R>(
@@ -245,28 +272,16 @@ impl RunBuffer {
         record: &R,
         ordinal: u64,
         lengths: [usize; 3],
-        limit: usize,
+        (rows, bytes): (usize, usize),
     ) -> Result<(), ExternalSortError> {
         let start = self.data.len();
         let [key, tie, len] = lengths;
-        let mut slack = limit - self.bytes();
-        let grow_data = self.data.capacity() - start < len;
-        if grow_data {
-            slack -= start + len;
-        }
-        if self.records.len() == self.records.capacity() {
-            slack -= (self.records.len() + 1) * size_of::<BufferedRecord>();
-            let extra = (self.records.len() / 2).min(slack / 2 / size_of::<BufferedRecord>());
-            slack -= extra * size_of::<BufferedRecord>();
-            self.records
-                .try_reserve_exact(1 + extra)
-                .map_err(ExternalSortError::Allocation)?;
-        }
-        if grow_data {
-            self.data
-                .try_reserve_exact(len + (start / 2).min(slack))
-                .map_err(ExternalSortError::Allocation)?;
-        }
+        self.records
+            .try_reserve_exact(rows)
+            .map_err(ExternalSortError::Allocation)?;
+        self.data
+            .try_reserve_exact(bytes)
+            .map_err(ExternalSortError::Allocation)?;
         let mut out = SortEncoder {
             data: Some(&mut self.data),
             len: 0,
@@ -1234,7 +1249,7 @@ impl Ord for HeapNode {
 }
 
 pub struct ExternalSorter<'a, R, C> {
-    run_budget_divisor: usize,
+    run_bytes: usize,
     merge_fan_in: usize,
     capacity: Capacity,
     workspace: Workspace<'a>,
@@ -1258,8 +1273,19 @@ where
     ) -> Result<Self, ExternalSortError> {
         validate_config(config)?;
         let workspace = Workspace::create(&config.temp_root, spill_tracker)?;
+        // Runs and compression coexist when spilling. Merge readers are
+        // admitted later against the remaining space including any tail.
+        let limit = capacity.limit_bytes();
+        let writer = if allows_compression(limit) {
+            writer_bytes()
+        } else {
+            0
+        };
+        let run_bytes = (limit / config.run_budget_divisor)
+            .max(1)
+            .min(limit - writer);
         Ok(Self {
-            run_budget_divisor: config.run_budget_divisor,
+            run_bytes,
             merge_fan_in: config.merge_fan_in,
             capacity: *capacity,
             workspace,
@@ -1270,16 +1296,6 @@ where
             codec,
             record: PhantomData,
         })
-    }
-
-    fn run_share_bytes(&self) -> usize {
-        let limit = self.capacity.limit_bytes();
-        let writer = if allows_compression(limit) {
-            writer_bytes()
-        } else {
-            0
-        };
-        (limit / self.run_budget_divisor).max(1).min(limit - writer)
     }
 
     pub fn push(&mut self, record: R) -> Result<(), ExternalSortError> {
@@ -1306,20 +1322,23 @@ where
             .input_records
             .checked_add(1)
             .ok_or(ExternalSortError::CounterOverflow("record count"))?;
-        let target = self.run_share_bytes();
-        if !self.buffer.fits(len, target) {
-            self.spill()?;
-        }
-        self.buffer.append(
-            &self.codec,
-            &record,
-            self.input_records,
-            lengths,
-            target.max(needed),
-        )?;
+        let growth = match self
+            .buffer
+            .growth(len, self.run_bytes, self.capacity.limit_bytes())
+        {
+            Some(growth) => growth,
+            None => {
+                self.spill()?;
+                // A single row can fill the entire workspace. The writer
+                // streams raw bytes if its compression buffers do not fit.
+                (1, len)
+            }
+        };
+        self.buffer
+            .append(&self.codec, &record, self.input_records, lengths, growth)?;
         self.input_records = next;
         drop(record);
-        if needed > target {
+        if needed > self.run_bytes {
             self.spill()?;
         }
         Ok(())
