@@ -27,6 +27,7 @@ use std::ops::Range;
 
 mod affine;
 use affine::{AffineOrigin, Deferred};
+mod blocks;
 mod capacity;
 mod geometry;
 #[cfg(test)]
@@ -748,6 +749,9 @@ struct Choices {
     unseen: Option<i32>,
     // A discarded verified alignment need not disrupt the seed keys.
     omitted: Option<i32>,
+    // Exact score of the first unmaterialized full projection. A looser
+    // band bound must not erase an observed tie with the runner.
+    projection_tail: Option<i32>,
     // Coordinates whose affine display allowance ran out. They can
     // still compete with a mate or another pending path.
     deferred: Vec<Deferred>,
@@ -917,6 +921,7 @@ impl Choices {
         self.blocked |= newer.blocked;
         self.uncertain_tail |= newer.uncertain_tail;
         self.omitted = self.omitted.max(newer.omitted);
+        self.projection_tail = self.projection_tail.max(newer.projection_tail);
         self.unlocated = self.unlocated.max(newer.unlocated);
         self.best_overlap = self.best_overlap.max(newer.best_overlap);
         for h in newer.hits {
@@ -1647,10 +1652,20 @@ impl Pipeline {
         ctx: MapperRunContext<'_>,
         events: &mut Events,
     ) -> SearchResult<Choices> {
+        self.place_with_evidence(q, ctx, events, None)
+    }
+
+    fn place_with_evidence(
+        &mut self,
+        q: &Query,
+        ctx: MapperRunContext<'_>,
+        events: &mut Events,
+        evidence: Option<FragmentEvidenceView<'_, '_>>,
+    ) -> SearchResult<Choices> {
         if q.bases.len() > MAX_BASES {
             return self.place_long(q, ctx, events);
         }
-        let mut result = self.place_query(q, ctx, events);
+        let mut result = self.place_query(q, ctx, events, evidence);
         if result.hits.first().is_some_and(|h| h.score < q.perfect()) && q.keyless_orientation() {
             // A route without extractable keys cannot rule out a better
             // placement. Probed keys with zero hits still supply evidence.
@@ -1665,6 +1680,7 @@ impl Pipeline {
         q: &Query,
         ctx: MapperRunContext<'_>,
         events: &mut Events,
+        evidence: Option<FragmentEvidenceView<'_, '_>>,
     ) -> Choices {
         let mut result = Choices::default();
         let reference = ctx.reference;
@@ -1672,16 +1688,6 @@ impl Pipeline {
         let count: usize = q.arms.iter().map(|s| s.candidates.len()).sum();
         // Whole and flank ties use physical order, including for the
         // affine display allowance. Keep the input only as an index.
-        let mut order_keys = Vec::with_capacity(count);
-        for c in q.arms.iter().flat_map(|a| &a.candidates) {
-            let key = projection_order(reference, c.projected_start, c.arm);
-            order_keys.push((key, order_keys.len()));
-        }
-        order_keys.sort_unstable();
-        let mut canonical = vec![0; count];
-        for (rank, (_, index)) in order_keys.into_iter().enumerate() {
-            canonical[index] = rank;
-        }
         // Only the best eight of each can enter the affine shortlist.
         fn insert<T: Copy + Ord>(list: &mut [T; 8], key: T) {
             if key < list[7] {
@@ -1690,7 +1696,11 @@ impl Pipeline {
                 list[at] = key;
             }
         }
-        let empty = (Reverse(i32::MIN), usize::MAX, 0usize, 0i64);
+        let empty = (
+            Reverse(i32::MIN),
+            ([u8::MAX; 16], i64::MAX, u8::MAX, u8::MAX, "", u64::MAX),
+            usize::MAX,
+        );
         let mut whole = [empty; 8];
         let mut flanks = [[(u32::MAX, empty); 8]; 2];
         let mut order = 0;
@@ -1845,29 +1855,38 @@ impl Pipeline {
                 } else {
                     score
                 };
-                let key = (
-                    Reverse(flank_score),
-                    canonical[order],
-                    index,
-                    c.projected_start,
-                );
-                insert(&mut whole, key);
-                order += 1;
-                if compare_flanks {
-                    let reverse =
-                        usize::from(search.read.arm.orientation == GenomicOrientation::Reverse);
-                    let costs = raw.or_else(|| {
+                let reverse =
+                    usize::from(search.read.arm.orientation == GenomicOrientation::Reverse);
+                let costs = if compare_flanks {
+                    raw.or_else(|| {
                         flank.as_ref()?.score(
                             reference,
                             &mut cursor,
                             c.projected_start,
                             [flanks[reverse][7].0, flanks[1 - reverse][7].0],
                         )
-                    });
-                    if let Some(costs) = costs {
-                        insert(&mut flanks[0], (costs[reverse], key));
-                        insert(&mut flanks[1], (costs[1 - reverse], key));
-                    }
+                    })
+                } else {
+                    None
+                };
+                let ordinal = order;
+                order += 1;
+                if flank_score < whole[7].0 .0
+                    && costs.is_none_or(|f| {
+                        f[reverse] > flanks[0][7].0 && f[1 - reverse] > flanks[1][7].0
+                    })
+                {
+                    continue;
+                }
+                let key = (
+                    Reverse(flank_score),
+                    projection_order(reference, c.projected_start, c.arm),
+                    ordinal,
+                );
+                insert(&mut whole, key);
+                if let Some(costs) = costs {
+                    insert(&mut flanks[0], (costs[reverse], key));
+                    insert(&mut flanks[1], (costs[1 - reverse], key));
                 }
             }
         }
@@ -1919,7 +1938,8 @@ impl Pipeline {
                 if result.hits.len() > witnesses() {
                     result.path_bytes -= result.hits.pop().unwrap().path_bytes();
                     if !q.separated {
-                        result.omitted = result.omitted.max(Some(i32::from(rank)));
+                        result.projection_tail = Some(i32::from(rank));
+                        result.omitted = result.omitted.max(result.projection_tail);
                     }
                     break;
                 }
@@ -1969,11 +1989,11 @@ impl Pipeline {
                 leaders.sort_unstable_by(|a, b| b.cmp(a));
             }
         }
-        let accept = leaders[0].max(0) - MARGIN;
+
         // An independent runner need not form a pair. Until the mate is
         // known it cannot reduce the refinement window.
         let runner = if q.separated { i32::MIN } else { leaders[1] };
-        let display = runner.max(leaders[0].max(0) - STABLE);
+
         let affine_limit = if neutral { 8 } else { 4 };
         let top = count.min(if high { 8 } else { affine_limit });
         let mut finalists = Vec::new();
@@ -1994,7 +2014,7 @@ impl Pipeline {
                         if cost <= side[3].0
                             && cost != u32::MAX
                             && selected_len < selected.len()
-                            && !selected[..selected_len].iter().any(|k| k.1 == key.1)
+                            && !selected[..selected_len].iter().any(|k| k.2 == key.2)
                         {
                             selected[selected_len] = key;
                             selected_len += 1;
@@ -2003,170 +2023,257 @@ impl Pipeline {
                 }
             }
         }
+        // Only these ordinals need the split resolver. Walk a sorted
+        // prefix instead of probing the shortlist for each posting.
+        let mut split_at = [usize::MAX; 16];
+        let mut len = 0;
+        if high {
+            for key in &selected[..selected_len] {
+                if best <= perfect - 16 || key.0 .0 >= best - 24 {
+                    split_at[len] = key.2;
+                    len += 1;
+                }
+            }
+            split_at[..len].sort_unstable();
+        }
         let profiles = [const { std::cell::OnceCell::new() }; 4];
-        // Assess every discovered diagonal before restricting the flank
-        // solver. A gap on either side leaves one entire prefix/suffix.
-        // Two openings can straddle the seed, so cap that loss at 16.
-        let mut plan = Vec::with_capacity(count);
-        let mut ordinal = 0;
-        for (idx, search) in q.arms.iter().enumerate() {
-            let query = prepare(idx);
-            if search.candidates.is_empty() {
+        let mut omitted = None;
+        let mut origins = Vec::new();
+        let mut cache = q.affine.borrow_mut();
+        // A clipped band might drop an entire mate. The consensus
+        // bound already charges its open-mask fee, so subtract that
+        // amount before combining the two lower bounds.
+        let prepaid = match (&q.joint, evidence) {
+            (Some(joint), Some(e)) => joint.clip_fee(e.mapping_mask()),
+            _ => 0,
+        };
+        // On a broken read, the full-length projection may have no
+        // positive score at all. Solve the nominated flanks first. Only
+        // materialized paths may raise the incumbent in the second pass.
+        let early = len != 0 && perfect - leaders[0].max(0) >= STABLE;
+        let mut incumbent = leaders[0].max(0);
+        for first in [true, false] {
+            if first && !early {
                 continue;
             }
-            let spans = super::keys::matched_spans(query);
-            let edits = super::verify::EditProfile::new(query, &spans, neutral);
-            let baseline = if q.joint.is_some() && !neutral {
-                q.profile(ctx, query, &mut [fragment::Column::default(); MAX_BASES])
-                    .baseline
-            } else {
-                0
-            };
-            for c in &search.candidates {
-                let start = c.projected_start;
-                let ev = match search.decision.winner {
-                    Some((x, ev)) if x == start => Some(ev),
-                    _ => match query.verify(reference, start, u32::MAX) {
-                        Outcome::Complete(ev) => Some(ev),
-                        _ => None,
-                    },
+            let accept = incumbent - MARGIN;
+            let display = runner.max(incumbent - STABLE);
+            let threshold = perfect - display.min(accept);
+            // For a separated read, try to cover a second comparable
+            // deficit now. This is only a stopping target for the proof.
+            // close_affine still checks the actual paired price.
+            let target = threshold
+                + prepaid
+                + if q.separated {
+                    threshold.max(STABLE)
+                } else {
+                    0
                 };
-                let order = canonical[ordinal];
-                ordinal += 1;
-                if ev.is_none() {
+            let mut plan = Vec::new();
+            let mut ordinal = 0;
+            let mut splits = split_at[..len].iter().copied().peekable();
+            for (idx, search) in q.arms.iter().enumerate() {
+                let query = prepare(idx);
+                if search.candidates.is_empty() {
+                    continue;
+                }
+                let blocks = (!first).then(|| blocks::Blocks::new(query));
+                let spans = super::keys::matched_spans(query);
+                let edits = super::verify::EditProfile::new(query, &spans, neutral);
+                let baseline = if q.joint.is_some() && !neutral {
+                    q.profile(ctx, query, &mut [fragment::Column::default(); MAX_BASES])
+                        .baseline
+                } else {
+                    0
+                };
+                for c in &search.candidates {
+                    let start = c.projected_start;
+                    let split = splits.next_if_eq(&ordinal).is_some();
+                    ordinal += 1;
+                    if early && first != split {
+                        continue;
+                    }
+                    // Keep every selected flank, even if it cannot
+                    // explain the entire query as a single path.
+                    let block_loss = if split {
+                        0
+                    } else {
+                        (blocks.as_ref().unwrap().loss(reference, start, target) - prepaid).max(0)
+                    };
+                    // An independent loss cannot exclude an overlapping
+                    // pair. Keep the coordinate until the physical product
+                    // has a price, even outside the independent window.
+                    if !split && block_loss >= threshold {
+                        if q.separated {
+                            result.deferred.push(Deferred {
+                                origin: AffineOrigin {
+                                    idx,
+                                    start,
+                                    diagonal: i32::MIN,
+                                    high,
+                                },
+                                upper: perfect - block_loss,
+                            });
+                        }
+                        continue;
+                    }
+                    let ev = match search.decision.winner {
+                        Some((x, ev)) if x == start => Some(ev),
+                        _ => match query.verify(reference, start, u32::MAX) {
+                            Outcome::Complete(ev) => Some(ev),
+                            _ => None,
+                        },
+                    };
+
+                    if ev.is_none() {
+                        let contigs = reference.contigs();
+                        let first = contigs
+                            .partition_point(|c| (c.base_offset + c.base_length) as i64 <= start);
+                        if contigs
+                            .get(first)
+                            .is_none_or(|c| c.base_offset as i64 >= start + n as i64)
+                        {
+                            continue;
+                        }
+                    }
+                    let loss = ev.as_ref().map_or(
+                        super::verify::EditLoss {
+                            one: banded_sw::GAP_OPEN,
+                            clip: residual::CLIP_OPEN + 2,
+                        },
+                        |ev| edits.loss(ev),
+                    );
+                    let score = ev.as_ref().map_or(i32::MIN, |e| perfect - e.cost as i32);
+                    plan.push((
+                        (loss.gap() + baseline).max(block_loss),
+                        Reverse(score),
+                        projection_order(reference, start, query.arm),
+                        idx,
+                        start,
+                        split,
+                        loss.clip,
+                        block_loss,
+                    ));
+                }
+            }
+            plan.sort_unstable();
+
+            for (_, Reverse(diagonal), _, idx, start, split, clip_loss, block_loss) in plan {
+                let query = prepare(idx);
+                let upper = perfect - block_loss;
+                // Seed-specific losses order the work. They do not
+                // certify a shifted traceback that leaves the seed.
+                let required = diagonal != perfect
+                    && (upper > accept || (upper > display && perfect - clip_loss > accept));
+                let origin = AffineOrigin {
+                    idx,
+                    start,
+                    diagonal,
+                    high,
+                };
+                let profile = || profiles[idx].get_or_init(|| banded_sw::Profile::new(query));
+                let cached = cache.iter().find(|(i, x, _)| *i == idx && *x == start);
+                // The verified full diagonal already attains the SW optimum.
+                let hit = if diagonal == perfect {
+                    None
+                } else if let Some((_, _, h)) = cached {
+                    h.clone()
+                } else if required || (upper > display && cache.len() < affine_limit) {
+                    // Local SW reports an inclusive floor. Refunds and joint
+                    // observations lack a fixed correction, so disable it there.
+                    let floor = if neutral || q.joint.is_some() || q.separated || split {
+                        0
+                    } else {
+                        accept.min(display) + 1
+                    };
+                    let h = self
+                        .corridor
+                        .align_above(reference, query, profile(), start, floor);
+                    if cache.len() < affine_limit {
+                        cache.push((idx, start, h.clone()));
+                    }
+                    h
+                } else {
+                    if upper > display {
+                        debug_assert!(cache.len() >= affine_limit);
+                        if q.separated {
+                            result.deferred.push(Deferred { origin, upper });
+                        } else {
+                            omitted = omitted.max(Some(upper));
+                        }
+                    }
+                    None
+                };
+                if required || split {
+                    result.certified = false;
+                }
+                if let Some(h) = &hit {
+                    let before = result.hits.len();
+                    self.offer_affine(q, ctx, origin, profile(), h, &mut result);
+                    if q.separated && result.hits.len() > before {
+                        origins.resize(before, None);
+                        origins.resize(result.hits.len(), Some(origin));
+                        result.compact_traces(reference, &mut origins);
+                    }
+                }
+                if !split {
+                    continue;
+                }
+                let evidence = match query.verify(reference, start, u32::MAX) {
+                    Outcome::Complete(ev) => Some(ev),
+                    _ => None,
+                };
+                if let Some(ev) = evidence {
+                    finalists.push((idx, start, ev, hit));
+                } else {
                     let contigs = reference.contigs();
                     let first = contigs
                         .partition_point(|c| (c.base_offset + c.base_length) as i64 <= start);
-                    if contigs
-                        .get(first)
-                        .is_none_or(|c| c.base_offset as i64 >= start + n as i64)
+                    for c in contigs[first..]
+                        .iter()
+                        .take_while(|c| (c.base_offset as i64) < start + n as i64)
                     {
-                        continue;
-                    }
-                }
-                let loss = ev.as_ref().map_or(
-                    super::verify::EditLoss {
-                        one: banded_sw::GAP_OPEN,
-                        clip: residual::CLIP_OPEN + 2,
-                    },
-                    |ev| edits.loss(ev),
-                );
-                let flank = selected[..selected_len].iter().find(|k| k.1 == order);
-                let split =
-                    high && flank.is_some_and(|key| best <= perfect - 16 || key.0 .0 >= best - 24);
-                let score = ev.as_ref().map_or(i32::MIN, |e| perfect - e.cost as i32);
-                plan.push((
-                    loss.gap() + baseline,
-                    Reverse(score),
-                    order,
-                    idx,
-                    start,
-                    split,
-                    loss.clip,
-                ));
-            }
-        }
-        plan.sort_unstable();
-        let mut cache = q.affine.borrow_mut();
-        let mut omitted = None;
-        let mut origins = Vec::new();
-        for (loss, Reverse(diagonal), _, idx, start, split, clip_loss) in plan {
-            let query = prepare(idx);
-            let upper = perfect - loss;
-            let required = diagonal != perfect && (upper > accept || perfect - clip_loss > accept);
-            let origin = AffineOrigin {
-                idx,
-                start,
-                diagonal,
-                high,
-            };
-            let profile = || profiles[idx].get_or_init(|| banded_sw::Profile::new(query));
-            let cached = cache.iter().find(|(i, x, _)| *i == idx && *x == start);
-            // The verified full diagonal already attains the SW optimum.
-            let hit = if diagonal == perfect {
-                None
-            } else if let Some((_, _, h)) = cached {
-                h.clone()
-            } else if required || (upper > display && cache.len() < affine_limit) {
-                // Local SW reports an inclusive floor. Refunds and joint
-                // observations lack a fixed correction, so disable it there.
-                let floor = if neutral || q.joint.is_some() || q.separated || split {
-                    0
-                } else {
-                    accept.min(display) + 1
-                };
-                let h = self
-                    .corridor
-                    .align_above(reference, query, profile(), start, floor);
-                if cache.len() < affine_limit {
-                    cache.push((idx, start, h.clone()));
-                }
-                h
-            } else {
-                if upper > display {
-                    debug_assert!(cache.len() >= affine_limit);
-                    if q.separated {
-                        result.deferred.push(Deferred { origin, upper });
-                    } else {
-                        omitted = omitted.max(Some(upper));
-                    }
-                }
-                None
-            };
-            if required || split {
-                result.certified = false;
-            }
-            if let Some(h) = &hit {
-                let before = result.hits.len();
-                self.offer_affine(q, ctx, origin, profile(), h, &mut result);
-                if q.separated && result.hits.len() > before {
-                    origins.resize(before, None);
-                    origins.resize(result.hits.len(), Some(origin));
-                    result.compact_traces(reference, &mut origins);
-                }
-            }
-            if !split {
-                continue;
-            }
-            let evidence = match query.verify(reference, start, u32::MAX) {
-                Outcome::Complete(ev) => Some(ev),
-                _ => None,
-            };
-            if let Some(ev) = evidence {
-                finalists.push((idx, start, ev, hit));
-            } else {
-                let contigs = reference.contigs();
-                let first =
-                    contigs.partition_point(|c| (c.base_offset + c.base_length) as i64 <= start);
-                for c in contigs[first..]
-                    .iter()
-                    .take_while(|c| (c.base_offset as i64) < start + n as i64)
-                {
-                    let span = c.base_offset..c.base_offset + c.base_length;
-                    let overlap =
-                        (span.end as i64).min(start + n as i64) - (span.start as i64).max(start);
-                    if overlap >= 12 {
-                        if finalists.len() >= mate_limit() {
-                            result.blocked = true;
-                            break;
+                        let span = c.base_offset..c.base_offset + c.base_length;
+                        let overlap = (span.end as i64).min(start + n as i64)
+                            - (span.start as i64).max(start);
+                        if overlap >= 12 {
+                            if finalists.len() >= mate_limit() {
+                                result.blocked = true;
+                                break;
+                            }
+                            finalists.push((
+                                idx,
+                                start,
+                                query.partial(reference, start, span),
+                                None,
+                            ));
                         }
-                        finalists.push((idx, start, query.partial(reference, start, span), None));
                     }
                 }
             }
-        }
-        let diags: Vec<_> = finalists
-            .iter()
-            .map(|(idx, start, ev, hit)| Diagonal {
-                query: prepare(*idx),
-                projected_start: *start,
-                evidence: *ev,
-                local: false,
-                aligned: hit.as_ref(),
-            })
-            .collect();
-        if !diags.is_empty() {
-            Self::resolve_into(q, ctx, &diags, false, &mut result);
+            let diags: Vec<_> = finalists
+                .iter()
+                .map(|(idx, start, ev, hit)| Diagonal {
+                    query: prepare(*idx),
+                    projected_start: *start,
+                    evidence: *ev,
+                    local: false,
+                    aligned: hit.as_ref(),
+                })
+                .collect();
+            if !diags.is_empty() {
+                Self::resolve_into(q, ctx, &diags, false, &mut result);
+            }
+            if first {
+                for h in &result.hits {
+                    let score = match (&q.joint, evidence) {
+                        (Some(j), Some(e)) => perfect - (j.perfect() - j.score(ctx, e, h)),
+                        _ => physical(h),
+                    };
+                    incumbent = incumbent.max(score);
+                }
+                finalists.clear();
+            }
         }
         result.omitted = result.omitted.max(omitted);
         if q.separated {
@@ -2599,7 +2706,7 @@ impl Pipeline {
         evidence: FragmentEvidenceView<'_, '_>,
     ) -> SearchResult<Choices> {
         q.extend_alone(ctx)?;
-        let mut choices = self.place(q, ctx, events)?;
+        let mut choices = self.place_with_evidence(q, ctx, events, Some(evidence))?;
         let Some(joint) = &q.joint else {
             return Ok(choices);
         };
@@ -2627,7 +2734,7 @@ impl Pipeline {
                 Refinement::Unchanged => {}
                 Refinement::BoundsChanged => choices.refresh_from(q, representative),
                 Refinement::AddedCandidates => {
-                    let mut fresh = self.place(q, ctx, events)?;
+                    let mut fresh = self.place_with_evidence(q, ctx, events, Some(evidence))?;
                     fresh.score_consensus(q, ctx, evidence);
                     choices.augment(fresh, q, ctx.reference);
                 }
@@ -4275,6 +4382,15 @@ mod tests {
 
     #[test]
     fn a_shared_deletion_competes_with_a_low_quality_substitution() {
+        check_deletion_competition(false);
+    }
+
+    #[test]
+    fn reversing_w_and_d_preserves_both_single_and_shared_deletion_rivals() {
+        check_deletion_competition(true);
+    }
+
+    fn check_deletion_competition(reversed: bool) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("idx");
         let fasta = dir.path().join("ref.fa");
@@ -4287,22 +4403,10 @@ mod tests {
             .copied()
             .map(crate::output::complement_base)
             .collect();
-        std::fs::write(
-            &fasta,
-            [
-                b">W\n".as_slice(),
-                &l,
-                b"G",
-                &r,
-                b"\n>D\n",
-                &l,
-                b"GT",
-                &r,
-                b"\n",
-            ]
-            .concat(),
-        )
-        .unwrap();
+        let w = [b">W\n".as_slice(), &l, b"G", &r, b"\n"].concat();
+        let d = [b">D\n".as_slice(), &l, b"GT", &r, b"\n"].concat();
+        let contigs = if reversed { [d, w] } else { [w, d] };
+        std::fs::write(&fasta, contigs.concat()).unwrap();
         crate::reference::prepare_reference(&fasta, &root).unwrap();
         let reference = CanonicalReference::open(&root).unwrap();
         let indexes = [SearchSpace::C2t, SearchSpace::G2a]
@@ -4355,6 +4459,7 @@ mod tests {
                 .solve(&mut job, ctx, 500, &mut events, None)
                 .unwrap();
             let scores = [0, 1].map(|id| {
+                let id = if reversed { 1 - id } else { id };
                 result
                     .hits
                     .iter()

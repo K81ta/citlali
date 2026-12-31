@@ -86,6 +86,16 @@ impl Pipeline {
     ) -> Option<[Option<i32>; 2]> {
         let mut bounds = [None; 2];
         let mut changed = false;
+        // The shared product cannot recover more than the entire
+        // other read. Apply this test to both lists before constructing
+        // the nearby-mate index. Without a pair price, keep both lists.
+        if pricing.is_some() {
+            let floor = self.pairs[0].0 .0 - STABLE;
+            for (i, c) in found.iter_mut().enumerate() {
+                let mate = job.parts[1 - i].perfect();
+                c.deferred.retain(|d| d.upper + mate > floor);
+            }
+        }
         for i in 0..2 {
             let [a, b] = &mut *found;
             let (own, mate) = if i == 0 { (a, b) } else { (b, a) };
@@ -198,7 +208,19 @@ impl Pipeline {
                         self.corridor
                             .align_above(ctx.reference, read, profile, d.origin.start, 0);
                     if let Some(h) = &hit {
-                        self.offer_affine(q, ctx, d.origin, profile, h, &mut batch);
+                        // A band rejected before scalar verification
+                        // carries no full diagonal score. Recover it only
+                        // if a same-start clip must compete with that path.
+                        let mut origin = d.origin;
+                        if ctx.mode != AnalysisMode::Meth
+                            && origin.diagonal == i32::MIN
+                            && origin.same_diagonal(h)
+                            && let Outcome::Complete(ev) =
+                                read.verify(ctx.reference, origin.start, u32::MAX)
+                        {
+                            origin.diagonal = q.perfect() - ev.cost as i32;
+                        }
+                        self.offer_affine(q, ctx, origin, profile, h, &mut batch);
                         admit(own, &mut batch);
                     }
                     q.affine
@@ -279,6 +301,26 @@ mod tests {
         };
         assert_eq!(phred(loss.gap()), 53);
         assert_eq!(phred(banded_sw::GAP_OPEN + 2), 33);
+    }
+
+    #[test]
+    fn a_looser_band_bound_cannot_hide_a_tied_projection_tail() {
+        let batch = reads(&TEMPLATE[..100], &TEMPLATE[60..], &[]);
+        let raw = batch.fragment(0).unwrap();
+        let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+        let job = Job::new(raw, interpreter.interpret_meth(raw));
+        let q = &job.parts[0];
+        let best = q.perfect();
+        let mut choices = Choices {
+            projection_tail: Some(best - 8),
+            ..Choices::default()
+        };
+        for deficit in [8, 7, 6, 4] {
+            choices.omitted = Some(best - deficit);
+            choices.refresh_from(q, [Some(best), Some(best - 8)]);
+            assert!(choices.one_edit);
+            assert_eq!(choices.unseen, Some(best - deficit.min(MARGIN - 1)));
+        }
     }
 
     #[test]
@@ -395,8 +437,14 @@ mod tests {
         let mut fasta = seq.to_vec();
         for i in 0..6 {
             fasta.extend_from_slice(format!("\n>far{i}\n").as_bytes());
-            fasta.extend_from_slice(&seq[..35]);
-            fasta.extend_from_slice(&[b'A'; 65]);
+            // A remote random suffix is now provably irrelevant.
+            // Keep enough near copies to exercise display exhaustion.
+            let mut copy = seq[..seq.len().min(100)].to_vec();
+            copy.resize(100, b'A');
+            for j in [43, 54, 63] {
+                copy[j] = crate::output::complement_base(copy[j]);
+            }
+            fasta.extend(copy);
         }
         fasta
     }

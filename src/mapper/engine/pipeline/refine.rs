@@ -26,10 +26,12 @@ impl Choices {
         }
         self.one_edit = false;
         if let (Some(best), Some(bound)) = (best, self.unseen.as_mut()) {
-            if (runner == Some(*bound) && best - *bound <= 8)
-                || q.arms
-                    .iter()
-                    .any(|s| s.decision.capped && s.decision.exhausted_cost <= 8)
+            if runner.is_some_and(|score| {
+                (score == *bound || Some(score) == self.projection_tail) && best - score <= 8
+            }) || q
+                .arms
+                .iter()
+                .any(|s| s.decision.capped && s.decision.exhausted_cost <= 8)
             {
                 self.one_edit = true;
                 *bound = (*bound).max(best - MARGIN + 1);
