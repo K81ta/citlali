@@ -830,6 +830,50 @@ fn a_distinguishing_snp_in_a_repeat_can_win_despite_the_search_budget() {
     }
 }
 
+#[test]
+fn copies_with_two_differences_remain_rivals_beyond_the_posting_budget() {
+    use citlali::{
+        fragment_record::artifact::ArtifactReader, reference::CanonicalReference,
+        runtime::memory::Capacity,
+    };
+
+    // Both differences can fall inside the rarest disjoint keys. The
+    // copies are then found only through a third region of the read.
+    for sites in [[14, 72], [20, 66], [27, 80], [35, 62]] {
+        let mut repeat = with_cpgs(98312351, 100, &[50]);
+        let mut target = repeat.clone();
+        for i in sites {
+            repeat[i] = b'G';
+            target[i] = b'A';
+        }
+        let names: Vec<_> = (0..300).map(|i| format!("repeat{i}")).collect();
+        let mut contigs: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), repeat.as_slice()))
+            .collect();
+        contigs.push(("T", &target));
+        for methylated in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            run_single(root, &contigs, &convert(&target, methylated));
+            let reference = CanonicalReference::open(&root.join("ref")).unwrap();
+            let memory = Capacity::new(16 << 20).unwrap();
+            let mut reader = ArtifactReader::open(
+                &root.join("out/mapping.citlali-fragments"),
+                &reference,
+                &memory,
+            )
+            .unwrap();
+            let record = reader.next_record().unwrap().unwrap();
+            assert_eq!(record.sources.len(), 1);
+            // Two high-quality substitutions, not an unrivaled placement.
+            assert_eq!(record.mapq, 34, "sites {sites:?}, methylated {methylated}");
+            let (m, u) = if methylated { (1, 0) } else { (0, 1) };
+            assert_eq!(read_coverage(root), [("T".into(), 50, m, u)]);
+        }
+    }
+}
+
 fn rescued_r2(
     read: &[u8],
     copies: &[&[u8]],

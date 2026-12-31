@@ -21,14 +21,16 @@ pub(super) fn samples() -> usize {
 
 // Keep exact projections independent of either near-match class.
 // Per conversion there are two arms and at most four views (both
-// separate ends, the overlap and its alternate), each with two halves.
+// separate ends, the overlap and its alternate), each scanning at most
+// two disjoint keys.
 const CLASSES: usize = 3;
+const SCANS: usize = 2;
 const COPIES: usize = 8;
 pub(super) fn whole_limit(mode: AnalysisMode) -> usize {
     if mode == AnalysisMode::Dna {
         0
     } else {
-        2 * 4 * 2 * CLASSES * COPIES
+        2 * 4 * SCANS * CLASSES * COPIES
     }
 }
 
@@ -41,6 +43,21 @@ pub(super) struct Seed {
     loaded: bool,
     views: [bool; 2],
     end: usize,
+}
+
+/// The number of pairwise disjoint read intervals, up to a limit. Taking
+/// the earliest end first gives the largest such set. One changed base can
+/// affect only one of its members.
+fn disjoint<'s>(seeds: impl Iterator<Item = &'s Seed> + Clone, limit: usize) -> usize {
+    let mut start = 0;
+    (0..limit)
+        .take_while(|_| {
+            let rest = seeds.clone().filter(|s| s.run.read_offset >= start);
+            let end = rest.map(|s| s.end).min();
+            start = end.unwrap_or(start);
+            end.is_some()
+        })
+        .count()
 }
 
 /// A necessary condition for a whole-span hit. Inspect one packed word
@@ -653,13 +670,18 @@ impl Job<'_> {
         }
     }
 
-    // Use the least frequent nonempty key in each half of each view.
-    // A fully loaded run already offers every projection to selection.
+    // Reading a full span costs far more than reading a posting. Scan the
+    // least frequent keys only until two disjoint regions of the read were
+    // searched. Fully loaded runs count, as they already offer every
+    // projection to selection. So does a key without any posting. It often
+    // marks a changed region, but does not prove a difference from every
+    // copy. This only limits the work and is not a completeness guarantee.
     // Tiled long reads do not have a single prepared span.
     fn whole_span(
         &self,
         ctx: MapperRunContext<'_>,
         seeds: &[Seed],
+        absent: &[Seed],
         votes: &mut Vec<Anchor>,
     ) -> SearchResult<usize> {
         let mut probes = 0;
@@ -671,18 +693,29 @@ impl Job<'_> {
                     .iter()
                     .filter(|r| r.arm.original_conversion() == conversion)
                 {
-                    let mut halves: [Option<&Seed>; 2] = [None; 2];
-                    for s in seeds
-                        .iter()
-                        .filter(|s| s.part == part && s.arm == read.arm && s.views[view])
-                    {
-                        let slot = &mut halves[s.half(read.bases().len())];
-                        if slot.is_none_or(|old| s.run.range.len() < old.run.range.len()) {
-                            *slot = Some(s);
+                    let own = |s: &&Seed| s.part == part && s.arm == read.arm && s.views[view];
+                    let absent = absent.iter().filter(own);
+                    let (loaded, open) = (
+                        seeds.iter().filter(own).filter(|s| s.loaded),
+                        seeds.iter().filter(own).filter(|s| !s.loaded),
+                    );
+                    let mut first = None;
+                    for seed in open {
+                        let known = loaded.clone().chain(first);
+                        let second = known.clone().next().is_some();
+                        if second {
+                            if disjoint(known.clone().chain(absent.clone()), SCANS) == SCANS {
+                                break;
+                            }
+                            if disjoint(known.chain([seed]), SCANS) < SCANS {
+                                continue;
+                            }
                         }
-                    }
-                    for seed in halves.into_iter().flatten().filter(|s| !s.loaded) {
                         probes += seed.extend(ctx, read, votes)?;
+                        if second {
+                            break;
+                        }
+                        first = Some(seed);
                     }
                 }
             }
@@ -691,28 +724,31 @@ impl Job<'_> {
         Ok(probes)
     }
 
-    // Process keys in frequency/quality order. As long as their read
-    // intervals intersect, a single base change can affect all of them.
-    // Keep this prefix through the first disjoint pair in each view,
-    // plus all lists that fit an equal share of the nomination budget.
-    // These are discovery heuristics, not a completeness guarantee.
+    // A changed base can turn a key into a rare one of another locus, so
+    // frequency alone may prefer only misplaced keys. Keep the keys of each
+    // view in frequency/quality order until as many are pairwise disjoint as
+    // there are error classes. A copy in any of these classes then retains
+    // one of them. If no such set exists, keep every key. The posting budget
+    // still limits what we read, so this is not a completeness guarantee.
     fn select_keys<'s>(&self, seeds: &'s mut [Seed]) -> &'s mut [Seed] {
         if seeds.iter().map(|s| s.run.range.len()).sum::<usize>() <= capacity() {
             return seeds;
         }
-        let cheap = capacity() / seeds.len();
-        let mut shared = [[[(0, usize::MAX); 2]; 3]; 2];
+        let mut covered = [[[false; 2]; 3]; 2];
         let mut kept = 0;
         for i in 0..seeds.len() {
             let seed = &seeds[i];
-            let mut keep =
-                seed.run.range.len() <= cheap || self.parts[seed.part].raw.len() > MAX_BASES;
-            let ranges = &mut shared[seed.arm.orientation as usize][seed.part];
-            for ((start, end), present) in ranges.iter_mut().zip(seed.views) {
-                if present && *start < *end {
-                    *start = (*start).max(seed.run.read_offset);
-                    *end = (*end).min(seed.end);
-                    keep = true;
+            let mut keep = self.parts[seed.part].raw.len() > MAX_BASES;
+            let views = &mut covered[seed.arm.orientation as usize][seed.part];
+            for (v, done) in views.iter_mut().enumerate() {
+                if seed.views[v] && !*done {
+                    let own = seeds[..kept].iter().filter(|s| {
+                        s.arm.orientation == seed.arm.orientation
+                            && s.part == seed.part
+                            && s.views[v]
+                    });
+                    *done = disjoint(own, CLASSES) == CLASSES;
+                    keep |= !*done;
                 }
             }
             if keep {
@@ -732,11 +768,11 @@ impl Job<'_> {
         let mut seeds = std::mem::take(&mut self.seeds);
         #[cfg(feature = "diagnostics")]
         let words = seeds.len();
-        seeds.retain(|s| !s.run.range.is_empty());
         // In shared sequence both representations often select the same
         // key. Retain its most reliable occurrence once.
         seeds.sort_unstable_by_key(|s| {
             (
+                s.run.range.is_empty(),
                 s.arm.orientation as u8,
                 s.arm.chemistry as u8,
                 s.part,
@@ -756,6 +792,8 @@ impl Job<'_> {
             }
             same
         });
+        let present = seeds.partition_point(|s| !s.run.range.is_empty());
+        let (seeds, absent) = seeds.split_at_mut(present);
         seeds.sort_unstable_by_key(|s| {
             (
                 s.arm.original_conversion() as u8,
@@ -804,7 +842,7 @@ impl Job<'_> {
             // run that fit in full also needs no separate verification.
             nominated += votes.len();
             if repetitive_runs && ctx.mode != AnalysisMode::Dna {
-                _probes += self.whole_span(ctx, group, &mut votes)?;
+                _probes += self.whole_span(ctx, group, absent, &mut votes)?;
             }
             self.select(ctx, gap, events, votes);
         }
@@ -973,9 +1011,10 @@ mod tests {
         };
         let primary = [true, false];
         let many = capacity() + 1;
-        // The first four keys all depend on position 10. Only key 5
-        // gives independent evidence for this view. Key 8 is redundant,
-        // but the alternate view still needs key 9.
+        let alternate = [false, true];
+        // Position 10 affects each of the first four keys, and position 60
+        // the next one. Only key 10 leaves the primary view with evidence
+        // after any two changes. The alternate view then still needs key 12.
         let mut seeds = [
             key(0, 0, 0, 1, primary, false),
             key(1, 0, 1, 2, primary, false),
@@ -986,12 +1025,18 @@ mod tests {
             key(6, 0, 5, many + 1, primary, true),
             key(7, 1, 1, many + 1, primary, false),
             key(8, 0, 7, many + 1, primary, false),
-            key(9, 0, 49, many + 1, [false, true], false),
+            key(9, 0, 49, many + 1, alternate, false),
+            key(10, 0, 25, many + 1, primary, false),
+            key(11, 0, 28, 1, primary, false),
+            key(12, 0, 28, many + 1, [true, true], false),
+            key(13, 0, 27, 1, [true, true], false),
+            key(14, 1, 2, many + 1, primary, false),
         ];
         let kept = job.select_keys(&mut seeds);
+        // The second part has no three disjoint keys, so it keeps them all.
         assert_eq!(
             kept.iter().map(|s| s.key).collect::<Vec<_>>(),
-            [0, 1, 2, 3, 4, 5, 6, 7, 9]
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14]
         );
     }
 

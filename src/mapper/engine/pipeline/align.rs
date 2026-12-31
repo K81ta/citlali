@@ -429,8 +429,10 @@ impl Pipeline {
             let m = a.part;
             let q = &job.parts[m];
             finalists[m].push(t.diagonal(job, ctx, a));
-            // Keep clips and splits for near matches. At two gap opens
-            // an indel can tie a substitution path, so include the boundary.
+            // Keep clips and splits for near matches. Skipping affine
+            // alignment below two gap opens is a speed heuristic: even a
+            // single gap can improve some of these paths. Include ties at
+            // the cutoff in the affine search.
             if directional(ctx.mode) && t.score > q.perfect() - 2 * banded_sw::GAP_OPEN {
                 continue;
             }
