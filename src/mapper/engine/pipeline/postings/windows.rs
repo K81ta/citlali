@@ -561,9 +561,28 @@ mod tests {
         assert_eq!(s.candidates.len(), first);
         assert!(s.candidates.iter().all(|c| c.state == State::Pending));
         let rest = s.runs.iter().map(|(_, r)| r.len()).sum::<usize>();
+        // An intersection sampled a prefix. Even if a single remaining
+        // run cannot certify the whole margin, spend its exact cost to
+        // check for a stronger independent copy beyond that prefix.
+        let next = s.runs[0].1.len();
+        assert!(next < rest);
+        s.decision.intersected = true;
         q.coordinated = true;
         let mut quota = rest;
-        let mut budget = rest;
+        let mut budget = next;
+        q.refine(
+            ctx,
+            [q.perfect(); 2],
+            q.perfect(),
+            false,
+            &mut budget,
+            &mut quota,
+        )
+        .unwrap();
+        assert_eq!(budget, 0);
+        assert_eq!(q.arms[0].continued, first + next);
+        assert!(q.arms[0].decision.capped);
+        budget = rest - next;
         q.refine(
             ctx,
             [q.perfect(); 2],

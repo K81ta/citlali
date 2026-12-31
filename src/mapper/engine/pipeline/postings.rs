@@ -575,6 +575,13 @@ impl Query {
                     joint || ctx.mode == AnalysisMode::Meth,
                 );
             }
+            // An unanchored prefix intersection may have missed a better
+            // independent copy. A complete affordable run can expose it
+            // even when one key alone cannot certify the entire margin.
+            if plan.selected == 0 && self.coordinated && a.decision.intersected && required > MARGIN
+            {
+                plan = RepeatPlan::affordable(&a.runs, *budget);
+            }
             if plan.selected == 0 {
                 continue;
             }
