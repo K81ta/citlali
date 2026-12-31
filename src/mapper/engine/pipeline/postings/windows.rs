@@ -15,6 +15,11 @@ struct Reservation {
     longest: usize,
 }
 
+// Bound the shared prefix independently of input size or diagnostic
+// settings. A larger batch or budget uses the per-query table below.
+const SHARED_ROWS: usize = 256;
+const SHARED_BUDGET: usize = 1536;
+
 impl Reservation {
     fn new(budget: usize, longest: usize) -> Self {
         Self {
@@ -24,29 +29,70 @@ impl Reservation {
         }
     }
     fn reserve(&mut self, a: usize, m: usize) -> usize {
+        // Each threshold depends only on the tree size. Neither truncating
+        // larger thresholds nor omitting costs above the first excess can
+        // change a usable entry. Share that prefix across ordinary batches.
+        fn shared(a: usize) -> &'static [usize] {
+            use std::sync::OnceLock;
+            // Store the prefix inline so the first worker to build a
+            // row retains no heap allocation after its batch is dropped.
+            type Row = [usize; SHARED_BUDGET + 2];
+            static TABLE: [OnceLock<Row>; SHARED_ROWS] = [const { OnceLock::new() }; SHARED_ROWS];
+            if a == 0 {
+                return &[0];
+            }
+            let row = TABLE[a].get_or_init(|| {
+                let values = thresholds(
+                    shared(a / 2),
+                    shared((a - 1) / 2),
+                    SHARED_BUDGET,
+                    usize::MAX - 1,
+                );
+                let mut row = [usize::MAX; SHARED_BUDGET + 2];
+                row[..values.len()].copy_from_slice(&values);
+                row
+            });
+            &row[..row.partition_point(|&x| x != usize::MAX)]
+        }
+        if self.budget <= SHARED_BUDGET && a < SHARED_ROWS && m < usize::MAX {
+            return shared(a).partition_point(|&x| x <= m) - 1;
+        }
+        self.local(a).partition_point(|&x| x <= m) - 1
+    }
+
+    fn local(&mut self, a: usize) -> &[usize] {
         if !self.rows.contains_key(&a) {
             let (left, right) = (a / 2, (a - 1) / 2);
-            self.reserve(left, m);
-            self.reserve(right, m);
-            let (l, r) = (&self.rows[&left], &self.rows[&right]);
-            let mut children = vec![usize::MAX; (l.len() + r.len() - 1).min(self.budget + 2)];
-            for (i, &x) in l.iter().take(children.len()).enumerate() {
-                for (v, &y) in children[i..].iter_mut().zip(r) {
-                    *v = (*v).min(x.saturating_add(y));
-                }
-            }
-            children.retain(|&n| n <= self.longest);
-            children.extend(
-                (0..usize::BITS)
-                    .map(|shift| 1usize << shift)
-                    .take_while(|&n| n <= self.longest),
+            self.local(left);
+            self.local(right);
+            let row = thresholds(
+                &self.rows[&left],
+                &self.rows[&right],
+                self.budget,
+                self.longest,
             );
-            children.sort_unstable();
-            children.truncate(self.budget + 2);
-            self.rows.insert(a, children);
+            self.rows.insert(a, row);
         }
-        self.rows[&a].partition_point(|&x| x <= m) - 1
+        &self.rows[&a]
     }
+}
+
+fn thresholds(l: &[usize], r: &[usize], budget: usize, longest: usize) -> Vec<usize> {
+    let mut children = vec![usize::MAX; (l.len() + r.len() - 1).min(budget + 2)];
+    for (i, &x) in l.iter().take(children.len()).enumerate() {
+        for (v, &y) in children[i..].iter_mut().zip(r) {
+            *v = (*v).min(x.saturating_add(y));
+        }
+    }
+    children.retain(|&n| n <= longest);
+    children.extend(
+        (0..usize::BITS)
+            .map(|shift| 1usize << shift)
+            .take_while(|&n| n <= longest),
+    );
+    children.sort_unstable();
+    children.truncate(budget + 2);
+    children
 }
 
 #[derive(Clone, Copy)]
@@ -159,7 +205,19 @@ fn batch_size(runs: &[Run], budget: usize, count: usize) -> (usize, usize) {
         return (0, 0);
     }
     let mut table = Reservation::new(budget, runs.iter().map(|(_, r)| r.len()).max().unwrap());
-    let mut cost = |a| {
+    let mut cost = |a: usize| {
+        // Assign floor(m/a) postings to each of the a nodes. Every
+        // subtree then has at least that many, so even this one legal
+        // split can rule out a batch before constructing a large row.
+        if a >= SHARED_ROWS
+            && runs
+                .iter()
+                .map(|(_, r)| a * (1 + (usize::BITS - (r.len() / a).leading_zeros()) as usize))
+                .sum::<usize>()
+                > budget
+        {
+            return budget + 1;
+        }
         runs.iter()
             .map(|(_, r)| table.reserve(a, r.len()) + a)
             .sum::<usize>()
@@ -422,6 +480,32 @@ mod tests {
         }
         assert_eq!([2103, 2135].map(|m| table.reserve(56, m)), [456, 457]);
         assert_eq!([2103, 2135].map(|m| table.reserve(285, m)), [1678, 1682]);
+    }
+
+    #[test]
+    fn shared_reservations_and_large_batch_rejection_match_local_rows() {
+        let mut local = Reservation::new(SHARED_BUDGET, 32768);
+        for a in [0, 1, 2, 17, 56, 97, SHARED_ROWS - 1, SHARED_ROWS] {
+            for m in [0, 1, 2, 31, 32, 33, 2103, 2135, 32768] {
+                let expected = local.local(a).partition_point(|&x| x <= m) - 1;
+                assert_eq!(local.reserve(a, m), expected);
+            }
+        }
+        for m in [1, 512, 32768] {
+            let runs = [(0, 0..m)];
+            let mut lo = 0;
+            let mut hi = 601;
+            let mut cost = |a| local.local(a).partition_point(|&x| x <= m) - 1 + a;
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2;
+                if cost(mid) <= SHARED_BUDGET {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            assert_eq!(batch_size(&runs, SHARED_BUDGET, 600), (lo, cost(lo)));
+        }
     }
 
     #[test]

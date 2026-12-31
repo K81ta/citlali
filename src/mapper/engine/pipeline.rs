@@ -1672,15 +1672,14 @@ impl Pipeline {
         let count: usize = q.arms.iter().map(|s| s.candidates.len()).sum();
         // Whole and flank ties use physical order, including for the
         // affine display allowance. Keep the input only as an index.
-        let mut order_keys: Vec<_> = q
-            .arms
-            .iter()
-            .flat_map(|a| a.candidates.iter().map(|c| (c.projected_start, c.arm)))
-            .enumerate()
-            .collect();
-        order_keys.sort_by_cached_key(|&(_, (start, arm))| projection_order(reference, start, arm));
+        let mut order_keys = Vec::with_capacity(count);
+        for c in q.arms.iter().flat_map(|a| &a.candidates) {
+            let key = projection_order(reference, c.projected_start, c.arm);
+            order_keys.push((key, order_keys.len()));
+        }
+        order_keys.sort_unstable();
         let mut canonical = vec![0; count];
-        for (rank, (index, _)) in order_keys.into_iter().enumerate() {
+        for (rank, (_, index)) in order_keys.into_iter().enumerate() {
             canonical[index] = rank;
         }
         // Only the best eight of each can enter the affine shortlist.
@@ -1888,7 +1887,7 @@ impl Pipeline {
                     p.rank = i16::try_from(q.perfect() - loss).expect("short-read physical score");
                 }
             }
-            projections.sort_unstable_by_key(|p| {
+            projections.sort_by_cached_key(|p| {
                 (
                     Reverse((p.rank, p.score)),
                     projection_order(reference, p.start, p.arm),
@@ -2009,7 +2008,6 @@ impl Pipeline {
         // solver. A gap on either side leaves one entire prefix/suffix.
         // Two openings can straddle the seed, so cap that loss at 16.
         let mut plan = Vec::with_capacity(count);
-        let mut prefix = [0; MAX_BASES + 1];
         let mut ordinal = 0;
         for (idx, search) in q.arms.iter().enumerate() {
             let query = prepare(idx);
@@ -2017,6 +2015,7 @@ impl Pipeline {
                 continue;
             }
             let spans = super::keys::matched_spans(query);
+            let edits = super::verify::EditProfile::new(query, &spans, neutral);
             let baseline = if q.joint.is_some() && !neutral {
                 q.profile(ctx, query, &mut [fragment::Column::default(); MAX_BASES])
                     .baseline
@@ -2050,7 +2049,7 @@ impl Pipeline {
                         one: banded_sw::GAP_OPEN,
                         clip: residual::CLIP_OPEN + 2,
                     },
-                    |ev| ev.edit_loss(query, &spans, neutral, &mut prefix),
+                    |ev| edits.loss(ev),
                 );
                 let flank = selected[..selected_len].iter().find(|k| k.1 == order);
                 let split =

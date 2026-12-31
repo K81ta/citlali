@@ -389,21 +389,12 @@ impl<'a> Band<'a> {
         use std::arch::x86_64::*;
         let zero = _mm256_setzero_si256();
         let splat = _mm256_set1_epi16;
-        let mut h = [0i16; WIDTH];
-        let mut up = [0i16; WIDTH];
-        let load = |v: &[i16]| {
-            // SAFETY: exactly 16 scores, with no alignment requirement.
-            unsafe { _mm256_loadu_si256(v.first_chunk::<16>().unwrap().as_ptr().cast()) }
-        };
-        let store = |v: &mut [i16], scores| {
-            // SAFETY: exactly 16 writable scores.
-            unsafe {
-                _mm256_storeu_si256(
-                    v.first_chunk_mut::<16>().unwrap().as_mut_ptr().cast(),
-                    scores,
-                )
-            }
-        };
+        // Shift the previous row in registers. Loading at d+1 from
+        // recently stored blocks would straddle two separate stores.
+        let mut h = [zero; 3];
+        let mut up = [zero; 3];
+        let mut edge = 0;
+        let shift = |a, b| _mm256_alignr_epi8::<2>(_mm256_permute2x128_si256::<0x21>(a, b), a);
         let sub = _mm256_subs_epu16;
         let max = _mm256_max_epi16;
         let gt = _mm256_cmpgt_epi16;
@@ -411,18 +402,20 @@ impl<'a> Band<'a> {
         for (i, row) in trace.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
             let q = i16::from(self.profile.q[W + i]);
             let cost = i16::from(self.profile.costs[W + i]);
-            let mut carry = 0;
-            for d in [0, 16] {
+            h[2] = splat(edge);
+            let mut carry = zero;
+            for block in 0..2 {
+                let d = block * 16;
                 let bytes = &reference[i + d..i + d + 16];
                 // SAFETY: the checked slice spans the entire unaligned load.
                 let r = _mm256_cvtepu8_epi16(unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) });
                 let valid = gt(r, zero);
                 let penalty = _mm256_andnot_si256(_mm256_cmpeq_epi16(r, splat(q)), splat(cost));
-                let diag = sub(_mm256_add_epi16(load(&h[d..]), splat(MATCH)), penalty);
-                let u = sub(load(&h[d + 1..]), splat(OPEN));
-                let ue = sub(load(&up[d + 1..]), splat(EXTEND));
+                let diag = sub(_mm256_add_epi16(h[block], splat(MATCH)), penalty);
+                let u = sub(shift(h[block], h[block + 1]), splat(OPEN));
+                let ue = sub(shift(up[block], up[block + 1]), splat(EXTEND));
                 let vertical = _mm256_and_si256(valid, max(u, ue));
-                store(&mut up[d..], vertical);
+                up[block] = vertical;
                 let base = _mm256_and_si256(valid, max(diag, vertical));
 
                 // Gap open scores feed the following lane. Propagate the best
@@ -432,11 +425,7 @@ impl<'a> Band<'a> {
                     opened,
                     _mm256_permute2x128_si256::<0x08>(opened, opened),
                 );
-                let shifted = _mm256_insert_epi16::<0>(
-                    shifted,
-                    if d == 0 { 0 } else { (h[d - 1] - OPEN).max(0) },
-                );
-                let mut left = _mm256_insert_epi16::<0>(shifted, carry);
+                let mut left = shifted;
                 left = max(left, sub(_mm256_slli_si256::<2>(left), splat(EXTEND)));
                 left = max(left, sub(_mm256_slli_si256::<4>(left), splat(2 * EXTEND)));
                 left = max(left, sub(_mm256_slli_si256::<8>(left), splat(4 * EXTEND)));
@@ -462,10 +451,25 @@ impl<'a> Band<'a> {
                     8 * EXTEND,
                 );
                 left = max(left, sub(bridge, decay));
-                let next = max(opened, sub(left, splat(EXTEND)));
-                carry = _mm256_extract_epi16::<15>(next) as i16;
+                // Propagate the incoming gap only after computing the
+                // local prefix. The two blocks can now run independently.
+                let mut shifted = shifted;
+                if block != 0 {
+                    let last = _mm_srli_si128::<14>(_mm256_extracti128_si256::<1>(carry));
+                    let distance =
+                        _mm256_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+                    let decay = _mm256_mullo_epi16(distance, splat(EXTEND));
+                    left = max(left, sub(_mm256_broadcastw_epi16(last), decay));
+                    // For the extension flag compare to opening at lane 15.
+                    let prior = sub(h[0], splat(OPEN));
+                    shifted = _mm256_alignr_epi8::<14>(
+                        opened,
+                        _mm256_permute2x128_si256::<0x03>(opened, prior),
+                    );
+                }
+                carry = max(opened, sub(left, splat(EXTEND)));
                 let score = _mm256_and_si256(valid, max(base, left));
-                store(&mut h[d..], score);
+                h[block] = score;
 
                 let step = _mm256_blendv_epi8(
                     _mm256_blendv_epi8(splat(DIAG as i16), splat(UP as i16), gt(vertical, diag)),
@@ -493,16 +497,21 @@ impl<'a> Band<'a> {
             }
             // No vertical predecessor at the right edge.
             let r = i16::from(reference[i + 32]);
-            let diag = h[32] + MATCH - if q == r { 0 } else { cost };
-            h[32] = if r == 0 { 0 } else { diag.max(carry) };
-            row[32] = if h[32] == 0 {
+            let diag = edge + MATCH - if q == r { 0 } else { cost };
+            let carry = _mm256_extract_epi16::<15>(carry) as i16;
+            edge = if r == 0 { 0 } else { diag.max(carry) };
+            row[32] = if edge == 0 {
                 0
             } else if diag >= carry {
                 DIAG
             } else {
-                LEFT | if carry > h[31] - OPEN { LEFT_EXT } else { 0 }
+                LEFT | if carry > _mm256_extract_epi16::<15>(h[1]) as i16 - OPEN {
+                    LEFT_EXT
+                } else {
+                    0
+                }
             };
-            if h[32] == optimum {
+            if edge == optimum {
                 return End {
                     score: optimum,
                     i: i + 1,
@@ -521,14 +530,14 @@ impl<'a> Band<'a> {
         let open = _mm256_set1_epi16(OPEN);
         let extend = _mm256_set1_epi16(EXTEND);
         let reward = _mm256_set1_epi16(MATCH);
-        let gap = |h, g| _mm256_max_epi16(_mm256_sub_epi16(h, open), _mm256_sub_epi16(g, extend));
+        let gap = |h, g| _mm256_max_epi16(_mm256_subs_epu16(h, open), _mm256_subs_epu16(g, extend));
         // VPALIGNR shifts each 128-bit half independently. Feed its other
         // operand the adjacent half, zero at the low edge, or cell 16 at
         // the high edge. In particular, lane 8 consumes lane 7 and vice versa.
         let up_shift = |v| _mm256_alignr_epi8::<14>(v, _mm256_permute2x128_si256::<0x08>(v, v));
-        let left_shift = |v, edge: i16| {
-            let end = _mm256_set1_epi16(edge);
-            _mm256_alignr_epi8::<2>(_mm256_permute2x128_si256::<0x21>(v, end), v)
+        let left_shift = |v, edge| {
+            let end = _mm256_srli_si256::<14>(edge);
+            _mm256_alignr_epi8::<2>(_mm256_permute2x128_si256::<0x31>(v, end), v)
         };
         let load = |bytes: &[u8; PADDED], at: usize| {
             // SAFETY: the slice bounds check covers all 16 unaligned bytes.
@@ -542,24 +551,24 @@ impl<'a> Band<'a> {
         let mut odd = zero;
         let mut odd_up = zero;
         let mut odd_left = zero;
-        let mut edge = 0i16;
-        let mut best_edge = 0i16;
+        let mut edge = zero;
+        let edge_mask = _mm256_setr_epi16(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1);
         let mut best = zero;
         let p = self.profile;
         // Lane x pairs padded query index a+x with forward reference
-        // index a+W-x. The even diagonal also has a scalar cell at x=W.
+        // index a+W-x. The even diagonal has one more cell at x=W.
         for a in 0..p.len + W {
             // SAFETY: the slice contains all 16 bytes, including in the last window.
             let ptr = reference[a + 1..=a + W].as_ptr().cast();
             let bytes = unsafe { _mm_loadu_si128(ptr) };
             let r = _mm256_cvtepu8_epi16(_mm_shuffle_epi8(bytes, reverse));
-            let step = |at, diag, up, left| {
+            let step = |at, r, diag, up, left| {
                 let q = load(&p.q, at);
                 let penalties = load(&p.costs, at);
                 let cost = _mm256_andnot_si256(_mm256_cmpeq_epi16(q, r), penalties);
                 let valid = _mm256_cmpgt_epi16(_mm256_min_epi16(q, r), zero);
-                let diag = _mm256_sub_epi16(_mm256_add_epi16(diag, reward), cost);
-                let h = _mm256_max_epi16(_mm256_max_epi16(diag, zero), _mm256_max_epi16(up, left));
+                let diag = _mm256_subs_epu16(_mm256_add_epi16(diag, reward), cost);
+                let h = _mm256_max_epi16(diag, _mm256_max_epi16(up, left));
                 (
                     _mm256_and_si256(h, valid),
                     _mm256_and_si256(up, valid),
@@ -567,41 +576,33 @@ impl<'a> Band<'a> {
                 )
             };
             let up = gap(odd, odd_up);
-            let (h, u, l) = step(a, even, up_shift(up), gap(odd, odd_left));
+            let (h, u, l) = step(a, r, even, up_shift(up), gap(odd, odd_left));
             even = h;
-            let q = p.q[a + W];
-            let tail = reference[a];
-            // The last cell has no left predecessor inside the band.
-            edge = if q == 0 || tail == 0 {
-                0
-            } else {
-                let cost = if q == tail {
-                    0
-                } else {
-                    i16::from(p.costs[a + W])
-                };
-                (edge + MATCH - cost)
-                    .max(0)
-                    .max(_mm256_extract_epi16::<15>(up) as i16)
-            };
-            best_edge = best_edge.max(edge);
+            // Cell W uses the last query lane of the odd step and
+            // the preceding reference byte. Keep it in lane 15 beside
+            // its up predecessor, with no scalar round trip or left gap.
+            // SAFETY: the checked window above ends one byte farther.
+            let tail = unsafe { _mm_loadu_si128(reference[a..a + W].as_ptr().cast()) };
+            let tail = _mm256_cvtepu8_epi16(_mm_shuffle_epi8(tail, reverse));
+            edge = step(a + 1, tail, edge, up, zero).0;
             (odd, odd_up, odd_left) = step(
                 a + 1,
+                r,
                 odd,
                 gap(h, u),
-                left_shift(gap(h, l), (edge - OPEN).max(0)),
+                left_shift(gap(h, l), _mm256_subs_epu16(edge, open)),
             );
-            best = _mm256_max_epi16(best, _mm256_max_epi16(even, odd));
+            best = _mm256_max_epi16(
+                _mm256_max_epi16(best, _mm256_and_si256(edge, edge_mask)),
+                _mm256_max_epi16(even, odd),
+            );
             // The next anti-diagonal starts at padded row a+1. Even
             // the leftmost lane can earn at most MATCH per remaining
             // row. A gap cannot increase this upper bound.
             if a % 16 == 15 {
                 let required = floor - (p.len + W - a - 1) as i16 * MATCH;
-                if best_edge < required
-                    && _mm256_movemask_epi8(_mm256_cmpgt_epi16(
-                        best,
-                        _mm256_set1_epi16(required - 1),
-                    )) == 0
+                if _mm256_movemask_epi8(_mm256_cmpgt_epi16(best, _mm256_set1_epi16(required - 1)))
+                    == 0
                 {
                     return 0;
                 }
@@ -610,7 +611,7 @@ impl<'a> Band<'a> {
         let mut lanes = [0i16; W];
         // SAFETY: lanes holds exactly one unaligned 256-bit vector.
         unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast(), best) };
-        lanes.into_iter().fold(best_edge, i16::max)
+        lanes.into_iter().fold(0, i16::max)
     }
 }
 

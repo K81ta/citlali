@@ -50,55 +50,98 @@ impl EditLoss {
     }
 }
 
-impl Evidence {
-    pub(super) fn edit_loss(
-        &self,
-        query: &Prepared,
-        spans: &[(usize, usize)],
-        neutral: bool,
-        prefix: &mut [i32; MAX_BASES + 1],
-    ) -> EditLoss {
-        let n = query.len;
-        prefix[0] = 0;
-        for i in 0..n {
-            let bit = 1 << (i % 64);
-            let mismatch = self.mismatches[i / 64] & bit != 0;
-            let refundable = neutral && query.refundable[i / 64] & bit != 0;
-            let cost = query.priority.as_ref().map_or(query.penalties[i], |p| p[i]);
-            prefix[i + 1] = prefix[i]
-                + if mismatch && !refundable {
-                    i32::from(cost)
-                } else {
-                    0
-                };
-        }
-        // Recover all matching spans, including multiple keys which
-        // nominated a single start. Extra spans only weaken the bound.
-        let fixed = spans
-            .iter()
-            .filter(|&&(s, e)| e <= n && prefix[e] == prefix[s])
-            .map(|&(s, e)| prefix[e].min(prefix[n] - prefix[s]))
-            .min()
-            .unwrap_or(0);
-        let fee = super::residual::CLIP_OPEN;
-        let mut clip = prefix[n];
-        let mut left = i32::MAX;
-        // The right clip starts at end. Keep at least one aligned base
-        // between openings, updating the left minimum after using it.
-        for end in 1..n {
-            let right = 2 * (n - end) as i32;
-            clip = clip.min(fee + right + prefix[end].min(prefix[n] - prefix[n - end]));
-            if end > 1 {
-                clip = clip.min(2 * fee + right + prefix[end] + left);
+/// Earliest end of any seed starting at or after each offset. A run
+/// without a charged mismatch contains a complete seed iff it reaches
+/// this end. Build once per arm, independently of its candidate count.
+pub(super) struct EditProfile<'a> {
+    costs: &'a [u8],
+    charged: Mask,
+    next_end: [u16; MAX_BASES + 1],
+}
+
+impl<'a> EditProfile<'a> {
+    pub(super) fn new(query: &'a Prepared, spans: &[(usize, usize)], neutral: bool) -> Self {
+        let costs = &query.priority.as_ref().unwrap_or(&query.penalties)[..query.len];
+        let mut charged = [0; MAX_BASES.div_ceil(64)];
+        for (i, &cost) in costs.iter().enumerate() {
+            if cost != 0 {
+                mark(&mut charged, i);
             }
-            left = left.min(2 * end as i32 - prefix[end]);
         }
+        if neutral {
+            for (mask, refund) in charged.iter_mut().zip(query.refundable) {
+                *mask &= !refund;
+            }
+        }
+        let mut next_end = [u16::MAX; MAX_BASES + 1];
+        for &(start, end) in spans {
+            if end <= costs.len() {
+                next_end[start] = next_end[start].min(end as u16);
+            }
+        }
+        for i in (0..costs.len()).rev() {
+            next_end[i] = next_end[i].min(next_end[i + 1]);
+        }
+        Self {
+            costs,
+            charged,
+            next_end,
+        }
+    }
+
+    pub(super) fn loss(&self, evidence: &Evidence) -> EditLoss {
+        let n = self.costs.len();
+        let fee = super::residual::CLIP_OPEN;
+        let mut prefix = 0;
+        let mut first = i32::MAX;
+        let mut last = 0;
+        let mut start = 0;
+        let mut left = 0;
+        let mut clip = i32::MAX;
+        for (word, &mask) in self.charged[..n.div_ceil(64)].iter().enumerate() {
+            let mut bits = evidence.mismatches[word] & mask;
+            while bits != 0 {
+                let i = 64 * word + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if usize::from(self.next_end[start]) <= i {
+                    first = first.min(prefix);
+                    last = prefix;
+                }
+                // Extending through a zero-cost run always beats clipping
+                // it. A left clip can thus end only after a mismatch, and
+                // a right clip start only just before one. Delay admitting
+                // start == i until after testing i to exclude empty paths.
+                let open = fee + 2 * start as i32 - prefix;
+                if start < i {
+                    left = left.min(open);
+                }
+                if i > 0 {
+                    clip = clip.min(left + prefix + fee + 2 * (n - i) as i32);
+                }
+                left = left.min(open);
+                prefix += i32::from(self.costs[i]);
+                start = i + 1;
+            }
+        }
+        if start < n {
+            left = left.min(fee + 2 * start as i32 - prefix);
+        }
+        clip = clip.min(left + prefix);
+        // Prefix cost is monotone. Only the first and last seed-bearing
+        // runs can minimize the cost to one end. No seed gives no bound.
+        let fixed = if first == i32::MAX || usize::from(self.next_end[start]) <= n {
+            0
+        } else {
+            first.min(prefix - last)
+        };
         EditLoss {
             one: super::banded_sw::GAP_OPEN + fixed,
             clip,
         }
     }
+}
 
+impl Evidence {
     pub(super) fn prefix_cost(&self, query: &Prepared, end: usize) -> u32 {
         let mut cost = 0;
         for (word, &bits) in self.mismatches[..end.div_ceil(64)].iter().enumerate() {
@@ -737,6 +780,71 @@ impl<'a> NeutralProfile<'a> {
 mod tests {
     use super::*;
     use crate::mapper::engine::residual::neutral_score;
+
+    #[test]
+    fn sparse_edit_costs_match_all_clip_boundaries_and_seed_spans() {
+        let arm = Arm {
+            orientation: GenomicOrientation::Forward,
+            chemistry: ChemistryComparison::C2T,
+        };
+        let mut state = 123u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 32) as usize
+        };
+        for n in 1..=MAX_BASES {
+            let mut read = Prepared::new(arm, &vec![b'A'; n], &vec![30; n], &[8; 256]);
+            read.priority = Some(std::array::from_fn(|_| (next() % 12) as u8));
+            read.refundable = std::array::from_fn(|_| next() as u64 | (next() as u64) << 32);
+            let mut ev = Evidence::default();
+            for i in 0..n {
+                if next() % 3 != 0 {
+                    mark(&mut ev.mismatches, i);
+                }
+            }
+            let spans: Vec<_> = (0..n)
+                .step_by(5)
+                .map(|i| (i, i + 1 + next() % 12))
+                .collect();
+            for neutral in [false, true] {
+                let mut prefix = vec![0; n + 1];
+                for i in 0..n {
+                    let bit = 1 << (i % 64);
+                    let paid = ev.mismatches[i / 64] & bit != 0
+                        && !(neutral && read.refundable[i / 64] & bit != 0);
+                    prefix[i + 1] = prefix[i]
+                        + if paid {
+                            i32::from(read.priority.as_ref().unwrap()[i])
+                        } else {
+                            0
+                        };
+                }
+                let fixed = spans
+                    .iter()
+                    .filter(|&&(a, b)| b <= n && prefix[a] == prefix[b])
+                    .map(|&(a, _)| prefix[a].min(prefix[n] - prefix[a]))
+                    .min()
+                    .unwrap_or(0);
+                let fee = super::super::residual::CLIP_OPEN;
+                let mut clip = prefix[n];
+                for a in 0..n {
+                    for b in a + 1..=n {
+                        clip = clip.min(
+                            prefix[b] - prefix[a]
+                                + 2 * (a + n - b) as i32
+                                + fee * (i32::from(a > 0) + i32::from(b < n)),
+                        );
+                    }
+                }
+                let loss = EditProfile::new(&read, &spans, neutral).loss(&ev);
+                assert_eq!(
+                    (loss.one, loss.clip),
+                    (super::super::banded_sw::GAP_OPEN + fixed, clip),
+                    "n={n}, neutral={neutral}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn packed_dispatch_matches_word_and_scalar_verifiers_at_every_length() {

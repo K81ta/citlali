@@ -237,7 +237,7 @@ mod tests {
     use super::super::tests::{pair, TEMPLATE};
     use super::*;
     use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
-    use crate::mapper::engine::verify::Evidence;
+    use crate::mapper::engine::verify::{EditProfile, Evidence};
     use crate::mapper::mapq::MapqEvidence;
     use crate::search::{SearchIndex, SearchSpace};
 
@@ -262,7 +262,7 @@ mod tests {
         let mut ev = Evidence::default();
         ev.mismatches[0] = 1 | (1 << 19);
         let read = prepared(20);
-        let loss = ev.edit_loss(&read, &[(4, 12)], false, &mut [0; MAX_BASES + 1]);
+        let loss = EditProfile::new(&read, &[(4, 12)], false).loss(&ev);
         assert_eq!(loss.gap(), 16);
         for max in [7, 8, 15, 16, 17, 18] {
             let threshold = p - max - 1;
@@ -291,7 +291,7 @@ mod tests {
         ] {
             let mut ev = Evidence::default();
             ev.mismatches[0] = bits;
-            let loss = ev.edit_loss(&read, &[], false, &mut [0; MAX_BASES + 1]);
+            let loss = EditProfile::new(&read, &[], false).loss(&ev);
             assert_eq!(loss.clip, expected);
         }
     }
@@ -322,7 +322,7 @@ mod tests {
                 if bits & (1 << seed) != 0 {
                     continue;
                 }
-                let loss = ev.edit_loss(&read, &[(seed, seed + 1)], false, &mut [0; MAX_BASES + 1]);
+                let loss = EditProfile::new(&read, &[(seed, seed + 1)], false).loss(&ev);
                 assert_eq!(loss.clip, clipped);
                 let mut exact = i32::MAX;
                 for left in 0..=seed {
