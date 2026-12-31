@@ -1,9 +1,9 @@
 //! Publication and browser views of calibration results. All fractions derive from the source counts.
+use std::fmt;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
-use std::sync::Arc;
 
 use super::calls::CallDifference;
 use super::diagnostics::{DiagnosticCounts, PlacementDelta};
@@ -15,7 +15,7 @@ use crate::report::{escape_html, web};
 const AXIS_KEYS: [&str; 4] = ["r1-5p", "r2-5p", "r1-3p", "r2-3p"];
 
 #[derive(serde::Serialize)]
-pub(super) struct Report {
+pub(super) struct Report<'a> {
     pub directionality: &'static str,
     pub adapter_mode: crate::fragment_record::SelectionMode,
     pub adapter_kit: Option<crate::fragment_record::AdapterKit>,
@@ -26,12 +26,12 @@ pub(super) struct Report {
     pub requested_pairs: u64,
     pub actual_pairs: u64,
     pub prefix_id: String,
-    pub conditions: Vec<ConditionRow>,
+    pub conditions: Vec<ConditionRow<'a>>,
     pub sweep: Vec<TrimPoint>,
     pub placements: Vec<PlacementRow>,
     pub comparisons: Vec<Comparison>,
 }
-impl Report {
+impl Report<'_> {
     fn units(&self) -> &'static str {
         if self.paired {
             "pairs"
@@ -47,9 +47,9 @@ impl Report {
         }
     }
 }
-#[derive(serde::Serialize)]
-pub(super) struct ConditionRow {
-    pub run_argv: Arguments,
+pub(super) struct ConditionRow<'a> {
+    pub common: &'a [String],
+    pub paired: bool,
     pub setting: Condition,
     pub placement: usize,
     pub names: Vec<String>,
@@ -87,19 +87,25 @@ fn table(
 fn text_json<T: serde::Serialize + ?Sized>(s: &T) -> String {
     serde_json::to_string(s).expect("calibration report fields are strings and integers")
 }
-pub(super) struct Arguments {
-    common: Arc<[String]>,
-    local: Vec<String>,
-}
-impl serde::Serialize for Arguments {
+// The common command is borrowed once. Expand only the current row's
+// four end settings, using the same representation for TSV and script data.
+struct Arguments<'a>(&'a ConditionRow<'a>);
+impl serde::Serialize for Arguments<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.common.iter().chain(&self.local))
+        let local = self.0.setting.native_args(self.0.paired);
+        serializer.collect_seq(self.0.common.iter().chain(&local))
     }
 }
-pub(super) fn arguments(common: &Arc<[String]>, condition: &Condition, paired: bool) -> Arguments {
-    Arguments {
-        common: Arc::clone(common),
-        local: condition.native_args(paired),
+impl serde::Serialize for ConditionRow<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut row = serializer.serialize_struct("ConditionRow", 5)?;
+        row.serialize_field("run_argv", &Arguments(self))?;
+        row.serialize_field("setting", &self.setting)?;
+        row.serialize_field("placement", &self.placement)?;
+        row.serialize_field("names", &self.names)?;
+        row.serialize_field("counts", &self.counts)?;
+        row.end()
     }
 }
 fn end_values(k: [u32; 4]) -> String {
@@ -150,9 +156,15 @@ fn write_files(root: &Path, r: &Report) -> std::io::Result<()> {
         Ok(())
     })?;
     table(root,"calibrate.tsv",&r.unit_header("condition\tplacement\tnames_json\ttrim_r1_5p\ttrim_r2_5p\ttrim_r1_3p\ttrim_r2_3p\tignore_r1_5p\tignore_r2_5p\tignore_r1_3p\tignore_r2_3p\tmapped_pairs\tcpg_m\tcpg_u\tcpg_no_call\tcpg_sites\trun_argv_json"),|w|{
-        for (id,c) in r.conditions.iter().enumerate(){
-            let n=&c.counts;
-            writeln!(w,"{id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",c.placement,text_json(&c.names),end_values(c.setting.trim),end_values(c.setting.ignore),r.placements[c.placement].diagnostics.mapped,n.methylated,n.unmethylated,n.no_calls,n.sites,text_json(&c.run_argv))?;
+        for (id, c) in r.conditions.iter().enumerate() {
+            let n = &c.counts;
+            write!(w, "{id}\t{}\t", c.placement)?;
+            serde_json::to_writer(&mut *w, &c.names)?;
+            write!(w, "\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t", end_values(c.setting.trim),
+                end_values(c.setting.ignore), r.placements[c.placement].diagnostics.mapped,
+                n.methylated, n.unmethylated, n.no_calls, n.sites)?;
+            serde_json::to_writer(&mut *w, &Arguments(c))?;
+            writeln!(w)?;
         }
         Ok(())
     })?;
@@ -207,7 +219,9 @@ fn write_files(root: &Path, r: &Report) -> std::io::Result<()> {
                     writeln!(w, "{i}\tboundary_support\t{}\t{n}", text_json(category))?;
                 }
                 for (category, n) in &d.contigs {
-                    writeln!(w, "{i}\tcontig\t{}\t{n}", text_json(category))?;
+                    write!(w, "{i}\tcontig\t")?;
+                    serde_json::to_writer(&mut *w, category)?;
+                    writeln!(w, "\t{n}")?;
                 }
             }
             Ok(())
@@ -302,8 +316,39 @@ fn render(r: &Report) -> String {
 }
 
 fn write_html(out: &mut impl Write, r: &Report) -> std::io::Result<()> {
+    web::write(
+        out,
+        TITLE,
+        Body(r),
+        r,
+        concat!(
+            include_str!("../../report/web/strands.js"),
+            include_str!("report/calibrate.js")
+        ),
+    )
+}
+
+const TITLE: &str = "Methylation end calibration";
+struct Setting<'a>(usize, &'a [String]);
+impl fmt::Display for Setting<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "C{}", self.0)?;
+        for name in self.1 {
+            write!(out, " · {}", escape_html(name))?;
+        }
+        Ok(())
+    }
+}
+
+struct Body<'a>(&'a Report<'a>);
+impl fmt::Display for Body<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_body(out, self.0)
+    }
+}
+
+fn write_body(out: &mut fmt::Formatter<'_>, r: &Report) -> fmt::Result {
     use web::count;
-    let title = "Methylation end calibration";
     let layout = if r.paired { "Paired-end" } else { "Single-end" };
     let grouping = match r.molecule_grouping {
         MoleculeGroupingPolicy::Coordinate => "By fragment coordinates",
@@ -332,8 +377,9 @@ fn write_html(out: &mut impl Write, r: &Report) -> std::io::Result<()> {
             format!("{a} / {c}")
         }
     };
-    let mut html = format!(
-        r#"<header id="overview" data-nav="Overview"><h1>{title}</h1>
+    write!(
+        out,
+        r#"<header id="overview" data-nav="Overview"><h1>{TITLE}</h1>
 <p class="meta">{direction} · {layout} · {adapters} · first {} {unit} · {}, {} · CITLALI {}</p></header>
 <section class="interactive" id="diagnostics" data-nav="Read ends"><div class="head"><h2>Read ends</h2></div></section>
 <section id="settings" data-nav="Measured settings"><h2>Measured settings</h2><p class="note"></p>"#,
@@ -341,29 +387,22 @@ fn write_html(out: &mut impl Write, r: &Report) -> std::io::Result<()> {
         quantity(r.conditions.len(), "setting"),
         quantity(r.placements.len(), "placement"),
         env!("CARGO_PKG_VERSION")
-    );
-    let rows: Vec<_> = r
-        .conditions
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let mut name = format!("C{i}");
-            for case in &c.names {
-                write!(name, " · {}", escape_html(case)).unwrap();
-            }
-            let calls = c.counts.methylated + c.counts.unmethylated;
-            vec![
-                name,
+    )?;
+    let rows = r.conditions.iter().enumerate().map(|(i, c)| {
+        let calls = c.counts.methylated + c.counts.unmethylated;
+        (
+            Setting(i, &c.names),
+            [
                 lengths(c.setting.trim),
                 lengths(c.setting.ignore),
                 count(r.placements[c.placement].diagnostics.mapped),
                 count(calls),
                 web::percent(c.counts.methylated, calls, 2),
-            ]
-        })
-        .collect();
-    web::number_table(
-        &mut html,
+            ],
+        )
+    });
+    web::number_rows(
+        out,
         &[
             "Setting",
             "Trim 5′ / 3′",
@@ -372,22 +411,19 @@ fn write_html(out: &mut impl Write, r: &Report) -> std::io::Result<()> {
             "CpG calls",
             "Methylation",
         ],
-        &rows,
-    );
-    html.push_str(r#"</section><section class="interactive" id="compare" data-nav="Comparison"><div class="head"><h2>Comparison</h2></div></section>"#);
+        rows,
+    )?;
+    out.write_str(r#"</section><section class="interactive" id="compare" data-nav="Comparison"><div class="head"><h2>Comparison</h2></div></section>"#)?;
     if r.comparisons.iter().any(|c| c.axis.is_some()) {
-        html.push_str(r#"<section class="interactive" id="effect" data-nav="Trimming"><div class="head"><h2>Effect of trimming</h2></div></section>"#);
+        out.write_str(r#"<section class="interactive" id="effect" data-nav="Trimming"><div class="head"><h2>Effect of trimming</h2></div></section>"#)?;
     }
-    html.push_str(r#"<section id="placements" data-nav="Placements"><h2>Placements</h2>"#);
-    let rows: Vec<_> = r
-        .placements
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let d = &p.diagnostics;
-            let s = d.bisulfite_strands;
-            vec![
-                format!("P{i}"),
+    out.write_str(r#"<section id="placements" data-nav="Placements"><h2>Placements</h2>"#)?;
+    let rows = r.placements.iter().enumerate().map(|(i, p)| {
+        let d = &p.diagnostics;
+        let s = d.bisulfite_strands;
+        (
+            format!("P{i}"),
+            [
                 lengths(p.trim),
                 count(d.mapped),
                 count(d.unmapped),
@@ -396,11 +432,11 @@ fn write_html(out: &mut impl Write, r: &Report) -> std::io::Result<()> {
                 count(s.ctob),
                 count(s.ob),
                 count(s.unclassified),
-            ]
-        })
-        .collect();
-    web::number_table(
-        &mut html,
+            ],
+        )
+    });
+    web::number_rows(
+        out,
         &[
             "Placement",
             "Trim 5′ / 3′",
@@ -412,9 +448,10 @@ fn write_html(out: &mut impl Write, r: &Report) -> std::io::Result<()> {
             "OB",
             "Unclassified",
         ],
-        &rows,
-    );
-    html.push_str(r#"</section><section id="files" data-nav="Files and settings"><h2>Files and settings</h2><div class="pair"><div><h3>Files</h3>"#);
+        rows,
+    )?;
+    out.write_str(r#"</section><section id="files" data-nav="Files and settings"><h2>Files and settings</h2><div class="pair"><div><h3>Files</h3>"#)?;
+    let mut html = String::new();
     let files: Vec<_> = [
         ("Measured settings", Some("calibrate.tsv")),
         ("Metadata", Some("calibrate-metadata.tsv")),
@@ -461,16 +498,7 @@ fn write_html(out: &mut impl Write, r: &Report) -> std::io::Result<()> {
         ],
     );
     html.push_str("</div></div></section>");
-    web::write(
-        out,
-        title,
-        &html,
-        r,
-        concat!(
-            include_str!("../../report/web/strands.js"),
-            include_str!("report/calibrate.js")
-        ),
-    )
+    out.write_str(&html)
 }
 
 #[cfg(test)]
@@ -479,13 +507,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn long_quoted_alias_is_escaped_in_place_and_propagates_write_errors() {
+        struct Sink(usize);
+        impl fmt::Write for Sink {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                // No complete escaped copy should reach this sink.
+                assert!(s.len() <= 6);
+                self.0 = self.0.checked_sub(s.len()).ok_or(fmt::Error)?;
+                Ok(())
+            }
+        }
+        let names = ["\"".repeat(128 * 1024)];
+        let size = "C0 · ".len() + names[0].len() * "&quot;".len();
+        let mut exact = Sink(size);
+        write!(exact, "{}", Setting(0, &names)).unwrap();
+        assert_eq!(exact.0, 0);
+        assert!(write!(Sink(size - 1), "{}", Setting(0, &names)).is_err());
+        assert_eq!(
+            Setting(2, &["α<&'\">β".into()]).to_string(),
+            "C2 · α&lt;&amp;&#39;&quot;&gt;β"
+        );
+    }
+
+    #[test]
     fn source_counts_and_offline_figures_share_measured_values() {
         let cases = vec!["</script><test>".to_owned()];
+        let common = ["citlali".into(), "run".into(), "meth".into()];
         let mk = |t: u32, m, u, names| ConditionRow {
-            run_argv: Arguments {
-                common: Arc::from(["citlali".into(), "run".into(), "meth".into()]),
-                local: Vec::new(),
-            },
+            common: &common,
+            paired: true,
             setting: Condition {
                 trim: [t, 0, 0, 0],
                 ignore: [0; 4],
@@ -622,6 +672,13 @@ mod tests {
         assert!(!html.contains("</script><test>"));
         let data = web::check_document(&html);
         assert_eq!(data["conditions"][0]["names"][0], "</script><test>");
+        for (i, line) in rows.lines().skip(1).enumerate() {
+            let cells: Vec<_> = line.split('\t').collect();
+            for (index, field) in [(2, "names"), (cells.len() - 1, "run_argv")] {
+                let value: serde_json::Value = serde_json::from_str(cells[index]).unwrap();
+                assert_eq!(value, data["conditions"][i][field]);
+            }
+        }
         assert_eq!(
             data["placements"][0]["diagnostics"]["cycles"][0]["methylation"][0][1],
             3

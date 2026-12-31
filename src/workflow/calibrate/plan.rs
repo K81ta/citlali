@@ -195,9 +195,8 @@ impl Plan {
             if header.as_deref() != Some("name\ttrim\tignore\ttrim-3p\tignore-3p") {
                 return Err("candidate TSV header must be: name, trim, ignore, trim-3p, ignore-3p (tab-separated)".into());
             }
-            let mut seen = BTreeSet::new();
             for (line, row) in file.enumerate() {
-                let row = row.map_err(|e| e.to_string())?;
+                let mut row = row.map_err(|e| e.to_string())?;
                 if points.saturating_add(line as u64) >= max_points {
                     return Err("calibration settings exceed memory budget".into());
                 }
@@ -207,9 +206,6 @@ impl Plan {
                     return Err(bad(
                         "expected one case name and four tab-separated settings",
                     ));
-                }
-                if !seen.insert(cols[0].to_owned()) {
-                    return Err(bad("duplicate case name"));
                 }
                 let mut c = base;
                 for (j, v) in cols[1..].iter().enumerate() {
@@ -227,10 +223,25 @@ impl Plan {
                     };
                     a[(j / 2) * 2..(j / 2) * 2 + 2].copy_from_slice(&n.0);
                 }
-                aliases.push((add(c), cols[0].to_owned()));
+                // Keep the line's allocation for the name. No copy of a
+                // potentially large field is needed when the plan is built.
+                row.truncate(cols[0].len());
+                aliases.push((add(c), row));
             }
             if input.limit() == 0 {
                 return Err("candidate TSV exceeds calibration memory budget".into());
+            }
+            // Borrow the completed aliases for uniqueness checks instead
+            // of keeping a second owned copy of every candidate name.
+            let mut seen = BTreeSet::new();
+            for (line, (_, name)) in aliases.iter().enumerate() {
+                if !seen.insert(name.as_str()) {
+                    return Err(format!(
+                        "{}:{}: duplicate case name",
+                        path.display(),
+                        line + 2
+                    ));
+                }
             }
         }
         let base_id = (!aliases.is_empty()).then(|| add(base));
@@ -294,6 +305,33 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn alias_order_and_duplicate_line_numbers_survive_name_reuse() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("cases.tsv");
+        let plan = |body: &str| {
+            std::fs::write(
+                &file,
+                format!("name\ttrim\tignore\ttrim-3p\tignore-3p\n{body}"),
+            )
+            .unwrap();
+            Plan::new(
+                Condition::from(FragmentEndIntervals::default()),
+                &[],
+                None,
+                Some(&file),
+                true,
+                1 << 20,
+            )
+        };
+        let body = "z\t\t\t\t\nα\t1\t\t\t\na\t\t\t\t\n";
+        let names = plan(body).unwrap().names;
+        assert_eq!(names[0], ["z", "a"]);
+        assert_eq!(names[1], ["α"]);
+        let error = plan(&format!("{body}α\t\t\t\t\n")).err().unwrap();
+        assert!(error.ends_with(":5: duplicate case name"));
+    }
+
     #[test]
     fn trim_edges_use_the_previous_measured_point_without_repeating_zero() {
         let trim_edges = |range: &str, ends: &[Axis]| {

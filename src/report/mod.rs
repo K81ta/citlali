@@ -291,19 +291,29 @@ pub(crate) fn three_prime_start(end: End3p) -> &'static str {
     }
 }
 
-pub(crate) fn escape_html(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            other => out.push(other),
+/// Escape directly into the enclosing formatter, even for large user labels.
+pub(crate) fn escape_html(value: &str) -> impl std::fmt::Display + '_ {
+    struct Escaped<'a>(&'a str);
+    impl std::fmt::Display for Escaped<'_> {
+        fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let mut start = 0;
+            for (i, byte) in self.0.bytes().enumerate() {
+                let entity = match byte {
+                    b'&' => "&amp;",
+                    b'<' => "&lt;",
+                    b'>' => "&gt;",
+                    b'"' => "&quot;",
+                    b'\'' => "&#39;",
+                    _ => continue,
+                };
+                out.write_str(&self.0[start..i])?;
+                out.write_str(entity)?;
+                start = i + 1;
+            }
+            out.write_str(&self.0[start..])
         }
     }
-    out
+    Escaped(value)
 }
 
 #[cfg(test)]

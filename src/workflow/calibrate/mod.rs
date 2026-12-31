@@ -166,6 +166,10 @@ fn quantify(
     })
 }
 
+fn string_bytes(values: &Vec<String>) -> usize {
+    crate::runtime::memory::vec_bytes(values) + values.iter().map(String::capacity).sum::<usize>()
+}
+
 /// The complete prefix is on disk, so the longest raw read of each
 /// mate is known. Every trim retains at most four end profiles per mate.
 /// One more set overlaps flattening, and the common raw profile has two.
@@ -173,6 +177,7 @@ fn profile_bytes(
     plan: &Plan,
     lengths: [usize; 2],
     reference: &CanonicalReference,
+    command_bytes: usize,
 ) -> Result<usize, String> {
     let overflow = "calibration profile size overflow";
     let groups = plan.groups.len();
@@ -202,7 +207,8 @@ fn profile_bytes(
         .len()
         .saturating_mul(size_of::<ConditionRow>() + size_of::<Counts>())
         .saturating_add(plan.edges.len().saturating_mul(2 * size_of::<Comparison>()))
-        .saturating_add(plan.names.iter().flatten().map(String::capacity).sum());
+        .saturating_add(command_bytes)
+        .saturating_add(plan.names.iter().map(string_bytes).sum::<usize>());
     cycles
         .checked_add(retained)
         .and_then(|n| n.checked_add(settings))
@@ -282,7 +288,12 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
     let mut at = vec![0; n];
     let working = Capacity::new(opened.with_indexes)
         .map_err(|e| e.to_string())?
-        .after(profile_bytes(&plan, lengths, &opened.reference)?)
+        .after(profile_bytes(
+            &plan,
+            lengths,
+            &opened.reference,
+            string_bytes(&common_args),
+        )?)
         .map_err(|e| format!("calibration diagnostics: {e}"))?;
     let (runtime, stream) = crate::mapper::production::runtime_config(
         request.max_mate_gap,
@@ -432,14 +443,14 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
             diagnostics: p.counts,
         })
         .collect();
-    let common_args = std::sync::Arc::from(common_args);
     let conditions = plan
         .conditions
         .into_iter()
         .zip(plan.names)
         .enumerate()
         .map(|(id, (setting, names))| ConditionRow {
-            run_argv: report::arguments(&common_args, &setting, paired),
+            common: &common_args,
+            paired,
             setting,
             placement: at[id],
             names,
