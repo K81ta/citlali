@@ -2,41 +2,43 @@
 use super::*;
 
 impl Choices {
-    // No new finalist or flank. Only the discovery ceiling changed.
-    pub(super) fn leading(&self) -> [Option<i32>; 2] {
-        [0, 1].map(|i| self.hits.get(i).map(|p| p.score))
-    }
-    pub(super) fn refresh(&mut self, q: &Query) {
-        self.refresh_from(q, self.leading());
+    // The runner and the excluded path are both measured against the
+    // same observations. Equality with a search ceiling proves no tie.
+    pub(super) fn near_repeat(&self, q: &Query) -> bool {
+        let tied = self.hits.get(1).is_some_and(|runner| {
+            Some(runner.score) == self.omitted && self.hits[0].score - runner.score <= 8
+        });
+        // Separately, an unresolved repeat within one substitution
+        // still prevents a certificate, even without a measured runner.
+        tied || q
+            .arms
+            .iter()
+            .any(|s| s.decision.capped && s.decision.exhausted_cost <= 8)
     }
 
-    pub(super) fn refresh_from(&mut self, q: &Query, [best, runner]: [Option<i32>; 2]) {
-        self.omitted = self.omitted.max(q.screened);
-        self.unlocated = self.unlocated.max(q.screened);
-        self.unseen = self.omitted;
+    pub(super) fn set_bound(&mut self, q: &Query, mut bound: Option<i32>) {
+        if let (Some(best), Some(upper)) = (self.hits.first(), bound.as_mut())
+            && self.near_repeat(q)
+        {
+            *upper = (*upper).max(best.score - MARGIN + 1);
+        }
+        self.unseen = bound;
+    }
+
+    pub(super) fn refresh(&mut self, q: &Query) {
+        debug_assert!(q.joint.is_none());
+        let mut bound = self.omitted.max(self.untraced).max(q.screened);
         for a in &q.arms {
             let d = a.decision;
             if d.capped || d.overflow {
-                self.unseen = self.unseen.max(Some(q.perfect() - d.exhausted_cost));
+                bound = bound.max(Some(q.perfect() - d.exhausted_cost));
             }
         }
-        if best.is_some_and(|s| s < q.perfect()) && q.keyless_orientation() {
-            self.unseen = Some(q.perfect());
+        if self.hits.first().is_some_and(|h| h.score < q.perfect()) && q.keyless_orientation() {
+            bound = Some(q.perfect());
             self.certified = false;
         }
-        self.one_edit = false;
-        if let (Some(best), Some(bound)) = (best, self.unseen.as_mut()) {
-            if runner.is_some_and(|score| {
-                (score == *bound || Some(score) == self.projection_tail) && best - score <= 8
-            }) || q
-                .arms
-                .iter()
-                .any(|s| s.decision.capped && s.decision.exhausted_cost <= 8)
-            {
-                self.one_edit = true;
-                *bound = (*bound).max(best - MARGIN + 1);
-            }
-        }
+        self.set_bound(q, bound);
     }
 }
 impl Pipeline {

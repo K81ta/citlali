@@ -392,11 +392,7 @@ impl AsRef<Hypothesis> for Resolved<'_> {
 impl End {
     fn build(self, q: &Query, reference: &CanonicalReference) -> Hypothesis {
         let p = self.projection.unwrap();
-        let lo = usize::from(p.trim.max(0) as u8);
-        let hi = q.raw.len() - usize::from((-p.trim).max(0) as u8);
-        let s = q
-            .source(reference, p.arm, p.start as u64 + lo as u64, lo..hi, &[])
-            .unwrap();
+        let s = p.source(q, reference).unwrap();
         Hypothesis::new(self.score, vec![s])
     }
     fn resolve<'a>(

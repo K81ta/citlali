@@ -162,7 +162,7 @@ impl Pipeline {
                 if skip(own, score, lead) {
                     continue;
                 }
-                Self::offer_resolution(q, ctx.reference, r, flipped, &mut batch);
+                Self::offer_resolution(q, ctx, None, r, flipped, &mut batch);
                 admit(own, &mut batch);
                 own.certified = false;
                 changed = true;
@@ -177,7 +177,7 @@ impl Pipeline {
                     self.corridor
                         .align_above(ctx.reference, read, profile, d.origin.start, 0)
                 {
-                    self.offer_affine(q, ctx, d.origin, profile, &hit, &mut batch);
+                    self.offer_affine(q, ctx, None, d.origin, (profile, &hit), &mut batch);
                     admit(own, &mut batch);
                 }
                 own.certified = false;
@@ -220,7 +220,7 @@ impl Pipeline {
                         {
                             origin.diagonal = q.perfect() - ev.cost as i32;
                         }
-                        self.offer_affine(q, ctx, origin, profile, h, &mut batch);
+                        self.offer_affine(q, ctx, None, origin, (profile, h), &mut batch);
                         admit(own, &mut batch);
                     }
                     q.affine
@@ -301,26 +301,6 @@ mod tests {
         };
         assert_eq!(phred(loss.gap()), 53);
         assert_eq!(phred(banded_sw::GAP_OPEN + 2), 33);
-    }
-
-    #[test]
-    fn a_looser_band_bound_cannot_hide_a_tied_projection_tail() {
-        let batch = reads(&TEMPLATE[..100], &TEMPLATE[60..], &[]);
-        let raw = batch.fragment(0).unwrap();
-        let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
-        let job = Job::new(raw, interpreter.interpret_meth(raw));
-        let q = &job.parts[0];
-        let best = q.perfect();
-        let mut choices = Choices {
-            projection_tail: Some(best - 8),
-            ..Choices::default()
-        };
-        for deficit in [8, 7, 6, 4] {
-            choices.omitted = Some(best - deficit);
-            choices.refresh_from(q, [Some(best), Some(best - 8)]);
-            assert!(choices.one_edit);
-            assert_eq!(choices.unseen, Some(best - deficit.min(MARGIN - 1)));
-        }
     }
 
     #[test]
@@ -431,6 +411,263 @@ mod tests {
             .next_batch()
             .unwrap()
             .unwrap()
+    }
+
+    // Keep the discovery set fixed. The reference copies and the FASTQ
+    // observations, not the projection scores, supply the expected ranking.
+    #[test]
+    fn joint_rank_and_excluded_ties_follow_the_original_cycles() {
+        let n = 90;
+        let mut seq = TEMPLATE[..n].to_vec();
+        seq[25] = b'A';
+        seq[40..42].copy_from_slice(b"CG");
+        for alternate in [false, true] {
+            let mut fasta = seq.clone();
+            for i in 0..witnesses() {
+                let mut copy = seq.clone();
+                copy[25] = if alternate && i == 0 { b'T' } else { b'G' };
+                fasta.extend(format!("\n>copy{i}\n").bytes());
+                fasta.extend(copy);
+            }
+            with_reference(&fasta, |ctx| {
+                for converted in [false, true] {
+                    let mut read = seq.clone();
+                    if converted {
+                        read[40] = b'T';
+                    }
+                    // A/T at the same cycle costs the weaker quality on A,
+                    // eight on T and both penalties on G. The representative
+                    // alone gives T and G identical scores.
+                    for quality in [None, Some(0), Some(20), Some(40)] {
+                        let errors = quality.map(|q| (n - 26, q)).into_iter().collect::<Vec<_>>();
+                        let batch = reads(&read, &read, &errors);
+                        let raw = batch.fragment(0).unwrap();
+                        let extent = ctx.interpreter.interpret_meth(raw).with_reference_length(n);
+                        let evidence = FragmentEvidenceView::new(raw, &extent);
+                        let mut job = Job::new(raw, extent);
+                        let mut pipeline = Pipeline::default();
+                        let mut events = Events::default();
+                        pipeline
+                            .search(std::slice::from_mut(&mut job), ctx)
+                            .unwrap();
+                        let q = &mut job.parts[0];
+                        let perfect = q.joint.as_ref().unwrap().perfect();
+                        assert_eq!(perfect, 4 * n as i32);
+                        q.arms
+                            .retain(|a| a.read.arm.orientation == GenomicOrientation::Forward);
+                        let a = &mut q.arms[0];
+                        a.decision.capped = false;
+                        a.decision.overflow = false;
+                        a.decision.residual = false;
+                        a.keys.clear();
+                        let arm = a.read.arm;
+                        a.candidates = ctx
+                            .reference
+                            .contigs()
+                            .iter()
+                            .map(|c| {
+                                let start = c.base_offset as i64;
+                                let Outcome::Complete(ev) =
+                                    a.read.verify(ctx.reference, start, u32::MAX)
+                                else {
+                                    panic!()
+                                };
+                                Candidate {
+                                    projected_start: start,
+                                    arm,
+                                    score: -(ev.cost as i32),
+                                    state: State::Scored,
+                                    trim: 0,
+                                }
+                            })
+                            .collect();
+                        assert!(a.candidates[1..].iter().all(|c| c.score == -8));
+                        let mut expected = ctx
+                            .reference
+                            .contigs()
+                            .iter()
+                            .map(|c| {
+                                let s = q
+                                    .source(ctx.reference, arm, c.base_offset, 0..n, &[])
+                                    .unwrap();
+                                fragment::score(ctx, evidence, &[s])
+                            })
+                            .collect::<Vec<_>>();
+                        expected.sort_unstable_by(|a, b| b.cmp(a));
+                        let loss = quality.map_or(0, |x| i32::from(COSTS[x as usize]));
+                        assert_eq!(expected[0], perfect - loss);
+                        assert_eq!(expected[1], perfect - 8 - if alternate { 0 } else { loss });
+                        assert_eq!(expected[witnesses()], perfect - 8 - loss);
+                        let tied = expected[1] == expected[witnesses()];
+                        let rest = q.arms[0].candidates.split_off(2);
+                        let mut partial = pipeline
+                            .place_with_evidence(q, ctx, &mut events, Some(evidence))
+                            .unwrap();
+                        q.arms[0].candidates.extend(rest);
+                        let fresh = pipeline
+                            .place_with_evidence(q, ctx, &mut events, Some(evidence))
+                            .unwrap();
+                        partial.augment(fresh, q, ctx.reference);
+                        q.arms[0].candidates.reverse();
+                        let direct = pipeline
+                            .place_with_evidence(q, ctx, &mut events, Some(evidence))
+                            .unwrap();
+                        for mut c in [partial, direct] {
+                            assert_eq!(c.omitted, Some(expected[witnesses()]));
+                            for (h, score) in c.hits.iter().zip(&expected) {
+                                assert_eq!(h.score, *score);
+                                assert_eq!(h.score, fragment::score(ctx, evidence, &h.sources));
+                            }
+                            // Recompute the proof with an upper bound equal
+                            // to the runner and then with a looser one.
+                            for slack in [0, 1, 3] {
+                                q.screened = Some(q.perfect() - (perfect - expected[1]) + slack);
+                                c.bound_consensus(q, ctx, evidence);
+                                assert_eq!(c.near_repeat(q), tied);
+                                let mut upper =
+                                    (expected[1] + slack).max(c.untraced.unwrap_or(i32::MIN));
+                                if tied {
+                                    upper = upper.max(expected[0] - MARGIN + 1);
+                                }
+                                assert_eq!(c.unseen, Some(upper));
+                            }
+                            q.screened = None;
+                            c.bound_consensus(q, ctx, evidence);
+                            let record = emit::capture(
+                                ctx.reference,
+                                evidence,
+                                &mut c.hits,
+                                c.unseen,
+                                MARGIN,
+                                false,
+                                false,
+                            );
+                            let r = record.as_record();
+                            assert_eq!(r.equal_best_distinct_identity, expected[0] == expected[1]);
+                            if tied {
+                                assert!(r.mapq < 20);
+                            }
+                            if alternate && quality == Some(40) {
+                                assert_eq!(r.mapq, 0);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn only_discarded_paths_can_supply_an_observed_runner_tie() {
+        let n = 75;
+        let batch = reads(&TEMPLATE[..n], &TEMPLATE[85..], &[]);
+        let raw = batch.fragment(0).unwrap();
+        let mut fasta = TEMPLATE.to_vec();
+        for i in 0..witnesses() {
+            let mut copy = TEMPLATE.to_vec();
+            copy[31] = crate::output::complement_base(copy[31]);
+            fasta.extend(format!("\n>copy{i}\n").bytes());
+            fasta.extend(copy);
+        }
+        with_reference(&fasta, |ctx| {
+            let mut job = Job::new(raw, ctx.interpreter.interpret_meth(raw));
+            let mut pipeline = Pipeline::default();
+            let mut events = Events::default();
+            pipeline
+                .search(std::slice::from_mut(&mut job), ctx)
+                .unwrap();
+            assert_eq!(job.parts.len(), 2);
+            let q = &mut job.parts[0];
+            q.arms
+                .retain(|a| a.read.arm.orientation == GenomicOrientation::Forward);
+            add_decoys(q, ctx);
+            let a = &mut q.arms[0];
+            a.decision.capped = false;
+            a.decision.overflow = false;
+            a.decision.residual = false;
+            a.candidates
+                .retain(|c| c.projected_start % TEMPLATE.len() as i64 == 0);
+            let best = q.perfect();
+            let runner = best - 8;
+            let mut end = pipeline.place(q, ctx, &mut events).unwrap();
+            assert_eq!(end.projections.len(), witnesses() + 1);
+            assert_eq!(end.omitted, None);
+            q.screened = Some(runner);
+            end.refresh(q);
+            assert_eq!(end.unseen, Some(runner));
+            assert!(!end.near_repeat(q));
+            // In isolation there is no pending join, so the same extra
+            // copy is now an actual discarded witness.
+            q.separated = false;
+            let mut single = pipeline.place(q, ctx, &mut events).unwrap();
+            assert_eq!(single.omitted, Some(runner));
+            for deficit in [8, 7, 6, 4] {
+                single.untraced = Some(best - deficit);
+                single.refresh(q);
+                assert!(single.near_repeat(q));
+                assert_eq!(single.unseen, Some(best - deficit.min(MARGIN - 1)));
+            }
+        });
+    }
+
+    #[test]
+    fn a_clip_must_improve_the_physical_path_on_its_own_diagonal() {
+        let n = 90;
+        let mut seq = TEMPLATE[..n].to_vec();
+        seq[n - 4..].fill(b'A');
+        with_reference(&seq, |ctx| {
+            // Either clip improves the representative. The joint path
+            // pays two clip openings and only one mutation per column.
+            for removed in [2, 4] {
+                let end = n - removed;
+                let mut read = seq.clone();
+                read[end..].fill(b'G');
+                let batch = reads(&read, &read, &[]);
+                let raw = batch.fragment(0).unwrap();
+                let extent = ctx.interpreter.interpret_meth(raw).with_reference_length(n);
+                let evidence = FragmentEvidenceView::new(raw, &extent);
+                let mut job = Job::new(raw, extent);
+                let mut pipeline = Pipeline::default();
+                pipeline
+                    .search(std::slice::from_mut(&mut job), ctx)
+                    .unwrap();
+                let q = &job.parts[0];
+                let idx = q
+                    .arms
+                    .iter()
+                    .position(|a| a.read.arm.orientation == GenomicOrientation::Forward)
+                    .unwrap();
+                let query = &q.arms[idx].read;
+                let diagonal = (2 * n - 8 * removed) as i32;
+                let hit = Hit {
+                    score: 2 * end as i32,
+                    read: 0..end,
+                    reference: 0..end as u64,
+                    ops: vec![MATCH; end],
+                };
+                assert!(hit_scores(ctx, query, &hit).0 > diagonal);
+                let mut choices = Choices::default();
+                pipeline.offer_affine(
+                    q,
+                    ctx,
+                    Some(evidence),
+                    AffineOrigin {
+                        idx,
+                        start: 0,
+                        diagonal,
+                        high: false,
+                    },
+                    (&banded_sw::Profile::new(query), &hit),
+                    &mut choices,
+                );
+                let clipped = 4 * end as i32 - 2 * residual::CLIP_OPEN;
+                let full = (4 * n - 8 * removed) as i32;
+                assert_eq!(
+                    choices.hits.first().map(|h| h.score),
+                    (clipped > full).then_some(clipped)
+                );
+            }
+        });
     }
 
     fn decoys(seq: &[u8]) -> Vec<u8> {
@@ -758,7 +995,7 @@ mod tests {
             assert_eq!(q.affine.borrow().len(), 4);
             let best = result.hits[0].score;
             assert_eq!(best, 380);
-            assert!(result.omitted.is_some());
+            assert!(result.untraced.is_some());
             assert!(result.unseen.unwrap() <= best - MARGIN);
             let record = emit::capture(
                 ctx.reference,
@@ -927,14 +1164,14 @@ mod tests {
                 pipeline.offer_affine(
                     q,
                     ctx,
+                    None,
                     AffineOrigin {
                         idx,
                         start: 0,
                         diagonal,
                         high: false,
                     },
-                    &profile,
-                    &hit,
+                    (&profile, &hit),
                     &mut choices,
                 );
                 assert_eq!(!choices.hits.is_empty(), expected);

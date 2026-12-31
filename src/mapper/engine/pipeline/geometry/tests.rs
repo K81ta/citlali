@@ -335,6 +335,10 @@ fn pair_order_cannot_hide_a_stronger_late_projection() {
     use crate::mapper::engine::{emit, Arm};
     use GenomicOrientation::{Forward, Reverse};
     let mut q = disrupted_read(Dna, Forward, &[false; 64]);
+    // Overflow leaves the forward strand unresolved without invoking
+    // the independent repeat guard on both orientations.
+    q.arms[0].decision.capped = false;
+    q.arms[0].decision.overflow = true;
     q.bases = vec![b'A'; 64];
     let parts = [
         Query {

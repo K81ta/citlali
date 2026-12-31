@@ -302,7 +302,8 @@ impl Joint {
         start: u64,
         mut loss: i32,
     ) -> i32 {
-        if !self.canonical || self.corrections.is_empty() {
+        debug_assert!(self.canonical);
+        if self.corrections.is_empty() {
             return loss;
         }
         if loss == 0 {
@@ -331,40 +332,8 @@ impl Joint {
         loss
     }
 
-    pub(super) fn score(
-        &self,
-        ctx: MapperRunContext<'_>,
-        evidence: FragmentEvidenceView<'_, '_>,
-        h: &super::emit::Hypothesis,
-    ) -> i32 {
-        let n = self.len;
-        if self.canonical
-            && let [s] = h.sources.as_slice()
-            && s.intervals.iter().all(|r| r.is_match())
-            && s.intervals.iter().map(|r| r.length as usize).sum::<usize>() == n
-        {
-            let start = ctx.reference.contigs()[s.contig_id as usize].base_offset
-                + s.intervals[0].reference_start;
-            let arm = Arm {
-                orientation: s.orientation,
-                chemistry: s.chemistry,
-            };
-            let mut result =
-                self.perfect() - self.projection_loss(ctx, arm, start, 2 * n as i32 - h.score);
-            let mask = evidence.mapping_mask();
-            for role in ReadRole::ALL {
-                let (lo, hi) = self.ends[role.index()];
-                if lo < hi {
-                    let range = mask.range(role);
-                    result -= residual::CLIP_OPEN
-                        * (i32::from(lo > range.start) + i32::from(hi < range.end));
-                }
-            }
-            debug_assert_eq!(result, score(ctx, evidence, &h.sources));
-            result
-        } else {
-            score(ctx, evidence, &h.sources)
-        }
+    pub(super) fn canonical(&self) -> bool {
+        self.canonical
     }
 }
 
