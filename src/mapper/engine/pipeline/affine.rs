@@ -22,11 +22,50 @@ impl AffineOrigin {
 
 #[derive(Clone, Copy)]
 pub(super) struct Deferred {
-    pub(super) origin: AffineOrigin,
-    pub(super) upper: i32,
+    start: i64,
+    diagonal: i16,
+    score: i16,
+    idx: u8,
+    high: bool,
+}
+
+impl AffineOrigin {
+    pub(super) fn defer(self, upper: i32) -> Deferred {
+        // Only short reads can enter these queues. MIN denotes an
+        // unverified full diagonal, not a very low measured score.
+        const _: () = assert!(16 * MAX_BASES < i16::MAX as usize);
+        Deferred {
+            start: self.start,
+            idx: self.idx as u8,
+            high: self.high,
+            diagonal: if self.diagonal == i32::MIN {
+                i16::MIN
+            } else {
+                i16::try_from(self.diagonal).expect("short diagonal score")
+            },
+            score: i16::try_from(upper).expect("short band bound"),
+        }
+    }
 }
 
 impl Deferred {
+    fn origin(self) -> AffineOrigin {
+        AffineOrigin {
+            start: self.start,
+            idx: usize::from(self.idx),
+            high: self.high,
+            diagonal: if self.diagonal == i16::MIN {
+                i32::MIN
+            } else {
+                i32::from(self.diagonal)
+            },
+        }
+    }
+
+    fn upper(self) -> i32 {
+        i32::from(self.score)
+    }
+
     fn bound(
         self,
         q: &Query,
@@ -36,7 +75,7 @@ impl Deferred {
         ctx: MapperRunContext<'_>,
         gap: u64,
     ) -> Option<i32> {
-        let arm = q.arms[self.origin.idx].read.arm;
+        let arm = q.arms[usize::from(self.idx)].read.arm;
         let n = q.raw.len() as i64;
         let w = banded_sw::W as i64;
         let mut bound = None;
@@ -47,7 +86,7 @@ impl Deferred {
                 continue;
             }
             let c = &ctx.reference.contigs()[s.contig_id as usize];
-            let x = self.origin.start - c.base_offset as i64;
+            let x = self.start - c.base_offset as i64;
             if x >= c.base_length as i64 || x + n <= 0 {
                 continue;
             }
@@ -56,7 +95,7 @@ impl Deferred {
             if x < hi + w && x + n > lo - w {
                 return Some(fragment::shared_bound(
                     [q.perfect(), mate_perfect],
-                    [self.upper, mate.score],
+                    [self.upper(), mate.score],
                 ));
             }
             let distance = if first == (arm.orientation == GenomicOrientation::Forward) {
@@ -65,7 +104,7 @@ impl Deferred {
                 x - hi
             };
             if distance >= -w && distance <= (gap as i64).saturating_add(w) {
-                bound = Some(self.upper + mate.score);
+                bound = Some(self.upper() + mate.score);
             }
         }
         bound
@@ -93,7 +132,7 @@ impl Pipeline {
             let floor = self.pairs[0].0 .0 - STABLE;
             for (i, c) in found.iter_mut().enumerate() {
                 let mate = job.parts[1 - i].perfect();
-                c.deferred.retain(|d| d.upper + mate > floor);
+                c.deferred.retain(|d| d.upper() + mate > floor);
             }
         }
         for i in 0..2 {
@@ -111,19 +150,20 @@ impl Pipeline {
             // An unmaterialized mate may support a trace even when the
             // shortlist has no nearby hit. Include pending traces as well.
             let other = &job.parts[1 - i];
-            let mut light = mate
+            let rows = mate
                 .projections
                 .iter()
                 .skip(witnesses())
                 .map(|h| (h.arm.orientation, h.start, i32::from(h.score)))
                 .chain(mate.deferred.iter().map(|d| {
                     (
-                        other.arms[d.origin.idx].read.arm.orientation,
-                        d.origin.start,
-                        d.upper,
+                        other.arms[usize::from(d.idx)].read.arm.orientation,
+                        d.start,
+                        d.upper(),
                     )
-                }))
-                .collect::<Vec<_>>();
+                }));
+            let mut light = Vec::with_capacity(rows.size_hint().0);
+            light.extend(rows);
             light.sort_unstable();
             let reach = (q.raw.len() + other.raw.len() + 2 * banded_sw::W) as i64
                 + gap.min(i32::MAX as u64) as i64;
@@ -168,29 +208,30 @@ impl Pipeline {
                 changed = true;
             }
             for d in std::mem::take(&mut own.replay) {
-                if skip(own, d.upper, replay_limit) {
+                if skip(own, d.upper(), replay_limit) {
                     continue;
                 }
-                let read = &q.arms[d.origin.idx].read;
-                let profile = profiles[d.origin.idx].get_or_init(|| banded_sw::Profile::new(read));
+                let read = &q.arms[usize::from(d.idx)].read;
+                let profile =
+                    profiles[usize::from(d.idx)].get_or_init(|| banded_sw::Profile::new(read));
                 if let Some(hit) =
                     self.corridor
-                        .align_above(ctx.reference, read, profile, d.origin.start, 0)
+                        .align_above(ctx.reference, read, profile, d.start, 0)
                 {
-                    self.offer_affine(q, ctx, None, d.origin, (profile, &hit), &mut batch);
+                    self.offer_affine(q, ctx, None, d.origin(), (profile, &hit), &mut batch);
                     admit(own, &mut batch);
                 }
                 own.certified = false;
                 changed = true;
             }
-            for d in std::mem::take(&mut own.deferred) {
-                let strand = q.arms[d.origin.idx].read.arm.orientation;
-                let lo =
-                    light.partition_point(|&(r, x, _)| (r, x) < (strand, d.origin.start - reach));
+            let mut deferred = std::mem::take(&mut own.deferred);
+            deferred.retain(|&d| {
+                let strand = q.arms[usize::from(d.idx)].read.arm.orientation;
+                let lo = light.partition_point(|&(r, x, _)| (r, x) < (strand, d.start - reach));
                 let nearby = light[lo..]
                     .iter()
-                    .take_while(|&&(r, x, _)| r == strand && x <= d.origin.start + reach)
-                    .map(|&(_, _, s)| fragment::shared_bound(p, [d.upper, s]))
+                    .take_while(|&&(r, x, _)| r == strand && x <= d.start + reach)
+                    .map(|&(_, _, s)| fragment::shared_bound(p, [d.upper(), s]))
                     .max();
                 let known = mate
                     .hits
@@ -198,20 +239,20 @@ impl Pipeline {
                     .filter_map(|h| d.bound(q, h, p[1], i == 0, ctx, gap))
                     .max()
                     .max(nearby);
-                if known.unwrap_or(d.upper) > best - MARGIN
+                if known.unwrap_or(d.upper()) > best - MARGIN
                     && (known.is_some() || pricing.is_none())
                 {
-                    let read = &q.arms[d.origin.idx].read;
+                    let read = &q.arms[usize::from(d.idx)].read;
                     let profile =
-                        profiles[d.origin.idx].get_or_init(|| banded_sw::Profile::new(read));
-                    let hit =
-                        self.corridor
-                            .align_above(ctx.reference, read, profile, d.origin.start, 0);
+                        profiles[usize::from(d.idx)].get_or_init(|| banded_sw::Profile::new(read));
+                    let hit = self
+                        .corridor
+                        .align_above(ctx.reference, read, profile, d.start, 0);
                     if let Some(h) = &hit {
                         // A band rejected before scalar verification
                         // carries no full diagonal score. Recover it only
                         // if a same-start clip must compete with that path.
-                        let mut origin = d.origin;
+                        let mut origin = d.origin();
                         if ctx.mode != AnalysisMode::Meth
                             && origin.diagonal == i32::MIN
                             && origin.same_diagonal(h)
@@ -225,23 +266,24 @@ impl Pipeline {
                     }
                     q.affine
                         .borrow_mut()
-                        .push((d.origin.idx, d.origin.start, hit));
+                        .record(d.origin(), hit.as_ref(), q.candidate_count());
                     own.certified = false;
                     changed = true;
-                    continue;
+                    return false;
                 }
-                let mut upper = d.upper.max(known.unwrap_or(i32::MIN));
+                let mut upper = d.upper().max(known.unwrap_or(i32::MIN));
                 if let Some(price) = pricing {
-                    upper = upper.max(d.upper + mate.hits[0].score + price.discordant);
+                    upper = upper.max(d.upper() + mate.hits[0].score + price.discordant);
                 }
                 if let Some(u) = mate.unseen {
-                    upper = upper.max(fragment::shared_bound(p, [d.upper, u]));
+                    upper = upper.max(fragment::shared_bound(p, [d.upper(), u]));
                 }
                 if upper > best - STABLE {
                     bounds[i] = bounds[i].max(Some(upper));
                 }
-                own.deferred.push(d);
-            }
+                true
+            });
+            own.deferred = deferred;
             if changed {
                 own.hits.sort_by(|a, b| emit::compare(ctx.reference, a, b));
                 own.refresh(q);
@@ -411,6 +453,42 @@ mod tests {
             .next_batch()
             .unwrap()
             .unwrap()
+    }
+
+    #[test]
+    fn closing_a_repeated_start_after_display_preserves_the_cached_miss() {
+        let batch = reads(&TEMPLATE[..75], &TEMPLATE[85..], &[]);
+        let raw = batch.fragment(0).unwrap();
+        with_reference(TEMPLATE, |ctx| {
+            let mut job = Job::new(raw, ctx.interpreter.interpret_meth(raw));
+            let mut pipeline = Pipeline::default();
+            pipeline
+                .search(std::slice::from_mut(&mut job), ctx)
+                .unwrap();
+            let q = &job.parts[0];
+            let idx = q
+                .arms
+                .iter()
+                .position(|a| a.read.arm.orientation == GenomicOrientation::Forward)
+                .unwrap();
+            let origin = AffineOrigin {
+                idx,
+                start: 0,
+                diagonal: i32::MIN,
+                high: true,
+            };
+            q.affine.borrow_mut().record(origin, None, 4);
+            let mut found = [Choices::default(), Choices::default()];
+            for charged in 2..=6 {
+                found[0].deferred.push(origin.defer(q.perfect()));
+                assert!(pipeline
+                    .close_affine(&job, &mut found, ctx, 1000, None, None)
+                    .is_none());
+                assert!(!found[0].hits.is_empty());
+                assert_eq!(q.affine.borrow().len(), charged);
+                assert_eq!(q.affine.borrow().lookup(idx, 0), Some(None));
+            }
+        });
     }
 
     // Keep the discovery set fixed. The reference copies and the FASTQ
@@ -744,9 +822,9 @@ mod tests {
                         280,
                         vec![q.source(ctx.reference, arm, 0, 0..141, &[]).unwrap()],
                     );
-                    c.deferred.push(Deferred { origin, upper: 270 });
+                    c.deferred.push(origin.defer(270));
                     if replay {
-                        c.replay.push(Deferred { origin, upper: 244 });
+                        c.replay.push(origin.defer(244));
                     }
                     let bounds = pipe
                         .close_affine(&job, &mut found, ctx, 10, None, None)
@@ -780,15 +858,13 @@ mod tests {
                 142,
                 vec![q.source(ctx.reference, arm, 85, 0..75, &[]).unwrap()],
             );
-            let rival = Deferred {
-                origin: AffineOrigin {
-                    idx,
-                    start: 0,
-                    diagonal: 142,
-                    high: true,
-                },
-                upper: 142,
-            };
+            let rival = AffineOrigin {
+                idx,
+                start: 0,
+                diagonal: 142,
+                high: true,
+            }
+            .defer(142);
             found[0].replay.push(rival);
             assert!(pipe
                 .close_affine(&job, &mut found, ctx, 10, None, Some(300))
@@ -900,15 +976,15 @@ mod tests {
                 .is_some());
             assert_eq!(found[0].trace_bound, Some(205));
             assert!(!found[0].blocked);
-            found[0].replay.push(Deferred {
-                origin: AffineOrigin {
+            found[0].replay.push(
+                AffineOrigin {
                     idx,
                     start: TEMPLATE.len() as i64,
                     diagonal: 150,
                     high: true,
-                },
-                upper: 150,
-            });
+                }
+                .defer(150),
+            );
             assert!(pipe
                 .close_affine(&job, &mut found, ctx, 10, Some(&price), None)
                 .is_none());

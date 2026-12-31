@@ -97,15 +97,17 @@ impl Corridor {
         let peaks = count.max(far) * size_of::<(Reverse<u16>, u64)>();
         let screens = count.div_ceil(W).max(scaled(16, 4)) * size_of::<(Reverse<i32>, u64)>();
         let hits = scaled(8, 4) * (size_of::<Hit>() + Self::trace_bytes(MAX_BASES));
-        // Only one vector can grow at once.
-        scratch
-            + heads
-            + far * size_of::<u64>()
-            + count * size_of::<u16>()
-            + peaks
-            + screens
-            + hits
-            + heads.max(peaks)
+        // Old rescue allocations are transient, see growth_bytes.
+        scratch + heads + far * size_of::<u64>() + count * size_of::<u16>() + peaks + screens + hits
+    }
+
+    pub(super) fn growth_bytes(gap: u64) -> usize {
+        let count = if gap > LOCAL {
+            super::certificate::MAX_KEYS * POSTINGS_PER_KEY
+        } else {
+            2 * gap as usize + 1
+        };
+        ((1 << 16) * size_of::<u16>()).max(count * size_of::<(Reverse<u16>, u64)>())
     }
 
     pub(super) fn trace_bytes(length: usize) -> usize {

@@ -78,6 +78,7 @@ impl MappingWorkers<'_> {
                 bases,
                 raw.reads().len(),
                 self.config.max_mate_gap,
+                self.context.reference.base_count(),
             );
             resident = resident.max(retained);
             slot = slot.max(live);

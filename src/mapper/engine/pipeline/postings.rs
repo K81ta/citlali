@@ -596,4 +596,4 @@ fn dna_refinement_keeps_raw_quality_for_unknown_bases() {
 }
 
 mod windows;
-pub(super) use windows::coordinate;
+pub(super) use windows::{coordinate, window_bytes};

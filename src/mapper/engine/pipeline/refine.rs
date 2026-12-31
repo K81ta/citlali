@@ -86,6 +86,11 @@ impl Pipeline {
                 Refinement::Unchanged => continue,
                 Refinement::BoundsChanged => c.refresh(q),
                 Refinement::AddedCandidates => {
+                    // close_affine drained the old replay and resolver queues.
+                    // The new placement replaces all geometric descriptors.
+                    debug_assert!(c.replay.is_empty() && c.pending.is_empty());
+                    c.projections = Vec::new();
+                    c.deferred = Vec::new();
                     c.augment(self.place(q, ctx, events)?, q, ctx.reference)
                 }
             }

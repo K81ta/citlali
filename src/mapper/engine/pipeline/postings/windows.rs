@@ -3,14 +3,13 @@
 //! the cursors that certify exhaustive coverage.
 use super::*;
 use crate::search::meth::TagRun;
-use std::collections::BTreeMap;
 
 // Inverse of the worst-case midpoint recurrence. Entry p is the shortest
 // posting list on which the tree can reserve at least p comparisons.
 // Split p between children by min-plus convolution, then merge the jumps
 // of the parent's bit length. Only costs through the first excess matter.
 struct Reservation {
-    rows: BTreeMap<usize, Vec<usize>>,
+    last: (usize, Vec<usize>),
     budget: usize,
     longest: usize,
 }
@@ -23,7 +22,7 @@ const SHARED_BUDGET: usize = 1536;
 impl Reservation {
     fn new(budget: usize, longest: usize) -> Self {
         Self {
-            rows: BTreeMap::from([(0, vec![0])]),
+            last: (0, vec![0]),
             budget,
             longest,
         }
@@ -61,24 +60,36 @@ impl Reservation {
     }
 
     fn local(&mut self, a: usize) -> &[usize] {
-        if !self.rows.contains_key(&a) {
-            let (left, right) = (a / 2, (a - 1) / 2);
-            self.local(left);
-            self.local(right);
-            let row = thresholds(
-                &self.rows[&left],
-                &self.rows[&right],
-                self.budget,
-                self.longest,
-            );
-            self.rows.insert(a, row);
+        // A balanced tree has at most two consecutive subtree sizes
+        // on each level. Build both parents, then retire both children.
+        // Only the last root is reused across the two posting lists.
+        fn adjacent(a: usize, budget: usize, longest: usize) -> (Vec<usize>, Vec<usize>) {
+            if a == 1 {
+                return (vec![0], thresholds(&[0], &[0], budget, longest));
+            }
+            let (small, large) = adjacent(a / 2, budget, longest);
+            let row = |l: &[usize], r: &[usize]| thresholds(l, r, budget, longest);
+            let mixed = row(&small, &large);
+            if a.is_multiple_of(2) {
+                (row(&small, &small), mixed)
+            } else {
+                (mixed, row(&large, &large))
+            }
         }
-        &self.rows[&a]
+        if self.last.0 != a {
+            self.last = (0, vec![0]);
+            if a != 0 {
+                self.last = (a, adjacent(a, self.budget, self.longest).1);
+            }
+        }
+        &self.last.1
     }
 }
 
 fn thresholds(l: &[usize], r: &[usize], budget: usize, longest: usize) -> Vec<usize> {
-    let mut children = vec![usize::MAX; (l.len() + r.len() - 1).min(budget + 2)];
+    let n = (l.len() + r.len() - 1).min(budget + 2);
+    let mut children = Vec::with_capacity(n + usize::BITS as usize);
+    children.resize(n, usize::MAX);
     for (i, &x) in l.iter().take(children.len()).enumerate() {
         for (v, &y) in children[i..].iter_mut().zip(r) {
             *v = (*v).min(x.saturating_add(y));
@@ -137,7 +148,7 @@ impl Anchor {
 
 fn anchors(q: &Query, ctx: MapperRunContext<'_>) -> Vec<Anchor> {
     let contigs = ctx.reference.contigs();
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(q.candidate_count());
     for a in &q.arms {
         let mut profile =
             (ctx.mode == AnalysisMode::Meth).then(|| NeutralProfile::new(&a.read, ctx.reference));
@@ -238,22 +249,24 @@ fn batch_size(runs: &[Run], budget: usize, count: usize) -> (usize, usize) {
 fn collect(s: &mut Search, ctx: MapperRunContext<'_>, mut starts: Vec<i64>) {
     starts.sort_unstable();
     starts.dedup();
-    let mut known: Vec<_> = s
-        .candidates
-        .iter()
-        .filter(|c| c.state != State::Pruned)
-        .map(|c| c.projected_start)
-        .collect();
+    let mut known = Vec::with_capacity(s.candidates.len());
+    known.extend(
+        s.candidates
+            .iter()
+            .filter(|c| c.state != State::Pruned)
+            .map(|c| c.projected_start),
+    );
     known.sort_unstable();
     s.candidates
         .retain(|c| c.state != State::Pruned || starts.binary_search(&c.projected_start).is_err());
+    // Replace pruned rows before reserving. Only genuinely new starts
+    // need capacity, even if the window repeats the entire initial table.
+    starts.retain(|start| known.binary_search(start).is_err());
+    s.candidates.reserve_exact(starts.len());
     let mut best = s.loss();
     let mut cursor = crate::search::ContigCursor::new(ctx.reference);
     let len = s.read.bases().len() as u64;
     for start in starts {
-        if known.binary_search(&start).is_ok() {
-            continue;
-        }
         // Neutral ranking consumes both alphabets together. Only the
         // contig boundary is needed to distinguish a partial diagonal.
         let (score, state) = if ctx.mode == AnalysisMode::Meth {
@@ -320,27 +333,26 @@ fn query_mate(
     let runs = selected(s);
     let probes = config().probe_budget;
     let budget = probes + share.saturating_sub(s.continued);
-    let mut starts = Vec::new();
+    let mut starts = Vec::with_capacity(budget);
     let n = s.read.bases().len() as i64;
-    let mut own = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for &a in anchors {
-        if a.arm.orientation == arm.orientation
-            && (ctx.mode == AnalysisMode::Meth || arm == a.arm)
-            && seen.insert((a.id, a.start))
-        {
-            own.push(a);
-        }
-    }
+    // Preserve the first occurrence and original rank of each window.
+    let mut own = Vec::with_capacity(anchors.len());
+    own.extend(anchors.iter().enumerate().filter_map(|(rank, a)| {
+        (a.arm.orientation == arm.orientation && (ctx.mode == AnalysisMode::Meth || arm == a.arm))
+            .then_some(rank)
+    }));
+    own.sort_unstable_by_key(|&i| (anchors[i].id, anchors[i].start, i));
+    own.dedup_by_key(|&mut i| (anchors[i].id, anchors[i].start));
+    own.sort_unstable();
     let (count, reserved) = batch_size(&runs, budget, own.len());
     let mut remaining = budget - reserved;
     if count != 0 {
-        let mut windows = Vec::new();
+        let mut windows = Vec::with_capacity(count * runs.len());
         for (j, (i, r)) in runs.iter().enumerate() {
             let k = s.keys[*i].start();
-            let mut lower = Vec::new();
-            for (rank, a) in own[..count].iter().enumerate() {
-                let w = a.postings(ctx, right, n, gap, k);
+            let mut lower = Vec::with_capacity(count);
+            for (rank, &i) in own[..count].iter().enumerate() {
+                let w = anchors[i].postings(ctx, right, n, gap, k);
                 lower.push((w.start, rank, 0));
                 windows.push((rank, j, w.end, k, r.end));
             }
@@ -400,8 +412,27 @@ fn query_mate(
     {
         s.decision.words[2] += charged;
     }
+    debug_assert!(starts.len() <= budget);
     collect(s, ctx, starts);
     Ok(())
+}
+
+pub(in super::super) fn window_bytes(
+    anchors: usize,
+    one: usize,
+    arm: usize,
+    budget: usize,
+) -> usize {
+    let indices = size_of::<usize>();
+    let table = 4 * (budget.max(SHARED_BUDGET) + 2 + usize::BITS as usize) * indices + indices;
+    let windows = budget
+        * (size_of::<(usize, usize, u64, usize, usize)>() + size_of::<(u64, usize, usize)>());
+    let collect = arm * (size_of::<i64>() + size_of::<Candidate>());
+    anchors * size_of::<Anchor>()
+        + one * indices
+        + 2 * size_of::<Run>()
+        + budget * size_of::<i64>()
+        + table.max(windows).max(collect)
 }
 
 // Return the fragment credit still available to continuation and proof

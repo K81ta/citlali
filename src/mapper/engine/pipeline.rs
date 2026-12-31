@@ -28,6 +28,7 @@ use std::ops::Range;
 mod affine;
 use affine::{AffineOrigin, Deferred};
 mod blocks;
+mod cache;
 mod capacity;
 mod geometry;
 #[cfg(test)]
@@ -213,6 +214,9 @@ impl Projection {
 }
 
 type Raw = [Option<u32>; 2];
+type Plan = (i32, Reverse<i32>, usize, i64, bool, i32, i32);
+type Finalist = (usize, i64, super::verify::Evidence, Option<Hit>);
+type Scan = ((u64, Arm, u64), Option<i32>);
 #[derive(Default)]
 struct Query {
     bases: Vec<u8>,
@@ -224,7 +228,7 @@ struct Query {
     alternate: Option<Candidate>,
     separated: bool,
     // Spend the display allowance once per query, even after continuation.
-    affine: std::cell::RefCell<Vec<(usize, i64, Option<Hit>)>>,
+    affine: std::cell::RefCell<cache::Cache>,
     #[cfg(feature = "diagnostics")]
     injected: Vec<TruthAnchor>,
 }
@@ -243,6 +247,10 @@ struct Search {
 type Run = (usize, Range<usize>);
 
 impl Query {
+    fn candidate_count(&self) -> usize {
+        self.arms.iter().map(|s| s.candidates.len()).sum()
+    }
+
     fn single(n: usize) -> Self {
         Self {
             bases: Vec::with_capacity(n),
@@ -538,6 +546,12 @@ impl<'a> Job<'a> {
         self.raw.ordinal()
     }
 
+    fn retire_traces(&mut self) {
+        for part in &mut self.parts {
+            *part.affine.get_mut() = cache::Cache::default();
+        }
+    }
+
     pub(crate) fn new(raw: FragmentView<'a>, mut interpretation: FragmentInterpretation) -> Self {
         let provisional = interpretation.take_provisional_dna();
         let open = provisional
@@ -629,7 +643,6 @@ impl<'a> Job<'a> {
 pub(crate) struct Pipeline {
     ring: Ring,
     corridor: Corridor,
-    projections: Vec<Projection>,
     pairs: Vec<Pair>,
 }
 
@@ -639,7 +652,6 @@ impl Pipeline {
         size_of::<Self>()
             + self.ring.heap_bytes()
             + self.corridor.heap_bytes()
-            + vec_bytes(&self.projections)
             + vec_bytes(&self.pairs)
     }
 
@@ -856,6 +868,7 @@ impl Paths {
         if self.visited.contains(&insert) {
             return false;
         }
+        self.visited.reserve_exact(1);
         self.visited.push(insert);
         true
     }
@@ -924,8 +937,17 @@ impl Choices {
     fn augment(&mut self, newer: Self, q: &Query, reference: &CanonicalReference) {
         self.projections = newer.projections;
         self.deferred = newer.deferred;
-        self.replay.extend(newer.replay);
-        self.pending.extend(newer.pending);
+        // Reuse the incoming queues after closure. Preserve any older
+        // recipes if a caller augments before the next pair price.
+        fn append<T>(old: &mut Vec<T>, new: Vec<T>) {
+            if old.is_empty() {
+                *old = new;
+            } else {
+                old.extend(new);
+            }
+        }
+        append(&mut self.replay, newer.replay);
+        append(&mut self.pending, newer.pending);
         self.trace_bound = self.trace_bound.max(newer.trace_bound);
         self.blocked |= newer.blocked;
         self.uncertain_tail |= newer.uncertain_tail;
@@ -1039,6 +1061,12 @@ impl Choices {
         wins
     }
 
+    fn retire(&mut self) {
+        debug_assert!(self.replay.is_empty() && self.pending.is_empty());
+        self.projections = Vec::new();
+        self.deferred = Vec::new();
+    }
+
     fn unpaired(
         [a, b]: [Self; 2],
         parts: &[Query],
@@ -1150,10 +1178,7 @@ impl Choices {
                 self.hits.push(h);
                 origins.push(origin);
             } else if let Some(origin) = origin {
-                self.replay.push(Deferred {
-                    origin,
-                    upper: h.score,
-                });
+                self.replay.push(origin.defer(h.score));
             }
         }
         self.path_bytes = self.hits.iter().map(Hypothesis::path_bytes).sum();
@@ -1710,7 +1735,7 @@ impl Pipeline {
         let mut result = Choices::default();
         let reference = ctx.reference;
         let n = q.bases.len();
-        let count: usize = q.arms.iter().map(|s| s.candidates.len()).sum();
+        let count = q.candidate_count();
         // Whole and flank ties use physical order, including for the
         // affine display allowance. Keep the input only as an index.
         // Only the best eight of each can enter the affine shortlist.
@@ -1737,9 +1762,7 @@ impl Pipeline {
                     .filter_map(|a| a.loss().map(|l| (l, a.decision.residual)))
                     .min_by_key(|t| t.0)
                     .is_none_or(|(l, high)| l > 0 && high));
-        let projections = &mut self.projections;
-        projections.clear();
-        projections.reserve_exact(if neutral { 2 * count } else { count });
+        let mut projections = Vec::with_capacity(if neutral { 2 * count } else { count });
         // At most two orientations per conversion alphabet. Share the
         // scalar fallback with flank ranking and traceback.
         let prepare = |idx: usize| &q.arms[idx].read;
@@ -1946,7 +1969,7 @@ impl Pipeline {
                 true
             });
         }
-        projections.sort_by_cached_key(|p| {
+        projections.sort_by_key(|p| {
             (
                 Reverse(p.score),
                 projection_order(reference, p.start, p.arm),
@@ -1954,10 +1977,7 @@ impl Pipeline {
             )
         });
         projections.dedup_by_key(|p| (p.start, p.arm, p.trim));
-        if q.separated {
-            result.projections.clone_from(projections);
-        }
-        for &p in projections.iter() {
+        for &p in &projections {
             if let Some(source) = p.source(q, reference) {
                 let score = i32::from(p.score);
                 if let Some(e) = evidence {
@@ -1974,6 +1994,12 @@ impl Pipeline {
                 }
                 result.offer(score, vec![source]);
             }
+        }
+        if q.separated {
+            result.projections = projections;
+            result.deferred.reserve_exact(count);
+        } else {
+            drop(projections);
         }
         let high = strongest.is_none_or(|(_, high)| high);
         // Both chemistries were rescored at each discovered diagonal.
@@ -2004,7 +2030,7 @@ impl Pipeline {
 
         let affine_limit = if neutral { 8 } else { 4 };
         let top = count.min(if high { 8 } else { affine_limit });
-        let mut finalists = Vec::new();
+        let mut finalists: Vec<Finalist> = Vec::new();
         let mut selected = [empty; 16];
         selected[..top].copy_from_slice(&whole[..top]);
         let mut selected_len = top;
@@ -2070,7 +2096,7 @@ impl Pipeline {
                 } else {
                     0
                 };
-            let mut plan = Vec::new();
+            let mut plan: Vec<Plan> = Vec::with_capacity(if first { len } else { count });
             let mut ordinal = 0;
             let mut splits = split_at[..len].iter().copied().peekable();
             for (idx, search) in q.arms.iter().enumerate() {
@@ -2106,15 +2132,15 @@ impl Pipeline {
                     // has a price, even outside the independent window.
                     if !split && block_loss >= threshold {
                         if q.separated {
-                            result.deferred.push(Deferred {
-                                origin: AffineOrigin {
+                            result.deferred.push(
+                                AffineOrigin {
                                     idx,
                                     start,
                                     diagonal: i32::MIN,
                                     high,
-                                },
-                                upper: perfect - block_loss,
-                            });
+                                }
+                                .defer(perfect - block_loss),
+                            );
                         }
                         continue;
                     }
@@ -2148,7 +2174,6 @@ impl Pipeline {
                     plan.push((
                         (loss.gap() + baseline).max(block_loss),
                         Reverse(score),
-                        projection_order(reference, start, query.arm),
                         idx,
                         start,
                         split,
@@ -2157,9 +2182,20 @@ impl Pipeline {
                     ));
                 }
             }
-            plan.sort_unstable();
+            plan.sort_unstable_by_key(|&(loss, score, idx, start, split, clip, block)| {
+                (
+                    loss,
+                    score,
+                    projection_order(reference, start, prepare(idx).arm),
+                    idx,
+                    start,
+                    split,
+                    clip,
+                    block,
+                )
+            });
 
-            for (_, Reverse(diagonal), _, idx, start, split, clip_loss, block_loss) in plan {
+            for (_, Reverse(diagonal), idx, start, split, clip_loss, block_loss) in plan {
                 let query = prepare(idx);
                 let upper = perfect - block_loss;
                 // Seed-specific losses order the work. They do not
@@ -2173,12 +2209,12 @@ impl Pipeline {
                     high,
                 };
                 let profile = || profiles[idx].get_or_init(|| banded_sw::Profile::new(query));
-                let cached = cache.iter().find(|(i, x, _)| *i == idx && *x == start);
+
                 // The verified full diagonal already attains the SW optimum.
                 let hit = if diagonal == perfect {
                     None
-                } else if let Some((_, _, h)) = cached {
-                    h.clone()
+                } else if let Some(h) = cache.lookup(idx, start) {
+                    h
                 } else if required || (upper > display && cache.len() < affine_limit) {
                     // Local SW reports an inclusive floor. Refunds and joint
                     // observations lack a fixed correction, so disable it there.
@@ -2191,14 +2227,14 @@ impl Pipeline {
                         .corridor
                         .align_above(reference, query, profile(), start, floor);
                     if cache.len() < affine_limit {
-                        cache.push((idx, start, h.clone()));
+                        cache.record(origin, h.as_ref(), affine_limit);
                     }
                     h
                 } else {
                     if upper > display {
                         debug_assert!(cache.len() >= affine_limit);
                         if q.separated {
-                            result.deferred.push(Deferred { origin, upper });
+                            result.deferred.push(origin.defer(upper));
                         } else {
                             omitted = omitted.max(Some(upper));
                         }
@@ -2212,8 +2248,15 @@ impl Pipeline {
                     let before = result.hits.len();
                     self.offer_affine(q, ctx, evidence, origin, (profile(), h), &mut result);
                     if q.separated && result.hits.len() > before {
+                        if origins.capacity() == 0 {
+                            origins.reserve_exact(mate_limit());
+                        }
                         origins.resize(before, None);
                         origins.resize(result.hits.len(), Some(origin));
+                        if result.hits.len() > 2 * witnesses() && result.replay.capacity() == 0 {
+                            // Two chemistries or two DNA starts, never both.
+                            result.replay.reserve_exact(2 * count);
+                        }
                         result.compact_traces(reference, &mut origins);
                     }
                 }
@@ -2401,7 +2444,9 @@ impl Pipeline {
         result: &mut Choices,
     ) {
         let reference = ctx.reference;
-        for r in residual::resolve(reference, ctx.mode, diags, discordant, &mut result.blocked) {
+        let resolved =
+            residual::resolve(reference, ctx.mode, diags, discordant, &mut result.blocked);
+        for r in resolved {
             debug_assert_eq!(r.class == residual::Class::Split, r.pieces.len() >= 2);
             let flipped = (ctx.mode == AnalysisMode::Meth && !discordant).then(|| {
                 // Both arms must switch together to preserve XR.
@@ -2411,6 +2456,9 @@ impl Pipeline {
                 })
             });
             if q.separated && !discordant && result.hits.len() >= 2 * witnesses() {
+                if result.pending.is_empty() {
+                    result.pending.reserve_exact(residual::limit());
+                }
                 result.pending.push((r, flipped));
             } else {
                 Self::offer_resolution(q, ctx, evidence, r, flipped, result);
@@ -2851,7 +2899,7 @@ impl Pipeline {
         // coordinate consumes the affordable runs for both mates, including
         // pending keys. Only refinement may spend the remaining credit.
         let mut placements = [self.place(q1, ctx, events)?, self.place(q2, ctx, events)?];
-        let mut scanned = [Vec::new(), Vec::new()];
+        let mut scanned: [Vec<Scan>; 2] = [Vec::new(), Vec::new()];
         let mut quota = 2 * arm_budget();
         // Each restart closes a trace, visits a new window, changes a
         // key proof or consumes a posting suffix. Always reprice.
@@ -2952,9 +3000,15 @@ impl Pipeline {
             break (concordant, anchored_a, anchored_b, pricing, affine_bounds);
         };
         let Some(pricing) = pricing else {
-            let single = Choices::unpaired(placements, &job.parts, affine_bounds, ctx);
+            let mut single = Choices::unpaired(placements, &job.parts, affine_bounds, ctx);
+            single.retire();
+            job.retire_traces();
             return Ok(paths.finish(single, ctx.reference));
         };
+        job.retire_traces();
+        for choices in &mut placements {
+            choices.retire();
+        }
         let [mut a, mut b] = placements;
         let (q1, q2) = (&job.parts[0], &job.parts[1]);
         let pairs = &mut self.pairs;
@@ -2968,6 +3022,7 @@ impl Pipeline {
             withhold,
         } = pricing;
         for (c, hits) in [&mut a, &mut b].into_iter().zip(extra) {
+            c.hits.reserve_exact(hits.len());
             c.hits.extend(hits);
         }
         let evidence = FragmentEvidenceView::new(job.raw, &job.interpretation);
@@ -3212,6 +3267,9 @@ impl Pipeline {
         events.reopen = true;
         #[cfg(feature = "diagnostics")]
         crate::diagnostics::separated_fallback();
+        // Keep the original nominations for reporting if the overlap wins.
+        // Its traceback cache cannot be queried again.
+        job.retire_traces();
         self.search(std::slice::from_mut(&mut retry), ctx)?;
         let mut paths = Paths::default();
         let insert = Insert::new(job.raw, &job.interpretation).unwrap();
