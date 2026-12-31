@@ -20,19 +20,19 @@ use noodles_csi::{
 
 use super::cpg_counts::CpgRank;
 use crate::output::bgzf::{
-    acquire_worker_memory, workers_for_background_threads, BgzfWriter, PendingIndexQueue,
+    workers_for_background_threads, workers_for_capacity, BgzfWriter, PendingIndexQueue,
 };
 use crate::reference::CanonicalReference;
 use crate::runtime::external_sort::{
     ExternalSortConfig, ExternalSorter, SortEncoder, SortRecordCodec, SpillDiskTracker,
 };
-use crate::runtime::memory::MemoryBudget;
+use crate::runtime::memory::Capacity;
 
 pub(super) const MAX_PATTERN_CPGS: usize = 4096;
 const INDEX_MIN_SHIFT: u8 = 12;
 // A depth of ten consumes 30 bits of path in CSI's 32-bit bin IDs.
 const INDEX_MAX_DEPTH: u8 = 10;
-const PAT_IO_BUFFER_BYTES: usize = 64 * 1024;
+const PAT_IO_BUFFER_BYTES: usize = 8 * 1024;
 
 type PatSorter<'a> = ExternalSorter<'a, PatternRow, PatternCodec>;
 
@@ -40,7 +40,7 @@ pub(super) struct PatOutput<'a> {
     /// Shared with the CpG counts.
     pub(super) rank: Rc<CpgRank<'a>>,
     sorter: PatSorter<'a>,
-    memory: &'a MemoryBudget,
+    output: Capacity,
     path: PathBuf,
     compression_level: u32,
     molecules: u64,
@@ -62,24 +62,25 @@ impl<'a> PatOutput<'a> {
         path: PathBuf,
         compression_level: u32,
         config: &ExternalSortConfig,
-        memory: &'a MemoryBudget,
+        memory: &Capacity,
         spill: &'a SpillDiskTracker,
     ) -> Result<Self, String> {
+        let rank = Rc::new(CpgRank::build(reference, memory)?);
+        let sorting = memory.after(CpgRank::bytes(reference))?;
         Ok(Self {
-            rank: Rc::new(CpgRank::build(
-                reference,
-                memory
-                    .reserve_now(CpgRank::bytes(reference))
-                    .map_err(|e| format!("PAT rank checkpoints: {e}"))?,
-            )?),
-            sorter: ExternalSorter::new(PatternCodec, config, memory, spill)
+            rank,
+            sorter: ExternalSorter::new(PatternCodec, config, &sorting, spill)
                 .map_err(|e| e.to_string())?,
-            memory,
+            output: *memory,
             path,
             compression_level,
             molecules: 0,
             skipped_long: 0,
         })
+    }
+
+    pub(super) fn set_output_capacity(&mut self, output: Capacity) {
+        self.output = output;
     }
 
     /// Called CpGs in canonical forward coordinates, sorted and deduplicated
@@ -124,8 +125,8 @@ impl<'a> PatOutput<'a> {
     pub(super) fn finish(self, output_threads: usize) -> Result<PatStats, String> {
         let Self {
             rank,
-            mut sorter,
-            memory,
+            sorter,
+            output,
             path,
             compression_level,
             molecules,
@@ -138,10 +139,9 @@ impl<'a> PatOutput<'a> {
         let sink_bytes = pat_sink_bytes(reference, rank.total, depth, molecules)?;
         // The CpG counts were dropped before, so this releases the checkpoints.
         drop(rank);
-        let _sink_credit = sorter
-            .reserve_for_sink(sink_bytes)
-            .map_err(|e| e.to_string())?;
-
+        output
+            .check(sink_bytes)
+            .map_err(|e| format!("PAT index: {e}"))?;
         let index_path = path.with_extension("gz.csi");
         let pat_partial = partial_path(&path);
         let csi_partial = partial_path(&index_path);
@@ -155,13 +155,13 @@ impl<'a> PatOutput<'a> {
         }
 
         let desired_workers = workers_for_background_threads(output_threads.saturating_sub(1));
-        let sort_headroom = sorter.spilled_finish_headroom_bytes();
-        let (worker_count, _worker_credit) =
-            acquire_worker_memory(memory, desired_workers, true, sort_headroom);
-
+        let worker_count =
+            workers_for_capacity(output.limit_bytes() - sink_bytes, desired_workers, true);
+        let mut created = [false; 2];
         let write_result = (|| -> Result<u64, String> {
             let pat_file =
                 File::create_new(&pat_partial).map_err(|e| format!("create PAT: {e}"))?;
+            created[0] = true;
             let mut pat = BgzfWriter::new(
                 BufWriter::with_capacity(PAT_IO_BUFFER_BYTES, pat_file),
                 compression_level,
@@ -265,6 +265,7 @@ impl<'a> PatOutput<'a> {
             let index = index.set_header(header).build(name_count);
             let csi_file =
                 File::create_new(&csi_partial).map_err(|e| format!("create PAT CSI: {e}"))?;
+            created[1] = true;
             let mut writer =
                 csi::io::Writer::new(BufWriter::with_capacity(PAT_IO_BUFFER_BYTES, csi_file));
             writer
@@ -283,18 +284,21 @@ impl<'a> PatOutput<'a> {
             Ok(result) => result,
             Err(error) => {
                 // `pat` has been dropped above, joining any background threads before cleanup.
-                let _ = fs::remove_file(&pat_partial);
-                let _ = fs::remove_file(&csi_partial);
+                for (owned, file) in created.into_iter().zip([&pat_partial, &csi_partial]) {
+                    if owned {
+                        let _ = fs::remove_file(file);
+                    }
+                }
                 return Err(error);
             }
         };
 
-        if let Err(e) = fs::rename(&pat_partial, &path) {
+        if let Err(e) = crate::runtime::publish::move_exclusive(&pat_partial, &path) {
             let _ = fs::remove_file(&pat_partial);
             let _ = fs::remove_file(&csi_partial);
             return Err(format!("publish PAT: {e}"));
         }
-        if let Err(e) = fs::rename(&csi_partial, &index_path) {
+        if let Err(e) = crate::runtime::publish::move_exclusive(&csi_partial, &index_path) {
             let _ = fs::remove_file(&csi_partial);
             return Err(format!("publish PAT CSI: {e}"));
         }
@@ -317,7 +321,8 @@ fn pat_sink_bytes(
 ) -> Result<usize, String> {
     // PAT and CSI BGZF writers run sequentially. Include the compression
     // workspace, buffered I/O, pending pattern payloads and CSI metadata.
-    const CODEC_BYTES: usize = 256 * 1024;
+    const CODEC_BYTES: usize =
+        crate::output::bgzf::SERIAL_BGZF + PAT_IO_BUFFER_BYTES + 4 * MAX_PATTERN_CPGS;
     const INDEX_ENTRY_BYTES: usize = 256;
     let contigs = reference.contigs();
     let contig_count = contigs.len() as u64;
@@ -453,7 +458,7 @@ mod tests {
         let cached = CanonicalReference::open(&prepared).unwrap();
         assert_eq!(reference.reference_id(), cached.reference_id());
         assert_eq!(reference.contigs()[0].name, "chrZ");
-        let memory = MemoryBudget::new(1024 * 1024).unwrap();
+        let memory = Capacity::new(1024 * 1024).unwrap();
         let mut files = Vec::new();
 
         for (name, divisor, reference) in [
@@ -538,10 +543,7 @@ mod tests {
         let mut unordered = original.clone();
         unordered[8..16].copy_from_slice(&4_u64.to_le_bytes());
         std::fs::write(&rank, unordered).unwrap();
-        let build = || {
-            let credit = memory.reserve_now(CpgRank::bytes(&cached)).unwrap();
-            CpgRank::build(&cached, credit)
-        };
+        let build = || CpgRank::build(&cached, &memory);
         assert!(matches!(build(), Err(e) if e.contains("checkpoints or total")));
         // A stale cache can pass the structural checks but still assign
         // the same ordinal to two different CpGs across a block boundary.
@@ -582,7 +584,7 @@ mod tests {
         .unwrap();
         crate::reference::test_support::prepare_reference_base(&fasta, &artifact).unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
-        let memory = MemoryBudget::new(1024 * 1024).unwrap();
+        let memory = Capacity::new(1024 * 1024).unwrap();
         let spill = SpillDiskTracker::new();
         let config = ExternalSortConfig {
             temp_root: dir.to_owned(),
@@ -630,7 +632,7 @@ mod tests {
         std::fs::write(&fasta, format!(">chr1\n{}\n", "CG".repeat(4000))).unwrap();
         crate::reference::test_support::prepare_reference_base(&fasta, &artifact).unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
-        let memory = MemoryBudget::new(64 * 1024 * 1024).unwrap();
+        let memory = Capacity::new(64 * 1024 * 1024).unwrap();
         let spill = SpillDiskTracker::new();
         let config = ExternalSortConfig {
             temp_root: dir.to_owned(),
@@ -668,7 +670,7 @@ mod tests {
 
         assert_eq!(results[0].0, results[1].0);
         assert_eq!(results[0].1, results[1].1);
-        assert_eq!(memory.snapshot().current_bytes, 0);
+        assert_eq!(spill.live_bytes(), 0);
 
         // Locate a physical BGZF boundary, then compare a query spanning it and
         // a query with no starts to the actual rows from a sequential scan.

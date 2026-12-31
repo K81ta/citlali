@@ -88,27 +88,6 @@ impl MoleculeKeyCounts {
     }
 }
 
-impl MappingCounts {
-    fn merge(&mut self, block: Self) {
-        // Names every field, so that a new one cannot be forgotten.
-        macro_rules! merge {
-            ($($group:ident: $ty:ident { $($field:ident),* })*) => {$(
-                let $ty { $($field,)* } = block.$group;
-                $(self.$group.$field += $field;)*
-            )*};
-        }
-        self.equal_best_distinct_identity += block.equal_best_distinct_identity;
-        self.search_limited += block.search_limited;
-        merge! {
-            physical: PhysicalCounts {
-                direct_overlap_resolved, adapter_resolved, reference_resolved,
-                unresolved_pairs, short_insert, technical_observations
-            }
-            component_confidence: ComponentCounts { multi_source_fragments, components }
-        }
-    }
-}
-
 impl MappingSummary {
     /// The counts are at most the number of bases that this run has read, so
     /// they cannot overflow.
@@ -116,13 +95,5 @@ impl MappingSummary {
         count_record(&mut self.counts, record);
         record.state().tally(&mut self.states);
         self.fragments += 1;
-    }
-
-    pub(crate) fn append(&mut self, block: Self) {
-        self.counts.merge(block.counts);
-        for (total, value) in self.states.iter_mut().zip(block.states) {
-            *total += value;
-        }
-        self.fragments += block.fragments;
     }
 }

@@ -62,7 +62,8 @@ impl CanonicalReference {
     }
 
     pub(super) fn from_manifest(root: &Path, manifest: Manifest) -> Result<Self> {
-        let contigs = manifest.contigs;
+        let mut contigs = manifest.contigs;
+        contigs.shrink_to_fit();
         let count = base_count(&contigs);
         let bases = map_file(&root.join(BASES_PATH))?;
         if bases.len() as u64 != count.div_ceil(2) {

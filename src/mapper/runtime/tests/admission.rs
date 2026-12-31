@@ -1,6 +1,6 @@
 //! Observe the complete worker, including old capacity during reallocation.
-//! Fixture data and the shared reference belong to separate accounts.
-use super::super::{InputReader, MappingWorkers, MemoryBudget, WorkerScratch};
+//! Fixture data and the shared reference belong to separate workspaces.
+use super::super::{Capacity, InputReader, MappingWorkers, WorkerScratch};
 use super::*;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -11,8 +11,8 @@ struct Heap {
     live: usize,
     peak: usize,
     underflow: bool,
-    initial_credit: usize,
-    credit: usize,
+    initial_workspace: usize,
+    workspace: usize,
     excess: usize,
 }
 
@@ -20,12 +20,12 @@ thread_local! {
     static MEASURE: Cell<Option<Heap>> = const { Cell::new(None) };
 }
 
-pub(in crate::mapper::runtime) fn credit(bytes: usize) {
+pub(in crate::mapper::runtime) fn workspace(bytes: usize) {
     if let Some(mut h) = MEASURE.get() {
-        if h.initial_credit == 0 {
-            h.initial_credit = bytes;
+        if h.initial_workspace == 0 {
+            h.initial_workspace = bytes;
         }
-        h.credit = bytes;
+        h.workspace = bytes;
         MEASURE.set(Some(h));
     }
 }
@@ -35,7 +35,7 @@ fn account(add: usize, remove: usize) {
         if let Some(mut h) = cell.get() {
             h.live = h.live.saturating_add(add);
             h.peak = h.peak.max(h.live);
-            h.excess = h.excess.max(h.live.saturating_sub(h.credit));
+            h.excess = h.excess.max(h.live.saturating_sub(h.workspace));
             h.underflow |= h.live < remove;
             h.live = h.live.saturating_sub(remove);
             cell.set(Some(h));
@@ -81,7 +81,7 @@ unsafe impl GlobalAlloc for Counting {
 }
 
 #[test]
-fn worker_credit_covers_live_and_peak_capacity() {
+fn worker_workspace_covers_live_and_peak_capacity() {
     let mut generate = random_bases(7653);
     let repeat = generate(420);
     let unique = generate(1300);
@@ -143,10 +143,9 @@ fn worker_credit_covers_live_and_peak_capacity() {
     ] {
         #[cfg(feature = "diagnostics")]
         crate::diagnostics::TEST_ENLARGE.set(limit == 256);
-        let memory = MemoryBudget::new(limit << 20).unwrap();
+        let memory = Capacity::new(limit << 20).unwrap();
         let stop = AtomicBool::new(false);
         let worker = MappingWorkers {
-            bam_enabled: true,
             context: MapperRunContext {
                 reference: &fixture.reference,
                 index: &indexes,
@@ -158,37 +157,35 @@ fn worker_credit_covers_live_and_peak_capacity() {
                 worker_count: workers,
                 ..config(limit << 20)
             },
-            progress_reserve_bytes: 0,
-            memory: &memory,
+            capacity: memory,
             mapper_stats: None,
             cancelled: &stop,
         };
         let mut scratch = WorkerScratch::default();
         if limit == 4 {
-            let tiny = MemoryBudget::new(256 << 10).unwrap();
+            let tiny = Capacity::new(256 << 10).unwrap();
             let denied = MappingWorkers {
-                bam_enabled: true,
                 config: config(256 << 10),
-                memory: &tiny,
+                capacity: tiny,
                 context: worker.context,
-                progress_reserve_bytes: 0,
                 mapper_stats: None,
                 cancelled: &stop,
             };
             MEASURE.set(Some(Heap::default()));
-            let err = denied.map_batch(&batches[0], &mut scratch, |_, _| unreachable!());
+            let err = denied.map_batch(&batches[0], &mut scratch, |_| unreachable!());
             let h = MEASURE.take().unwrap();
             assert!(
                 matches!(err, Err(RuntimeError::MemoryRequestTooLarge { .. })),
                 "{err:?}"
             );
-            assert_eq!((h.peak, tiny.snapshot().current_bytes), (0, 0));
+            assert_eq!((h.peak, scratch.peak), (0, 0));
             scratch = WorkerScratch::default();
         }
+        let mut work = super::super::ProjectionScratch::default();
         MEASURE.set(Some(Heap::default()));
         for batch in &batches {
             let mut count = 0;
-            let result = worker.map_batch(batch, &mut scratch, |record, work| {
+            let result = worker.map_batch(batch, &mut scratch, |record| {
                 crate::output::bam::project_and_encode_with_scratch(
                     record.as_record(),
                     &fixture.reference,
@@ -201,34 +198,35 @@ fn worker_credit_covers_live_and_peak_capacity() {
             });
             let h = MEASURE.take().unwrap();
             result.unwrap();
-            let credit = memory.snapshot().current_bytes;
+            let workspace = scratch.peak;
             eprintln!(
-                "{mode:?} gap={gap} n={} worker {workers} {h:?} credit={credit}",
+                "{mode:?} gap={gap} n={} worker {workers} {h:?} workspace={workspace}",
                 batch.len()
             );
             assert_eq!(count, batch.len());
             assert_eq!(h.excess, 0, "{h:?}");
-            assert!(!h.underflow && h.live <= h.peak && h.peak < credit && credit <= limit << 20);
+            assert!(
+                !h.underflow && h.live <= h.peak && h.peak < workspace && workspace <= limit << 20
+            );
             MEASURE.set(Some(h));
         }
         stop.store(true, std::sync::atomic::Ordering::Release);
-        let error = worker.map_batch(&batches[0], &mut scratch, |_, _| unreachable!());
-        let credit = memory.snapshot().current_bytes;
-        drop(scratch);
+        let error = worker.map_batch(&batches[0], &mut scratch, |_| unreachable!());
+        let workspace = scratch.peak;
+        drop((work, scratch));
         let h = MEASURE.take().unwrap();
         assert!(matches!(error, Err(RuntimeError::Cancelled)));
         assert!(
-            !h.underflow && h.peak < credit && h.live == 0 && h.excess == 0,
+            !h.underflow && h.peak < workspace && h.live == 0 && h.excess == 0,
             "{h:?}"
         );
-        assert_eq!(memory.snapshot().current_bytes, 0);
         #[cfg(feature = "diagnostics")]
         crate::diagnostics::TEST_ENLARGE.set(false);
     }
 }
 
 #[test]
-fn split_sa_credit_survives_projection_and_emission_errors() {
+fn split_sa_workspace_survives_projection_and_emission_errors() {
     let mut bases = random_bases(84512);
     let (a, b) = (bases(200), bases(200));
     let name = vec![b'X'; 24 * 1024];
@@ -264,9 +262,8 @@ fn split_sa_credit_survives_projection_and_emission_errors() {
         .next_batch()
         .unwrap()
         .unwrap();
-    let memory = MemoryBudget::new(32 << 20).unwrap();
+    let memory = Capacity::new(32 << 20).unwrap();
     let worker = MappingWorkers {
-        bam_enabled: true,
         context: MapperRunContext {
             reference: &fixture.reference,
             index: std::slice::from_ref(&fixture.index),
@@ -274,34 +271,56 @@ fn split_sa_credit_survives_projection_and_emission_errors() {
             interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
         },
         config: config(32 << 20),
-        progress_reserve_bytes: 0,
-        memory: &memory,
+        capacity: memory,
         mapper_stats: None,
         cancelled: &AtomicBool::new(false),
     };
-    let without_bam = MappingWorkers {
-        bam_enabled: false,
-        mapper_stats: None,
-        ..worker
+    // A returned slot owns the record, including its dynamic evidence.
+    // Measure its exact heap independently of the capacity calculation.
+    let peak = super::super::AtomicUsize::new(0);
+    let capture = |capacity| {
+        super::super::preparation::capture(
+            &worker,
+            &batch,
+            &mut WorkerScratch::default(),
+            capacity,
+            &peak,
+        )
     };
+    MEASURE.set(Some(Heap::default()));
+    let records = capture(memory).unwrap();
+    let retained = MEASURE.take().unwrap();
+    let bytes = peak.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(retained.live, bytes);
+    assert!(!retained.underflow);
+    drop(records);
+    assert!(capture(Capacity::new(bytes).unwrap()).is_ok());
+    assert!(matches!(
+        capture(Capacity::new(bytes - 1).unwrap()),
+        Err(RuntimeError::Capacity(_))
+    ));
     let mut plain = WorkerScratch::default();
-    without_bam
-        .map_batch(&batch, &mut plain, |record, work| {
+    let mut work = super::super::ProjectionScratch::default();
+    worker
+        .map_batch(&batch, &mut plain, |record| {
             assert_eq!(record.as_record().sources.len(), 2);
             assert_eq!(work.capacity(), 0);
             Ok(())
         })
         .unwrap();
-    let base = memory.snapshot().current_bytes;
-    assert_eq!(memory.snapshot().peak_bytes, base);
+    let base = plain.peak;
     drop(plain);
     for fail in [false, true] {
         let mut scratch = WorkerScratch::default();
+        work = super::super::ProjectionScratch::default();
+        let sa = 2 * 2 * 2 * (name.len() + 1 + 32);
         let mut during = 0;
         MEASURE.set(Some(Heap::default()));
-        let result = worker.map_batch(&batch, &mut scratch, |record, work| {
+        let result = worker.map_batch(&batch, &mut scratch, |record| {
             assert_eq!(record.as_record().sources.len(), 2);
-            during = memory.snapshot().current_bytes;
+            // The ordered consumer has an independent projection workspace.
+            workspace(base + sa);
+            during = MEASURE.get().unwrap().workspace;
             crate::output::bam::project_and_encode_with_scratch(
                 record.as_record(),
                 &fixture.reference,
@@ -321,14 +340,12 @@ fn split_sa_credit_survives_projection_and_emission_errors() {
         } else {
             result.unwrap();
         }
-        let retained = memory.snapshot().current_bytes;
-        let sa = 2 * 2 * 2 * (name.len() + 1 + 32);
-        assert_eq!(MEASURE.get().unwrap().initial_credit, base + 32 * 1024);
+        assert_eq!(MEASURE.get().unwrap().initial_workspace, base);
+        assert_eq!(scratch.peak, base);
         assert_eq!(during, base + sa);
-        assert!(retained < during && retained == MEASURE.get().unwrap().credit);
-        drop(scratch);
+        assert!(work.capacity() < sa);
+        drop((work, scratch));
         let h = MEASURE.take().unwrap();
         assert!(!h.underflow && h.excess == 0 && h.live == 0, "{h:?}");
-        assert_eq!(memory.snapshot().current_bytes, 0);
     }
 }

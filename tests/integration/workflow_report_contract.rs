@@ -8,7 +8,7 @@ use citlali::fragment_record::{
     ChemistryComparison, FragmentEndIntervals, LibraryMetadata, RunSemanticCatalog,
 };
 use citlali::reference::CanonicalReference;
-use citlali::runtime::memory::MemoryBudget;
+use citlali::runtime::memory::Capacity;
 use std::fs;
 
 #[test]
@@ -31,7 +31,7 @@ fn export_reports_recorded_confidence_and_rejects_a_truncated_artifact() {
     catalog_json["producer_version"] = serde_json::json!("0.1.0-test-producer");
     let catalog =
         RunSemanticCatalog::decode_json(catalog_json.to_string().as_bytes(), 1 << 20).unwrap();
-    let memory = MemoryBudget::new(16 << 20).unwrap();
+    let memory = Capacity::new(16 << 20).unwrap();
     let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
     let mut writer = ArtifactWriter::create(&artifact, &metadata, 32 << 10, &memory).unwrap();
     writer
@@ -109,6 +109,7 @@ fn export_reports_recorded_confidence_and_rejects_a_truncated_artifact() {
         "mapper_memory_budget_high_water_bytes",
         "downstream_memory_budget_bytes",
         "downstream_memory_budget_high_water_bytes",
+        "observed_projection_and_counts_bytes",
         "reported_sort_spill_high_water_bytes",
         "streaming_wall_time_ms",
         "molecule_finish_wall_time_ms",

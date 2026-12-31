@@ -11,7 +11,7 @@ use crate::fragment_record::{
 use crate::input::ReadRole;
 use crate::output::complement_base;
 use crate::reference::CanonicalReference;
-use crate::runtime::memory::vec_bytes;
+use crate::runtime::memory::{vec_bytes, Capacity};
 
 use super::encode::{encode, BamProjectedRecord, CigarCode, CigarOp, ProjectedRecord};
 use super::{BamOutputError, BamRecord};
@@ -55,6 +55,73 @@ struct BamEncodeScratch {
 }
 
 impl BamProjectionScratch {
+    /// Check the input-dependent expansion before building any draft. A
+    /// supplementary record repeats the whole read and the other pieces'
+    /// names and CIGARs. Large deletions also require reference and MD
+    /// storage even when the raw input is short.
+    pub(super) fn admit(
+        &mut self,
+        record: &FragmentRecord<impl std::ops::Deref<Target = [u8]>>,
+        reference: &CanonicalReference,
+        read_group: &str,
+        capacity: Capacity,
+    ) -> Result<(), BamOutputError> {
+        let mut needed = 0usize;
+        let mut copies = [0usize; 2];
+        let mut mate_cigar = [0usize; 2];
+        for (role, read) in [
+            (ReadRole::R1, Some(&record.r1)),
+            (ReadRole::R2, record.r2.as_ref()),
+        ] {
+            let Some(read) = read else { continue };
+            let i = role.index();
+            let mut links = 0usize;
+            for source in &record.sources {
+                let contig = reference
+                    .contig_by_internal_id(source.contig_id)
+                    .map_err(|e| BamOutputError::Projection(e.to_string()))?;
+                for alignment in source.mate_alignments(role) {
+                    copies[i] += 1;
+                    let span = alignment
+                        .last()
+                        .unwrap()
+                        .reference_end()
+                        .saturating_sub(alignment[0].reference_start);
+                    let span = usize::try_from(span).unwrap_or(usize::MAX);
+                    let ops = alignment.len().saturating_add(2); // terminal clips
+                    let cigar = ops.saturating_mul(11); // decimal u32 and operation
+                    mate_cigar[i] = mate_cigar[i].max(cigar);
+                    links = links
+                        .saturating_add(contig.name.len() + 32)
+                        .saturating_add(cigar);
+                    // Reference, MD in draft and encoded form, and CIGARs.
+                    needed = needed
+                        .saturating_add(span.saturating_mul(11))
+                        .saturating_add(ops.saturating_mul(2 * size_of::<CigarOp>() + 4));
+                }
+            }
+            copies[i] = copies[i].max(1);
+            let bases = read.sequence.len();
+            let row = 128 + record.qname.len() + read_group.len() + size_of::<BamRecord>();
+            needed =
+                needed
+                    .saturating_add(bases.saturating_mul(2))
+                    .saturating_add(copies[i].saturating_mul(
+                        row.saturating_add(bases).saturating_add(bases.div_ceil(2)),
+                    ))
+                    .saturating_add(links.saturating_mul(copies[i] - 1).saturating_mul(3));
+        }
+        for i in 0..2 {
+            needed = needed
+                .saturating_add(mate_cigar[1 - i].saturating_mul(copies[i].saturating_add(2)));
+        }
+        capacity.check(needed).map_err(BamOutputError::Resource)?;
+        if self.heap_bytes() > capacity.limit_bytes() - needed {
+            *self = Self::default();
+        }
+        Ok(())
+    }
+
     /// Retained worker storage, excluding the records passed to the sorter.
     pub(crate) fn heap_bytes(&self) -> usize {
         self.reference_bases.capacity()
@@ -800,6 +867,15 @@ mod tests {
         unmapped.sources.clear();
         let mut scratch = BamProjectionScratch::default();
         for record in [&split, &pair, &partial, &unmapped, &single, &pair, &split] {
+            let before = scratch.heap_bytes();
+            assert!(matches!(
+                scratch.admit(record, &reference, "rg", Capacity::new(1).unwrap()),
+                Err(BamOutputError::Resource(_))
+            ));
+            assert_eq!(scratch.heap_bytes(), before);
+            scratch
+                .admit(record, &reference, "rg", Capacity::new(1 << 20).unwrap())
+                .unwrap();
             let projected = project_record_fragment(record, &reference).unwrap();
             assert!(projected
                 .iter()

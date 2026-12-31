@@ -35,7 +35,7 @@ clap = { version = "4.5", default-features = false, features = ["std", "derive",
 crc32fast = "1.5"
 crossbeam-channel = "0.5"
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs", "runtime_detection"] }
-zstd-safe = { version = "7", default-features = false, features = ["std", "experimental"] }
+zstd-safe = { version = "7", default-features = false, features = ["std"] }
 md5 = "0.8.1"
 memmap2 = "0.9"
 noodles-bam = "0.101.0"
@@ -51,7 +51,7 @@ sha2 = { version = "0.11", default-features = false }
 tempfile = "3.27"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", default-features = false, features = ["process", "std"] }
+rustix = { version = "1.1", default-features = false, features = ["process", "std", "fs"] }
 signal-hook = { version = "0.4.6", default-features = false }
 
 # Together these save about 1% of mapping time. Fat LTO alone is slower.

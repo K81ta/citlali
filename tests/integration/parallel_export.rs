@@ -1,4 +1,4 @@
-//! `export` prepares archive blocks on several threads. It must behave as with one.
+//! Ordered archive export preserves its products across thread and memory settings.
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -10,7 +10,7 @@ use citlali::reference::{
 };
 use citlali::runtime::{
     external_sort::{ExternalSortConfig, SpillDiskTracker},
-    memory::MemoryBudget,
+    memory::Capacity,
 };
 use citlali::workflow::command::{
     execute_run, AnalysisRunRequest, OutputKind, OutputRequest, Outputs,
@@ -126,7 +126,7 @@ impl Fixture {
     fn archive(&self, name: &str, count: usize, block_bytes: usize) -> PathBuf {
         let source = self.root.path().join("run/mapping.citlali-fragments");
         let path = self.root.path().join(format!("{name}.citlali-fragments"));
-        let memory = MemoryBudget::new(1 << 30).unwrap();
+        let memory = Capacity::new(1 << 30).unwrap();
         let catalog = open(&source, &self.reference).metadata().catalog.clone();
         let metadata = ArtifactMetadata::new(&catalog, &self.reference, &memory).unwrap();
         let mut writer = ArtifactWriter::create(&path, &metadata, block_bytes, &memory).unwrap();
@@ -236,9 +236,7 @@ impl Fixture {
         assert!(excluded > 0 && excluded < qc.evaluated_representatives);
         let runtime = &summary.runtime;
         assert_eq!(runtime.downstream_memory_budget_bytes, memory_bytes);
-        assert!(
-            (1..=memory_bytes as u64).contains(&runtime.downstream_memory_budget_high_water_bytes)
-        );
+        assert!((1..=memory_bytes as u64).contains(&runtime.observed_projection_and_counts_bytes));
         assert_eq!(
             summary.execution_summary.bam.as_deref(),
             Some("alignments.bam")
@@ -263,7 +261,7 @@ impl Fixture {
 }
 
 fn open(path: &Path, reference: &CanonicalReference) -> ArtifactReader {
-    ArtifactReader::open(path, reference, &MemoryBudget::new(1 << 30).unwrap()).unwrap()
+    ArtifactReader::open(path, reference, &Capacity::new(1 << 30).unwrap()).unwrap()
 }
 
 fn assert_same(label: &str, actual: &[(String, Vec<u8>)], expected: &[(String, Vec<u8>)]) {
@@ -311,13 +309,41 @@ fn rust_export_leaves_an_existing_output_untouched() {
     }));
 }
 
+#[cfg(unix)]
+#[test]
+fn export_from_a_single_pass_stream_matches_the_file_and_rejects_oversized_blocks() {
+    use rustix::fs::{mkfifoat, Mode, CWD};
+    let fixture = Fixture::new();
+    let archive = fixture.archive("stream", 3_000, 40 << 20);
+    let expected = fixture.export(&archive, 1, 128 << 20, None).unwrap();
+    let bytes = fs::read(&archive).unwrap();
+    fs::remove_file(&archive).unwrap();
+    mkfifoat(CWD, &archive, Mode::RUSR | Mode::WUSR).unwrap();
+    for limit in [128 << 20, 1100 << 10] {
+        std::thread::scope(|s| {
+            let writer = s.spawn(|| fs::write(&archive, &bytes));
+            let result = fixture.export(&archive, 1, limit, None);
+            let sent = writer.join().unwrap();
+            if limit == 128 << 20 {
+                sent.unwrap();
+                assert_same("stream", &result.unwrap(), &expected);
+            } else {
+                assert!(result.unwrap_err().contains("memory request"));
+                if let Err(e) = sent {
+                    assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
+                }
+            }
+        });
+    }
+}
+
 #[test]
 fn threads_blocks_and_memory_do_not_change_the_outputs() {
     let fixture = Fixture::new();
     let small = fixture.archive("small", 3_000, 16 * 1024);
     for grouping in [None, Some(MoleculeGroupingPolicy::None)] {
         let expected = fixture.export(&small, 1, AMPLE, grouping).unwrap();
-        // 300 MB admit one extra thread, 32 MB none.
+        // Changing output concurrency must preserve ordered consumption.
         for (threads, memory) in [(2, AMPLE), (4, AMPLE), (4, 300 << 20), (4, 32 << 20)] {
             let label = format!("{threads} threads, {memory} bytes, {grouping:?}");
             let actual = fixture.export(&small, threads, memory, grouping).unwrap();
@@ -325,8 +351,7 @@ fn threads_blocks_and_memory_do_not_change_the_outputs() {
         }
     }
 
-    // The rows of each of these two blocks exceed the memory of the extra thread,
-    // so that the caller has to take them over, one after the other.
+    // The reader also handles several large blocks in order.
     let large = fixture.archive("large", 33_000, 4_800_000);
     let expected = fixture.export(&large, 1, AMPLE, None).unwrap();
     let actual = fixture.export(&large, 2, AMPLE, None).unwrap();

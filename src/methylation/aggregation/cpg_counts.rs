@@ -6,7 +6,7 @@ use super::MethylationSiteKey;
 use crate::fragment_record::GenomicOrientation;
 use crate::methylation::CytosineContext;
 use crate::reference::{CanonicalReference, ContigRecord, RANK_BLOCK};
-use crate::runtime::memory::{MemoryBudget, MemoryCredit};
+use crate::runtime::memory::Capacity;
 
 /// Numbers the CpGs of the reference in contig and forward coordinate order,
 /// from zero, with the count before each block of bases.
@@ -17,7 +17,6 @@ pub(super) struct CpgRank<'a> {
     offsets: Vec<usize>,
     pub(super) prefixes: Vec<u64>,
     pub(super) total: u64,
-    _memory: MemoryCredit,
 }
 
 impl<'a> CpgRank<'a> {
@@ -29,8 +28,11 @@ impl<'a> CpgRank<'a> {
     /// `memory` holds `bytes`.
     pub(super) fn build(
         reference: &'a CanonicalReference,
-        memory: MemoryCredit,
+        memory: &Capacity,
     ) -> Result<Self, String> {
+        memory
+            .check(Self::bytes(reference))
+            .map_err(|e| e.to_string())?;
         let mut prefixes = Vec::new();
         prefixes
             .try_reserve_exact(reference.cpg_rank_blocks())
@@ -52,7 +54,6 @@ impl<'a> CpgRank<'a> {
             offsets,
             prefixes,
             total,
-            _memory: memory,
         })
     }
 
@@ -93,15 +94,16 @@ fn inconsistent(contig: &ContigRecord, position: u64) -> String {
 
 /// Set in the methylated count of a cytosine with a NoCall, which tells a
 /// cytosine without any other call from one that no molecule reached.
-const NO_CALL: u32 = 1 << 31;
+// Ungrouped streams have no advance count. Use the same width as
+// the external reducer, reserving the high bit for the missing-call flag.
+const NO_CALL: u64 = 1 << 63;
 
 /// Methylated and unmethylated molecules at the C and at the G of one CpG.
-type CpgCount = [[u32; 2]; 2];
+type CpgCount = [[u64; 2]; 2];
 
 pub(super) struct CpgCounts<'a> {
     rank: Rc<CpgRank<'a>>,
     counts: Vec<CpgCount>,
-    _memory: MemoryCredit,
 }
 
 impl<'a> CpgCounts<'a> {
@@ -109,16 +111,16 @@ impl<'a> CpgCounts<'a> {
         reference: &CanonicalReference,
         eligible_fragments: u64,
     ) -> Result<bool, String> {
-        // Preserve the array's overflow check when one strand could reach the limit.
-        Ok(eligible_fragments < u64::from(NO_CALL)
-            && eligible_fragments * 10 < reference.cpg_count().map_err(|e| e.to_string())?)
+        Ok(eligible_fragments >= NO_CALL
+            || eligible_fragments.saturating_mul(10)
+                < reference.cpg_count().map_err(|e| e.to_string())?)
     }
 
     /// `None` if the array would take too much of the memory that the sorts need.
     pub(super) fn new(
         reference: &'a CanonicalReference,
         shared_rank: Option<&Rc<CpgRank<'a>>>,
-        memory: &MemoryBudget,
+        memory: &Capacity,
     ) -> Result<Option<Self>, String> {
         let limit = memory.limit_bytes();
         let cpgs = reference.cpg_count().map_err(|e| e.to_string())?;
@@ -129,23 +131,12 @@ impl<'a> CpgCounts<'a> {
         let Some(bytes) = counts_bytes.and_then(|n| n.checked_add(rank_bytes)) else {
             return Ok(None);
         };
-        // The array stands in for a sort that could take a quarter. Leave as much
-        // again to the sorts that are still filling or merging.
-        if bytes > limit / 3 {
+        if bytes > limit {
             return Ok(None);
         }
-        let Some(mut credit) = memory
-            .try_acquire_now(bytes, limit / 4)
-            .map_err(|e| e.to_string())?
-        else {
-            return Ok(None);
-        };
         let rank = match shared_rank {
             Some(rank) => rank.clone(),
-            None => {
-                let rank_credit = credit.split_off_bytes(rank_bytes).expect("part of the sum");
-                Rc::new(CpgRank::build(reference, rank_credit)?)
-            }
+            None => Rc::new(CpgRank::build(reference, memory)?),
         };
         if rank.total != cpgs {
             return Err("the CpG rank file changed while it was read".to_owned());
@@ -153,8 +144,11 @@ impl<'a> CpgCounts<'a> {
         Ok(Some(Self {
             rank,
             counts: vec![CpgCount::default(); cpgs as usize],
-            _memory: credit,
         }))
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.counts.capacity() * size_of::<CpgCount>() + CpgRank::bytes(self.rank.reference)
     }
 
     /// Adds the call of one molecule at one cytosine of a CpG.
@@ -220,7 +214,7 @@ impl<'a> CpgCounts<'a> {
                             genomic_orientation: orientation,
                             context: CytosineContext::Cg,
                         };
-                        publish(key, [methylated & !NO_CALL, unmethylated].map(u64::from))?;
+                        publish(key, [methylated & !NO_CALL, unmethylated])?;
                     }
                 }
             }

@@ -1,6 +1,7 @@
 //! Pairwise comparisons of measured calls. No match is attempted for a group
 //! whose members or representative have changed.
 use crate::methylation::aggregation::call_records::{Cursor, GroupCalls, Item};
+use crate::runtime::memory::Capacity;
 use std::cmp::Ordering;
 use std::path::Path;
 
@@ -17,9 +18,14 @@ pub(super) struct CallDifference {
     pub right_unmatched_sites: [u64; 3],
 }
 
-pub(super) fn compare(before: &Path, after: &Path) -> Result<CallDifference, String> {
-    let mut l = Cursor::open(before)?;
-    let mut r = Cursor::open(after)?;
+pub(super) fn compare(
+    before: &Path,
+    after: &Path,
+    memory: Capacity,
+) -> Result<CallDifference, String> {
+    let each = memory.share(2)?;
+    let mut l = Cursor::open(before, each)?;
+    let mut r = Cursor::open(after, each)?;
     let mut diff = CallDifference::default();
     loop {
         crate::runtime::cancel::check()?;
@@ -147,7 +153,7 @@ mod tests {
         let b = tmp.path().join("b");
         write(&a, &[2, 7], 1, &[(6, 0), (8, 1), (9, 2), (10, 0)]);
         write(&b, &[2, 7], 1, &[(6, 1), (8, 2), (10, 0), (12, 0)]);
-        let d = compare(&a, &b).unwrap();
+        let d = compare(&a, &b, Capacity::new(64 << 10).unwrap()).unwrap();
         assert_eq!(
             (
                 d.matched_groups,
@@ -161,7 +167,7 @@ mod tests {
         assert_eq!(d.gained_sites, [1, 0, 0]);
         for (family, winner) in [(&[2, 8][..], 1), (&[2][..], 1), (&[2, 7][..], 3)] {
             write(&b, family, winner, &[(6, 1)]);
-            let d = compare(&a, &b).unwrap();
+            let d = compare(&a, &b, Capacity::new(64 << 10).unwrap()).unwrap();
             assert_eq!(
                 (
                     d.matched_groups,

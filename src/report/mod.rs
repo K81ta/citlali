@@ -1,5 +1,7 @@
 //! JSON and HTML views of a completed workflow.
 mod html;
+pub(crate) mod qc;
+pub use qc::Histogram;
 pub(crate) mod web;
 
 use crate::fragment_record::{
@@ -11,7 +13,7 @@ use crate::methylation::aggregation::{
 use crate::molecule::MoleculeSummary;
 use crate::runtime::budget::MemoryPlan;
 use serde::Serialize;
-use std::collections::BTreeMap;
+
 use std::fs::File;
 use std::io::{BufWriter, Write as _};
 use std::path::Path;
@@ -42,7 +44,7 @@ pub struct MappingReport {
     pub counts: MappingCounts,
     pub read_qc: ReadQc,
     /// Resolved physical lengths and eligible disjoint outer spans, in bp.
-    pub insert_sizes: BTreeMap<u64, u64>,
+    pub insert_sizes: Histogram,
     pub fragment_lengths: FragmentLengthReport,
     /// Mapped fragments by placement MAPQ, before duplicate grouping.
     pub fragment_mapq: Vec<u64>,
@@ -68,30 +70,73 @@ pub struct ReadQc {
     pub r2: Option<MateQc>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct MateQc {
-    pub raw_bases: Vec<u64>,
-    pub phred_sum: Vec<u64>,
-    /// A, C, G, T and other bases at each raw cycle.
-    pub bases: Vec<[u64; 5]>,
-    #[serde(serialize_with = "serialize_gc")]
+    pub(crate) cycles: qc::Rows<7>,
+    pub(crate) length: usize,
     pub gc_percent: [u64; 101],
     pub no_canonical_bases: u64,
-}
-
-fn serialize_gc<S: serde::Serializer>(bins: &[u64; 101], serializer: S) -> Result<S::Ok, S::Error> {
-    bins.as_slice().serialize(serializer)
 }
 
 impl Default for MateQc {
     fn default() -> Self {
         Self {
-            raw_bases: vec![],
-            phred_sum: vec![],
-            bases: vec![],
+            cycles: Default::default(),
+            length: 0,
             gc_percent: [0; 101],
             no_canonical_bases: 0,
         }
+    }
+}
+
+impl MateQc {
+    /// Raw base count, Phred sum and A/C/G/T/other counts in cycle order.
+    pub fn cycles(&self) -> impl Iterator<Item = Result<(u64, u64, [u64; 5]), String>> + '_ {
+        let mut rows = self.cycles.iter().peekable();
+        (1..=self.length as u64).map(move |key| match rows.peek() {
+            Some(Ok((position, _))) if *position > self.length as u64 => {
+                Err("invalid read QC cycle".into())
+            }
+            Some(Ok((position, _))) if *position > key => Ok((0, 0, [0; 5])),
+            None => Ok((0, 0, [0; 5])),
+            _ => {
+                let (position, [n, q, a, c, g, t, other]) = rows.next().unwrap()?;
+                if position != key {
+                    return Err("invalid read QC cycle".into());
+                }
+                Ok((n, q, [a, c, g, t, other]))
+            }
+        })
+    }
+}
+
+struct CycleColumn<'a>(&'a MateQc, usize);
+impl Serialize for CycleColumn<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error as _, SerializeSeq};
+        let mut seq = serializer.serialize_seq(Some(self.0.length))?;
+        for cycle in self.0.cycles() {
+            let (n, q, bases) = cycle.map_err(S::Error::custom)?;
+            match self.1 {
+                0 => seq.serialize_element(&n)?,
+                1 => seq.serialize_element(&q)?,
+                _ => seq.serialize_element(&bases)?,
+            }
+        }
+        seq.end()
+    }
+}
+
+impl Serialize for MateQc {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut fields = serializer.serialize_struct("MateQc", 5)?;
+        for (i, name) in ["raw_bases", "phred_sum", "bases"].into_iter().enumerate() {
+            fields.serialize_field(name, &CycleColumn(self, i))?;
+        }
+        fields.serialize_field("gc_percent", self.gc_percent.as_slice())?;
+        fields.serialize_field("no_canonical_bases", &self.no_canonical_bases)?;
+        fields.end()
     }
 }
 
@@ -114,29 +159,21 @@ impl BisulfiteStrandCounts {
 /// Exact physical lengths of mapped fragments, before molecule grouping.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct FragmentLengthReport {
-    pub histogram: BTreeMap<u64, u64>,
+    pub histogram: Histogram,
     pub resolved: u64,
     pub p25_bp: Option<u64>,
     pub median_bp: Option<u64>,
     pub p75_bp: Option<u64>,
 }
 
-impl From<BTreeMap<u64, u64>> for FragmentLengthReport {
-    fn from(histogram: BTreeMap<u64, u64>) -> Self {
-        let resolved: u64 = histogram.values().sum();
-        let quartile = |quarter: u128| {
-            let rank = (u128::from(resolved) * quarter).div_ceil(4) as u64;
-            let mut seen = 0;
-            histogram.iter().find_map(|(&bp, &count)| {
-                seen += count;
-                (seen >= rank).then_some(bp)
-            })
-        };
+impl From<Histogram> for FragmentLengthReport {
+    fn from(histogram: Histogram) -> Self {
+        let [p25_bp, median_bp, p75_bp] = histogram.quartiles;
         Self {
-            resolved,
-            p25_bp: quartile(1),
-            median_bp: quartile(2),
-            p75_bp: quartile(3),
+            resolved: histogram.total,
+            p25_bp,
+            median_bp,
+            p75_bp,
             histogram,
         }
     }
@@ -220,8 +257,9 @@ pub struct ExecutionTelemetry {
     pub mapper_memory_budget_bytes: Option<usize>,
     pub mapper_memory_budget_high_water_bytes: Option<usize>,
     pub downstream_memory_budget_bytes: usize,
-    /// Peak bytes charged to the output budget across streaming and finalization.
-    pub downstream_memory_budget_high_water_bytes: u64,
+    /// Maximum sampled sum of catalog and tallies, per-record projections,
+    /// weights and methylation counts. Excludes sorters, QC and codec storage.
+    pub observed_projection_and_counts_bytes: u64,
     /// Peak bytes reported for completed external-sort spill files.
     pub reported_sort_spill_high_water_bytes: Option<u64>,
     pub streaming_wall_time_ms: u64,
@@ -238,9 +276,10 @@ pub(crate) fn write_reports(root: &Path, summary: &WorkflowSummary) -> std::io::
     json.flush()?;
     json.get_ref().sync_all()?;
 
-    let mut html = File::create_new(root.join("citlali.html"))?;
-    html.write_all(html::render(summary).as_bytes())?;
-    html.sync_all()?;
+    let mut html = BufWriter::new(File::create_new(root.join("citlali.html"))?);
+    html::write(&mut html, summary)?;
+    html.flush()?;
+    html.get_ref().sync_all()?;
     Ok(())
 }
 
@@ -273,7 +312,12 @@ mod tests {
 
     #[test]
     fn fragment_length_quartiles_count_fragments_not_distinct_lengths() {
-        let report = FragmentLengthReport::from(BTreeMap::from([(40, 1), (110, 2), (166, 1)]));
+        let (_dir, config, memory, tracker) = qc::test_config();
+        let mut sizes = qc::GroupSizes::new(&config, &memory, &tracker).unwrap();
+        for size in [40, 110, 110, 166] {
+            sizes.add(size).unwrap();
+        }
+        let report = FragmentLengthReport::from(sizes.finish().unwrap());
         assert_eq!(report.resolved, 4);
         assert_eq!(
             [report.p25_bp, report.median_bp, report.p75_bp],
@@ -337,6 +381,46 @@ mod tests {
             },
             runtime: ExecutionTelemetry::default(),
         }
+    }
+
+    #[test]
+    fn both_reports_replay_the_same_sparse_tail_and_empty_cycles() {
+        let (scratch, config, memory, tracker) = qc::test_config();
+        let mut report = test_report();
+        let mut lengths = qc::Counters::<2, 1>::new(&config, &memory, &tracker).unwrap();
+        lengths.observe(0, 100, [1, 1]).unwrap();
+        lengths.observe(0, 901, [0, 1]).unwrap();
+        let [rows] = lengths.finish().unwrap();
+        report.mapping_summary.insert_sizes = Histogram::new(rows.clone(), 1).unwrap();
+        report.mapping_summary.fragment_lengths = Histogram::new(rows, 0).unwrap().into();
+        let mut cycles = qc::Counters::<7, 1>::new(&config, &memory, &tracker).unwrap();
+        cycles.observe(0, 1, [1, 21, 1, 0, 0, 0, 0]).unwrap();
+        cycles.observe(0, 600, [1, 40, 0, 1, 0, 0, 0]).unwrap();
+        let [rows] = cycles.finish().unwrap();
+        let mate = &mut report.mapping_summary.read_qc.r1;
+        mate.length = 601;
+        mate.cycles = rows;
+        report.mapping_summary.sample_library.sample_label =
+            Some("試料</script>\u{2028}&\u{2029}".into());
+        let output = tempfile::tempdir().unwrap();
+        write_reports(output.path(), &report).unwrap();
+        scratch.close().unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(output.path().join("citlali.json")).unwrap())
+                .unwrap();
+        let html = std::fs::read_to_string(output.path().join("citlali.html")).unwrap();
+        assert_eq!(web::check_document(&html), json);
+        assert_eq!(serde_json::to_value(report.clone()).unwrap(), json);
+        assert!(html.contains("500.5 bp"));
+        let mapping = &json["mapping_summary"];
+        assert_eq!(mapping["fragment_lengths"]["median_bp"], 100);
+        assert_eq!(mapping["insert_sizes"]["901"], 1);
+        let r1 = &mapping["read_qc"]["r1"];
+        assert_eq!(r1["bases"].as_array().unwrap().len(), 601);
+        assert_eq!(r1["bases"][599], serde_json::json!([0, 1, 0, 0, 0]));
+        assert_eq!(r1["phred_sum"][598], 0);
+        assert_eq!(r1["phred_sum"][599], 40);
+        assert_eq!(r1["raw_bases"][600], 0);
     }
 
     #[test]

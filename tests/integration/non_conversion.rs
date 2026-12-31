@@ -4,7 +4,7 @@ use crate::support::{bam, cli, cli_workflow, sequence::reverse_complement};
 use citlali::fragment_record::artifact::{ArtifactMetadata, ArtifactWriter};
 use citlali::fragment_record::*;
 use citlali::reference::CanonicalReference;
-use citlali::runtime::memory::MemoryBudget;
+use citlali::runtime::memory::Capacity;
 use serde_json::{json, Value};
 use std::{fs, path::PathBuf};
 
@@ -46,7 +46,7 @@ impl Fixture {
         let catalog =
             RunSemanticCatalog::new(self.reference.reference_id(), AnalysisMode::Meth, entry)
                 .unwrap();
-        let memory = MemoryBudget::new(16 << 20).unwrap();
+        let memory = Capacity::new(16 << 20).unwrap();
         let metadata = ArtifactMetadata::new(&catalog, &self.reference, &memory).unwrap();
         let path = self.dir.path().join(format!("{name}.citlali-fragments"));
         let mut writer = ArtifactWriter::create(&path, &metadata, 32 << 10, &memory).unwrap();

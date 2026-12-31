@@ -2,14 +2,14 @@
 //!
 //! No value depends on another record, so records can be appended to a block in
 //! runs. The reader checks every length against what is left of its column, and
-//! reserves memory before it allocates.
+//! checks its private capacity before allocating.
 use super::{ArtifactError, Result, MAX_BLOCK};
 use crate::fragment_record::{
     AlignedInterval, AlignedOp, AlignedSource, BaseAcceptance, ChemistryComparison, FragmentRecord,
     GenomicOrientation, PhysicalFragmentFacts, PhysicalResolution, RawTemplateRead,
 };
 use crate::input::ReadRole;
-use crate::runtime::memory::{vec_bytes, MemoryAccount};
+use crate::runtime::memory::{vec_bytes, Capacity};
 
 /// The order is that of the file.
 #[derive(Clone, Copy)]
@@ -42,6 +42,10 @@ enum Column {
     /// The first coordinate of each source, and the signed distance of each
     /// interval that does not continue the previous one.
     ReferenceStarts,
+}
+
+pub(super) fn valid_count(lengths: &super::ColumnLengths, count: u32) -> bool {
+    lengths[Column::RecordFlags as usize][1] == count
 }
 
 pub(super) const COLUMNS: usize = Column::ReferenceStarts as usize + 1;
@@ -182,6 +186,7 @@ impl Columns {
         self.0.iter_mut().for_each(Vec::clear);
     }
 
+    #[cfg(test)]
     pub(super) fn ends(&self) -> [u32; COLUMNS] {
         // `MAX_BLOCK` bounds the sum of all lengths.
         std::array::from_fn(|i| self.0[i].len() as u32)
@@ -191,59 +196,38 @@ impl Columns {
         self.0.iter().map(Vec::as_slice)
     }
 
-    /// Make room for this many more bytes in each column. Ask for some spare
-    /// capacity, but never require it.
-    fn reserve(
-        &mut self,
-        more: [usize; COLUMNS],
-        account: &mut MemoryAccount,
-        other: usize,
-    ) -> Result<()> {
-        let fits = |(column, more): (&Vec<u8>, usize)| column.capacity() - column.len() >= more;
-        if self.0.iter().zip(more).all(fits) {
-            return Ok(());
+    /// Check the largest simultaneous allocation, including the old vector
+    /// during each growth. Choose spare capacity only from the unused space.
+    fn reserve(&mut self, more: [usize; COLUMNS], memory: &Capacity, other: usize) -> Result<()> {
+        let mut used = other.saturating_add(self.capacity());
+        let mut minimum = used;
+        let mut peak = used;
+        for (column, n) in self.0.iter().zip(more) {
+            let required = column.len().saturating_add(n);
+            if required > column.capacity() {
+                peak = peak.max(minimum.saturating_add(required));
+                minimum = minimum.saturating_add(required - column.capacity());
+            }
         }
-        let target = |spare: bool| -> [usize; COLUMNS] {
-            std::array::from_fn(|i| {
-                let (column, more) = (&self.0[i], more[i]);
-                if fits((column, more)) {
-                    return column.capacity();
-                }
-                let required = column.len().saturating_add(more);
-                required.saturating_add(if spare { required / 4 } else { 0 })
-            })
-        };
-        let total = |sizes: &[usize; COLUMNS]| {
-            (sizes.iter()).fold(other, |sum, &bytes| sum.saturating_add(bytes))
-        };
-        let mut sizes = target(true);
-        if account.ensure_at_least(total(&sizes)).is_err() {
-            sizes = target(false);
-            (account.ensure_at_least(total(&sizes))).map_err(ArtifactError::Resource)?;
+        memory.check(peak).map_err(ArtifactError::Resource)?;
+        let mut spare = memory.limit_bytes() - peak;
+        for (column, n) in self.0.iter_mut().zip(more) {
+            let required = column.len() + n;
+            if required > column.capacity() {
+                let extra = spare.min(required / 4);
+                spare -= extra;
+                used -= column.capacity();
+                column.try_reserve_exact(n + extra).map_err(super::err)?;
+                used += column.capacity();
+            }
         }
-        for (column, size) in self.0.iter_mut().zip(sizes) {
-            column
-                .try_reserve_exact(size - column.len())
-                .map_err(super::err)?;
-        }
-        account
-            .ensure_at_least(other.saturating_add(self.capacity()))
-            .map_err(ArtifactError::Resource)
+        memory.check(used).map_err(ArtifactError::Resource)
     }
 
-    /// Append the part of other columns between two of their `ends`.
-    pub(super) fn append(
-        &mut self,
-        columns: &Self,
-        from: [u32; COLUMNS],
-        to: [u32; COLUMNS],
-        account: &mut MemoryAccount,
-        other: usize,
-    ) -> Result<()> {
-        let more = std::array::from_fn(|i| (to[i] - from[i]) as usize);
-        self.reserve(more, account, other)?;
-        for (i, column) in self.0.iter_mut().enumerate() {
-            column.extend_from_slice(&columns.0[i][from[i] as usize..to[i] as usize]);
+    pub(super) fn append(&mut self, columns: &Self, memory: &Capacity, other: usize) -> Result<()> {
+        self.reserve(std::array::from_fn(|i| columns.0[i].len()), memory, other)?;
+        for (column, source) in self.0.iter_mut().zip(&columns.0) {
+            column.extend_from_slice(source);
         }
         Ok(())
     }
@@ -252,7 +236,7 @@ impl Columns {
     pub(super) fn push(
         &mut self,
         record: &FragmentRecord<impl std::ops::Deref<Target = [u8]>>,
-        account: &mut MemoryAccount,
+        memory: &Capacity,
         other: usize,
     ) -> Result<()> {
         let reads = [Some(&record.r1), record.r2.as_ref()].map(|read| read.map(ReadEncoding::new));
@@ -261,7 +245,7 @@ impl Columns {
         if bytes > MAX_BLOCK {
             return Err("FragmentRecord exceeds block limit".into());
         }
-        self.reserve(bounds, account, other)?;
+        self.reserve(bounds, memory, other)?;
 
         self.push_varint(Column::Lengths, record.qname.len() as u64);
         self.column(Column::Names).extend_from_slice(&record.qname);
@@ -544,13 +528,13 @@ impl ColumnReader {
             .ok_or_else(|| "artifact count exceeds its column".into())
     }
 
-    /// The next record. The caller has to validate its structure. The account
-    /// holds its memory from before each allocation.
+    /// Check the record alongside the decoded block before each allocation.
     pub(super) fn next(
         &mut self,
         ordinal: u64,
         paired: bool,
-        account: &mut MemoryAccount,
+        memory: &Capacity,
+        retained: usize,
     ) -> Result<FragmentRecord> {
         let name = self.count(Column::Lengths, Column::Names, 1)?;
         let mut reads = [ReadLengths::default(); 2];
@@ -581,10 +565,12 @@ impl ColumnReader {
             let last = ends.map(|(index, _)| index).nth(sources - 1);
             last.ok_or("truncated artifact intervals")? + 1
         };
-        let mut owned = (name + 2 * (reads[0].length + reads[1].length))
+        let mut owned = retained
+            .saturating_add(self.bytes.capacity())
+            .saturating_add(name + 2 * (reads[0].length + reads[1].length))
             .saturating_add(sources.saturating_mul(size_of::<AlignedSource>()))
             .saturating_add(intervals.saturating_mul(size_of::<AlignedInterval>()));
-        account.ensure(owned).map_err(ArtifactError::Resource)?;
+        memory.check(owned).map_err(ArtifactError::Resource)?;
 
         let qname = self.take(Column::Names, name)?.to_vec();
         let r1 = self.read(reads[0])?;
@@ -612,7 +598,7 @@ impl ColumnReader {
         };
         let template_ends = reads.map(|read| read.template_end);
         for _ in 0..sources {
-            let source = self.source(template_ends, account, &mut owned)?;
+            let source = self.source(template_ends, memory, &mut owned)?;
             record.sources.push(source);
         }
         Ok(record)
@@ -657,7 +643,7 @@ impl ColumnReader {
     fn source(
         &mut self,
         template_ends: [u64; 2],
-        account: &mut MemoryAccount,
+        memory: &Capacity,
         owned: &mut usize,
     ) -> Result<AlignedSource> {
         let flags = self.byte(Column::SourceFlags)?;
@@ -675,7 +661,7 @@ impl ColumnReader {
                 let count = self.count(Column::SharedRanges, Column::SharedRanges, 2)?;
                 *owned =
                     owned.saturating_add(count.saturating_mul(size_of::<std::ops::Range<u64>>()));
-                account.ensure(*owned).map_err(ArtifactError::Resource)?;
+                memory.check(*owned).map_err(ArtifactError::Resource)?;
                 let mut ranges = Vec::with_capacity(count);
                 let mut previous = 0_u64;
                 for _ in 0..count {

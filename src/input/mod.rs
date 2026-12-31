@@ -1,4 +1,4 @@
-use crate::runtime::memory::{MemoryAccount, MemoryBudget, MemoryError};
+use crate::runtime::memory::vec_bytes;
 use std::fmt;
 use std::io;
 use std::mem::size_of;
@@ -189,8 +189,6 @@ pub struct InputBatch {
     raw: Vec<u8>,
     reads: Vec<ReadDescriptor>,
     fragments: Vec<FragmentDescriptor>,
-    // Credit remains owned by the backing batch until the last consumer drops it.
-    memory: Option<MemoryAccount>,
 }
 
 impl fmt::Debug for InputBatch {
@@ -198,15 +196,16 @@ impl fmt::Debug for InputBatch {
         f.debug_struct("InputBatch")
             .field("fragments", &self.fragments.len())
             .field("logical_bytes", &self.owned_bytes())
-            .field(
-                "managed_capacity_bytes",
-                &self.memory.as_ref().map(|a| a.accounted_bytes),
-            )
+            .field("capacity_bytes", &self.capacity_bytes())
             .finish()
     }
 }
 
 impl InputBatch {
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        vec_bytes(&self.raw) + vec_bytes(&self.reads) + vec_bytes(&self.fragments)
+    }
+
     pub fn owned_bytes(&self) -> usize {
         self.raw.len()
             + self.reads.len() * size_of::<ReadDescriptor>()
@@ -318,7 +317,6 @@ pub enum InputError {
         requested_bytes: usize,
         maximum_bytes: usize,
     },
-    Memory(MemoryError),
 }
 
 impl fmt::Display for InputError {
@@ -340,7 +338,6 @@ impl fmt::Display for InputError {
                 f,
                 "input batch requires {requested_bytes} managed capacity bytes but the runtime can admit at most {maximum_bytes}"
             ),
-            Self::Memory(error) => write!(f, "input buffer memory: {error}"),
 
         }
     }
@@ -350,7 +347,6 @@ impl std::error::Error for InputError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
-            Self::Memory(error) => Some(error),
             _ => None,
         }
     }
@@ -370,16 +366,10 @@ pub struct InputReader {
     pending: bool,
     replay: Option<Box<PrefixReplayReader>>,
     fragment_limit: usize,
-    memory: Option<InputMemory>,
+    replay_limit: usize,
+    cancelled: Option<std::sync::Arc<AtomicBool>>,
     byte_target: usize,
     next_ordinal: u64,
-}
-
-struct InputMemory {
-    budget: MemoryBudget,
-    progress_reserve_bytes: usize,
-    maximum_batch_capacity: usize,
-    cancelled: std::sync::Arc<AtomicBool>,
 }
 
 impl InputReader {
@@ -400,32 +390,25 @@ impl InputReader {
             pending: false,
             replay: None,
             fragment_limit: usize::MAX,
-            memory: None,
+            replay_limit: 0,
+            cancelled: None,
             byte_target,
             next_ordinal: 0,
         })
     }
 
-    pub(crate) fn with_memory(
+    pub(crate) fn with_limits(
         sources: Vec<FastqInput>,
         byte_target: usize,
-        budget: MemoryBudget,
-        progress_reserve_bytes: usize,
-        maximum_batch_capacity: usize,
+        fragment_limit: usize,
+        replay_limit: usize,
         cancelled: std::sync::Arc<AtomicBool>,
     ) -> Result<Self, InputError> {
         // The workflow has already checked every input path before opening the reference.
         let mut reader = Self::from_lanes(sources, byte_target)?;
-        // Leave room for vector growth, copying the fragment to a batch, and
-        // both descriptors. The physical record limit is shared by both mates.
-        reader.fragment_limit = maximum_batch_capacity / 4;
-        reader.byte_target = reader.byte_target.min(maximum_batch_capacity);
-        reader.memory = Some(InputMemory {
-            budget,
-            progress_reserve_bytes,
-            maximum_batch_capacity,
-            cancelled,
-        });
+        reader.fragment_limit = fragment_limit;
+        reader.replay_limit = replay_limit;
+        reader.cancelled = Some(cancelled);
         Ok(reader)
     }
 
@@ -454,6 +437,13 @@ impl InputReader {
         mut batch: InputBatch,
         mode: BatchMode,
     ) -> (InputBatch, Option<InputError>, bool) {
+        if self
+            .cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return (InputBatch::default(), Some(InputError::Cancelled), false);
+        }
         if let Some(prefix) = &mut self.replay
             && let Some(ready) = prefix.take_batch(mode, self.byte_target)
         {
@@ -461,8 +451,8 @@ impl InputReader {
             return (ready, None, false);
         }
         // No fragment view can survive the transfer back to the reader.
-        // Retain both the three arenas and their capacity credit.
-        if batch.owned_bytes() > self.byte_target {
+        // Only normal batches can be recycled into the next input slot.
+        if batch.owned_bytes() > self.byte_target || mode == BatchMode::OneFragment {
             batch = InputBatch::default();
         }
         batch.raw.clear();
@@ -499,9 +489,9 @@ impl InputReader {
     fn fill_batch(&mut self, batch: &mut InputBatch, mode: BatchMode) -> Result<bool, InputError> {
         loop {
             if self
-                .memory
+                .cancelled
                 .as_ref()
-                .is_some_and(|m| m.cancelled.load(std::sync::atomic::Ordering::Acquire))
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
             {
                 return Err(InputError::Cancelled);
             }
@@ -528,13 +518,7 @@ impl InputReader {
             } else {
                 false
             };
-            if !batch.try_push(
-                self.next_ordinal,
-                &records,
-                self.byte_target,
-                self.memory.as_ref(),
-                !read_ahead,
-            )? {
+            if !batch.try_push(self.next_ordinal, &records, self.byte_target, !read_ahead)? {
                 // The complete next fragment remains in the parser scratch.
                 self.pending = true;
                 return Ok(batch.is_empty());
@@ -559,7 +543,6 @@ impl InputBatch {
         ordinal: u64,
         records: &FragmentRecords<'_>,
         target: usize,
-        managed: Option<&InputMemory>,
         isolated: bool,
     ) -> Result<bool, InputError> {
         let raw_bytes = records
@@ -578,16 +561,26 @@ impl InputBatch {
         if bytes(required) > target && (!self.is_empty() || !isolated) {
             return Ok(false);
         }
-        let current = [
+        let mut current = [
             self.raw.capacity(),
             self.reads.capacity(),
             self.fragments.capacity(),
         ];
-        if (0..3).any(|i| required[i] > current[i]) {
-            let limit = managed.map_or(MAX_BATCH_OWNED_BYTES, |m| {
-                m.maximum_batch_capacity.min(MAX_BATCH_OWNED_BYTES)
-            });
-            let minimum = std::array::from_fn(|i| required[i].max(current[i]));
+        if bytes(required) > target || (0..3).any(|i| required[i] > current[i]) {
+            // A large fragment uses a fresh arena, with no growth slack.
+            let limit = if bytes(required) > target {
+                bytes(required)
+            } else {
+                target.saturating_mul(2)
+            }
+            .min(MAX_BATCH_OWNED_BYTES);
+            let mut minimum = std::array::from_fn(|i| required[i].max(current[i]));
+            // A recycled arena may have spare space in the wrong vector.
+            if self.is_empty() && bytes(minimum) > limit {
+                *self = Self::default();
+                current = [0; 3];
+                minimum = required;
+            }
             if bytes(minimum) > limit {
                 return if self.is_empty() {
                     Err(InputError::ManagedBufferLimit {
@@ -607,27 +600,6 @@ impl InputBatch {
             });
             if bytes(capacity) > limit {
                 capacity = minimum;
-            }
-            if let Some(m) = managed {
-                let account = self
-                    .memory
-                    .get_or_insert_with(|| MemoryAccount::new(&m.budget, m.progress_reserve_bytes));
-                // The shared reader must not block while holding its lock:
-                // completed chunks can hold credits needed by this allocation.
-                if let Err(error) = account.ensure(bytes(capacity)) {
-                    if !matches!(error, MemoryError::MemoryUnavailable { .. }) {
-                        return Err(InputError::Memory(error));
-                    }
-                    capacity = minimum;
-                    if let Err(error) = account.ensure(bytes(minimum)) {
-                        if (!self.fragments.is_empty() || !isolated)
-                            && matches!(error, MemoryError::MemoryUnavailable { .. })
-                        {
-                            return Ok(false);
-                        }
-                        return Err(InputError::Memory(error));
-                    }
-                }
             }
             let allocation = |e: std::collections::TryReserveError| {
                 InputError::Message(format!("cannot allocate FASTQ batch: {e}"))
@@ -958,36 +930,29 @@ mod tests {
     }
 
     #[test]
-    fn managed_capacity_follows_batch_until_last_owner_drops() {
+    fn independent_input_slots_keep_their_arenas_until_drop() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("reads.fq");
         write_plain(&path, b"@a\nACGT\n+\nIIII\n@b\nTGCA\n+\nHHHH\n");
-        let budget = MemoryBudget::new(1024 * 1024).unwrap();
         let cancelled = std::sync::Arc::new(AtomicBool::new(false));
-        let mut reader = InputReader::with_memory(
+        let mut reader = InputReader::with_limits(
             vec![FastqInput::single(path)],
             60,
-            budget.clone(),
-            0,
             1024 * 1024,
+            0,
             cancelled,
         )
         .unwrap();
         let first = reader.next_batch().unwrap().unwrap();
-        let accounted_first = first.memory.as_ref().unwrap().accounted_bytes;
-        assert!(accounted_first >= first.owned_bytes());
-        assert_eq!(budget.snapshot().current_bytes, accounted_first);
+        let capacity = first.capacity_bytes();
+        assert!(capacity >= first.owned_bytes() && capacity <= 120);
         let second = reader.next_batch().unwrap().unwrap();
-        let accounted_second = second.memory.as_ref().unwrap().accounted_bytes;
-        assert_eq!(
-            budget.snapshot().current_bytes,
-            accounted_first + accounted_second
-        );
+        assert_eq!(second.capacity_bytes(), capacity);
+        assert_ne!(first.raw.as_ptr(), second.raw.as_ptr());
         drop(reader);
+        assert_eq!(first.fragment(0).unwrap().r1().header(), b"@a");
         drop(first);
-        assert_eq!(budget.snapshot().current_bytes, accounted_second);
-        drop(second);
-        assert_eq!(budget.snapshot().current_bytes, 0);
+        assert_eq!(second.fragment(0).unwrap().r1().header(), b"@b");
     }
 
     #[test]
@@ -1001,13 +966,11 @@ mod tests {
         }
         drop(f);
         let limit = 4096;
-        let budget = MemoryBudget::new(limit).unwrap();
-        let mut reader = InputReader::with_memory(
+        let mut reader = InputReader::with_limits(
             vec![FastqInput::single(path)],
+            limit / 2,
             limit,
-            budget.clone(),
             0,
-            limit,
             std::sync::Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
@@ -1016,40 +979,34 @@ mod tests {
             let capacities = batch.raw.capacity()
                 + batch.reads.capacity() * size_of::<ReadDescriptor>()
                 + batch.fragments.capacity() * size_of::<FragmentDescriptor>();
-            assert_eq!(budget.snapshot().current_bytes, capacities);
+            assert_eq!(batch.capacity_bytes(), capacities);
+            assert!(capacities <= limit);
             for f in batch.fragments() {
                 assert_eq!(f.ordinal(), count);
                 count += 1;
             }
         }
         assert_eq!(count, 300);
-        assert!(budget.snapshot().peak_bytes <= limit);
-        assert_eq!(budget.snapshot().current_bytes, 0);
     }
 
     #[test]
-    fn blocked_first_fragment_can_be_retried_without_rereading() {
+    fn oversized_head_is_isolated_without_rereading() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("reads.fq");
         write_plain(&path, b"@first\nACGT\n+\nIIII\n@second\nTGCA\n+\nHHHH\n");
         let limit = 8 * 1024;
-        let budget = MemoryBudget::new(limit).unwrap();
-        let held_by_an_earlier_chunk = budget.reserve_now(limit - 16).unwrap();
-        let mut reader = InputReader::with_memory(
+        let mut reader = InputReader::with_limits(
             vec![FastqInput::single(path)],
             1024,
-            budget.clone(),
-            0,
             limit,
+            0,
             std::sync::Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
-        let (batch, error, deferred) = reader.next_mapping_batch(BatchMode::ReadAhead {
-            max_bases: usize::MAX,
-        });
+        let (batch, error, deferred) =
+            reader.next_mapping_batch(BatchMode::ReadAhead { max_bases: 3 });
         assert!(batch.is_empty() && error.is_none() && deferred);
         assert!(reader.pending);
-        drop(held_by_an_earlier_chunk);
         let (batch, error, deferred) = reader.next_mapping_batch(BatchMode::OneFragment);
         assert!(error.is_none() && !deferred);
         assert_eq!(
@@ -1064,7 +1021,6 @@ mod tests {
         assert_eq!(batch.fragment(0).unwrap().r1().header(), b"@second");
         assert_eq!(batch.fragment(0).unwrap().ordinal(), 1);
         drop(batch);
-        assert_eq!(budget.snapshot().current_bytes, 0);
     }
 
     #[test]
@@ -1079,13 +1035,11 @@ mod tests {
         write_plain(&r1, format!("@a/1\nACGT\n+\nIIII\n{r1_record}").as_bytes());
         write_gzip(&r2, format!("@a/2\nTGCA\n+\nHHHH\n{r2_record}").as_bytes());
         let reader = |read_budget| {
-            let maximum_capacity = read_budget * 4;
-            InputReader::with_memory(
+            InputReader::with_limits(
                 vec![FastqInput::paired(&r1, &r2)],
                 1,
-                MemoryBudget::new(maximum_capacity).unwrap(),
+                read_budget,
                 0,
-                maximum_capacity,
                 std::sync::Arc::new(AtomicBool::new(false)),
             )
             .unwrap()

@@ -62,6 +62,10 @@ impl StagedDir {
         &self.parent
     }
 
+    pub(crate) fn preserve(&mut self) {
+        self.temp.disable_cleanup(true);
+    }
+
     pub(crate) fn publish(mut self) -> io::Result<()> {
         self.try_publish()
     }
@@ -91,7 +95,12 @@ impl StagedDir {
         // Atomic rename already made the published directory visible.
         // Parent directory sync improves durability where supported, but
         // must not turn a published directory into a reported failure.
-        let _ = sync_directory(&self.parent);
+        if let Err(error) = sync_directory(&self.parent) {
+            crate::runtime::status(format_args!(
+                "published {}, but parent directory sync failed: {error}",
+                self.target.display()
+            ));
+        }
         Ok(())
     }
 }
@@ -122,6 +131,30 @@ fn already_exists(target: &Path) -> io::Error {
         io::ErrorKind::AlreadyExists,
         format!("target already exists: {}", target.display()),
     )
+}
+
+/// Publish a completed file without ever replacing a racing directory entry.
+/// Both paths are on the output filesystem. Hard linking also fails atomically
+/// on a collision, including a dangling symlink.
+pub(crate) fn move_exclusive(source: &Path, destination: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        use rustix::io::Errno;
+        match renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    fs::hard_link(source, destination)?;
+    sync_directory(
+        destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?;
+    fs::remove_file(source)
 }
 
 pub(crate) fn require_absent(target: &Path) -> io::Result<()> {
@@ -392,6 +425,29 @@ pub(crate) fn sync_directory(_path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_publication_has_one_winner_and_preserves_the_loser() {
+        let temp = tempfile::tempdir().unwrap();
+        let [first, second, target] = ["a", "b", "out"].map(|n| temp.path().join(n));
+        fs::write(&first, "a").unwrap();
+        fs::write(&second, "b").unwrap();
+        let results = std::thread::scope(|scope| {
+            let attempts = [&first, &second].map(|p| scope.spawn(|| move_exclusive(p, &target)));
+            attempts.map(|t| t.join().unwrap())
+        });
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        let loser = usize::from(results[0].is_ok());
+        assert_eq!(
+            results[loser].as_ref().unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            fs::read_to_string([&first, &second][loser]).unwrap(),
+            ["a", "b"][loser]
+        );
+        assert_eq!(fs::read_to_string(target).unwrap(), ["b", "a"][loser]);
+    }
 
     #[test]
     fn publish_moves_staged_directory_atomically() {

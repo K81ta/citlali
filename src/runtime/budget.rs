@@ -60,24 +60,34 @@ pub fn parse_memory_size(value: &str) -> Result<u64, String> {
 }
 
 pub(crate) fn resolve_memory_budget(explicit: Option<u64>) -> Result<MemoryPlan, &'static str> {
-    if let Some(bytes) = explicit {
-        if bytes == 0 {
-            return Err(ZERO_BUDGET);
+    plan_budget(explicit, detected_memory_ceiling())
+}
+
+fn plan_budget(
+    explicit: Option<u64>,
+    detected: Option<(u64, MemoryBudgetSource)>,
+) -> Result<MemoryPlan, &'static str> {
+    if explicit == Some(0) {
+        return Err(ZERO_BUDGET);
+    }
+    if let Some((ceiling, source)) = detected {
+        let safe = auto_budget_from_ceiling(ceiling);
+        if safe == 0 {
+            return Err("detected memory ceiling leaves no working memory");
         }
+        if explicit.is_none_or(|bytes| bytes > safe) {
+            return Ok(MemoryPlan {
+                budget_bytes: safe,
+                source,
+                detected_ceiling_bytes: Some(ceiling),
+            });
+        }
+    }
+    if let Some(bytes) = explicit {
         return Ok(MemoryPlan {
             budget_bytes: bytes,
             source: MemoryBudgetSource::Explicit,
             detected_ceiling_bytes: None,
-        });
-    }
-    if let Some((ceiling, source)) = detected_memory_ceiling() {
-        if ceiling == 0 {
-            return Err("detected memory ceiling is zero");
-        }
-        return Ok(MemoryPlan {
-            budget_bytes: auto_budget_from_ceiling(ceiling),
-            source,
-            detected_ceiling_bytes: Some(ceiling),
         });
     }
     Ok(MemoryPlan {
@@ -273,12 +283,34 @@ where
         return None;
     }
     let mut limit = None;
+    // A parent ceiling is shared with siblings. Discount their current
+    // charges once, always relative to the original leaf. The leaf itself
+    // includes this process and is already covered by the plan.
+    let usage = if file_name == "memory.max" {
+        "memory.current"
+    } else {
+        "memory.usage_in_bytes"
+    };
+    let leaf = current_dir.clone();
+    let leaf_usage = read_file(&leaf.join(usage))
+        .as_deref()
+        .and_then(parse_cgroup_limit);
     loop {
         if let Some(value) = read_file(&current_dir.join(file_name))
             .as_deref()
             .and_then(parse_cgroup_limit)
         {
-            limit = Some(limit.map_or(value, |current: u64| current.min(value)));
+            let siblings = if current_dir == leaf {
+                0
+            } else {
+                read_file(&current_dir.join(usage))
+                    .as_deref()
+                    .and_then(parse_cgroup_limit)
+                    .zip(leaf_usage)
+                    .map_or(0, |(parent, own)| parent.saturating_sub(own))
+            };
+            let available = value.saturating_sub(siblings);
+            limit = Some(limit.map_or(available, |current: u64| current.min(available)));
         }
         if current_dir == mount_point {
             break;
@@ -400,6 +432,33 @@ mod tests {
         }
         assert!(unsupported.contains("powers of 1024"));
         assert!(parse_memory_size("18446744073709551615KiB").is_err());
+    }
+
+    #[test]
+    fn explicit_budget_cannot_disable_detected_headroom() {
+        let limit = Some((16_000_000_000, MemoryBudgetSource::Cgroup));
+        let plan = plan_budget(Some(u64::MAX), limit).unwrap();
+        assert_eq!(plan.budget_bytes, 12_000_000_000);
+        assert_eq!(plan.source, MemoryBudgetSource::Cgroup);
+        assert_eq!(plan_budget(Some(1000), limit).unwrap().budget_bytes, 1000);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ancestor_usage_excludes_the_leaf_once() {
+        let limit = fake_cgroup_limit(
+            "0::/a/leaf",
+            "1 2 0:1 / /cg rw - cgroup2 cgroup rw",
+            &[
+                ("/cg/a/leaf/memory.max", "1000"),
+                ("/cg/a/leaf/memory.current", "100"),
+                ("/cg/a/memory.max", "1200"),
+                ("/cg/a/memory.current", "500"),
+                ("/cg/memory.max", "2000"),
+                ("/cg/memory.current", "1300"),
+            ],
+        );
+        assert_eq!(limit, Some(800));
     }
 
     #[test]

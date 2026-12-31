@@ -5,11 +5,12 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use super::decode::RowDecoder;
 use crate::fragment_record::GenomicOrientation;
 use crate::runtime::external_sort::{
     ExternalSortConfig, ExternalSorter, SortEncoder, SortRecordCodec, SpillDiskTracker,
 };
-use crate::runtime::memory::MemoryBudget;
+use crate::runtime::memory::Capacity;
 
 /// A strand-specific cytosine in the same coordinate system as the native reducer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -56,7 +57,7 @@ pub(crate) struct CallRecords<'a> {
 impl<'a> CallRecords<'a> {
     pub(super) fn new(
         config: &ExternalSortConfig,
-        memory: &'a MemoryBudget,
+        memory: &Capacity,
         spill: &'a SpillDiskTracker,
     ) -> Result<Self, String> {
         let mut config = config.clone();
@@ -87,25 +88,30 @@ impl<'a> CallRecords<'a> {
     }
 }
 
-/// Reading one record at a time bounds memory by one representative's evidence,
-/// independent of the number of input pairs or duplicates in a single group.
+/// A comparison keeps one current group and a lookahead row per cursor.
+/// Each row must fit together with its encoded frame while being read.
 pub(crate) struct Cursor {
     reader: BufReader<File>,
-    buffer: Vec<u8>,
+    capacity: Capacity,
     pub row: Option<Row>,
 }
 impl Cursor {
-    pub(crate) fn open(path: &Path) -> Result<Self, String> {
+    pub(crate) fn open(path: &Path, memory: Capacity) -> Result<Self, String> {
+        const BUFFER: usize = 8192;
+        let capacity = memory.after(BUFFER)?.share(2)?;
         let mut this = Self {
-            reader: BufReader::new(File::open(path).map_err(|e| e.to_string())?),
-            buffer: Vec::new(),
+            reader: BufReader::with_capacity(BUFFER, File::open(path).map_err(|e| e.to_string())?),
+            capacity,
             row: None,
         };
         this.advance()?;
         Ok(this)
     }
     pub(crate) fn take(&mut self) -> Result<Row, String> {
-        let row = self.row.take().expect("cursor points to a row");
+        let row = self
+            .row
+            .take()
+            .ok_or("missing representative in calibration rows")?;
         self.advance()?;
         Ok(row)
     }
@@ -120,12 +126,32 @@ impl Cursor {
             return Ok(());
         }
         let n = read_u64(&mut self.reader).map_err(|e| e.to_string())?;
-        self.buffer
-            .resize(usize::try_from(n).map_err(|e| e.to_string())?, 0);
+        let n = usize::try_from(n).map_err(|e| e.to_string())?;
+        self.capacity.check(n).map_err(|e| e.to_string())?;
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(n).map_err(|e| e.to_string())?;
+        buffer.resize(n, 0);
         self.reader
-            .read_exact(&mut self.buffer)
+            .read_exact(&mut buffer)
             .map_err(|e| e.to_string())?;
-        self.row = Some(postcard::from_bytes(&self.buffer).map_err(|e| e.to_string())?);
+        let mut row = RowDecoder::new(&buffer, self.capacity.limit_bytes() - n);
+        let key = row.list(|r| r.take())?;
+        let item = match row.take::<u32>()? {
+            0 => Item::Duplicate(row.take()?),
+            1 => Item::Calls(GroupCalls {
+                representative: row.take()?,
+                sites: row.list(|r| {
+                    let (site, state) = r.take::<(Locus, u8)>()?;
+                    if state > 2 {
+                        return Err("invalid calibration call state".into());
+                    }
+                    Ok((site, state))
+                })?,
+            }),
+            _ => return Err("invalid calibration row type".into()),
+        };
+        row.finish()?;
+        self.row = Some(Row { key, item });
         Ok(())
     }
 }
@@ -139,9 +165,31 @@ fn read_u64(r: &mut impl Read) -> io::Result<u64> {
 mod tests {
     use super::*;
     #[test]
+    fn malformed_frame_and_nested_lengths_fail_before_allocation() {
+        let temp = tempfile::tempdir().unwrap();
+        let memory = Capacity::new(64 << 10).unwrap();
+        let path = temp.path().join("calls");
+        std::fs::write(&path, u64::MAX.to_le_bytes()).unwrap();
+        assert!(Cursor::open(&path, memory)
+            .err()
+            .unwrap()
+            .contains("memory request"));
+        let oversized = postcard::to_allocvec(&usize::MAX).unwrap();
+        std::fs::write(
+            &path,
+            [&(oversized.len() as u64).to_le_bytes()[..], &oversized].concat(),
+        )
+        .unwrap();
+        assert!(Cursor::open(&path, memory)
+            .err()
+            .unwrap()
+            .contains("truncated"));
+    }
+
+    #[test]
     fn spill_orders_duplicate_members_before_the_representative() {
         let temp = tempfile::tempdir().unwrap();
-        let memory = MemoryBudget::new(64 * 1024).unwrap();
+        let memory = Capacity::new(64 * 1024).unwrap();
         let spill = SpillDiskTracker::new();
         let cfg = ExternalSortConfig {
             temp_root: temp.path().join("quant"),
@@ -168,7 +216,7 @@ mod tests {
         let path = temp.path().join("calls");
         journal.finish(&path).unwrap();
         assert!(spill.high_water_bytes() > 0);
-        let mut cursor = Cursor::open(&path).unwrap();
+        let mut cursor = Cursor::open(&path, memory).unwrap();
         for expected in 0..500 {
             assert!(matches!(cursor.take().unwrap().item,Item::Duplicate(n) if n==expected));
         }

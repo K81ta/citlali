@@ -1,6 +1,6 @@
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{self, BufWriter, Seek, Write};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
@@ -9,13 +9,14 @@ use super::cytosine_report::{CpgReportWriter, CxReportWriter};
 use super::{BismarkCoverageConfig, ContigCursor, MethylationSiteKey, SiteAggregationError};
 use crate::methylation::CytosineContext;
 use crate::output::bgzf::{
-    acquire_worker_memory, partition_table_threads, workers_for_background_threads, BgzfWriter,
+    partition_table_threads, workers_for_background_threads, workers_for_capacity, BgzfWriter,
+    SERIAL_BGZF,
 };
 use crate::reference::CanonicalReference;
-use crate::runtime::memory::{MemoryBudget, MemoryCredit};
+use crate::runtime::memory::Capacity;
 
-const TABLE_ROW_BUFFER_BYTES: usize = 64 * 1024;
-const TABLE_IO_BUFFER_BYTES: usize = 64 * 1024;
+const TABLE_IO_BUFFER_BYTES: usize = 8 * 1024;
+const TABLE_STREAM_BYTES: usize = SERIAL_BGZF + TABLE_IO_BUFFER_BYTES;
 
 #[derive(Clone, Debug)]
 pub(crate) struct TableStats {
@@ -50,14 +51,85 @@ impl Drop for PartialFileGuard {
     }
 }
 
+// Track what reached the staging stream independently of its file length.
+// A truncated file can still end at a perfectly valid row boundary.
+struct StagedRows {
+    file: BufWriter<File>,
+    bytes: u64,
+    crc: crc32fast::Hasher,
+}
+impl Write for StagedRows {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.file.write(buf)?;
+        self.bytes += n as u64;
+        self.crc.update(&buf[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// Overlapping tables either fit together, or all stage their rows and
+/// compress sequentially once the site and depth sorts have closed.
+enum TableSink {
+    Direct(Box<BgzfWriter<BufWriter<File>>>),
+    Deferred {
+        rows: StagedRows,
+        target: File,
+        level: u32,
+    },
+}
+
+impl TableSink {
+    fn finish(self) -> io::Result<BufWriter<File>> {
+        match self {
+            Self::Direct(writer) => writer.finish(),
+            Self::Deferred {
+                rows,
+                target,
+                level,
+            } => {
+                let expected = (rows.bytes, rows.crc.finalize());
+                let mut bytes = 0;
+                let mut crc = crc32fast::Hasher::new();
+                let mut rows = rows.file.into_inner().map_err(|e| e.into_error())?;
+                rows.rewind()?;
+                let mut writer = BgzfWriter::new(
+                    BufWriter::with_capacity(TABLE_IO_BUFFER_BYTES, target),
+                    level,
+                    0,
+                    false,
+                )?;
+                let mut buffer = [0; TABLE_IO_BUFFER_BYTES];
+                loop {
+                    crate::runtime::cancel::check().map_err(io::Error::other)?;
+                    let n = io::Read::read(&mut rows, &mut buffer)?;
+                    if n == 0 {
+                        break;
+                    }
+                    bytes += n as u64;
+                    crc.update(&buffer[..n]);
+                    writer.write_all(&buffer[..n])?;
+                }
+                if (bytes, crc.finalize()) != expected {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "damaged staged cytosine table",
+                    ));
+                }
+                writer.finish()
+            }
+        }
+    }
+}
+
 /// A BGZF-compressed gzip table and the statistics of what it holds.
 pub(super) struct TableWriter {
     path: PathBuf,
     partial_path: PathBuf,
-    encoder: BgzfWriter<BufWriter<File>>,
-    row_buf: Vec<u8>,
+    encoder: TableSink,
     rows: u64,
-    _worker_credit: Option<MemoryCredit>,
     // Declared last so `encoder` is dropped (joining background threads and
     // closing the file) before `partial_path` is removed on error.
     partial_guard: PartialFileGuard,
@@ -68,8 +140,7 @@ impl TableWriter {
         path: &Path,
         compression_level: u32,
         background_threads: usize,
-        memory: &MemoryBudget,
-        headroom_bytes: usize,
+        memory: &Capacity,
     ) -> Result<Self, SiteAggregationError> {
         if path.exists() {
             return Err(io_error(
@@ -85,47 +156,53 @@ impl TableWriter {
         let file = File::create_new(&partial)
             .map_err(|source| io_error("create cytosine output", &partial, source))?;
         let partial_guard = PartialFileGuard::new(partial.clone());
-        let desired_workers = workers_for_background_threads(background_threads);
-        let (worker_count, worker_credit) =
-            acquire_worker_memory(memory, desired_workers, false, headroom_bytes);
-        let encoder = BgzfWriter::new(
-            BufWriter::with_capacity(TABLE_IO_BUFFER_BYTES, file),
-            compression_level.min(9),
-            worker_count,
-            false,
-        )
-        .map_err(|source| io_error("create cytosine BGZF", &partial, source))?;
+        let level = compression_level.min(9);
+        let encoder = if memory.limit_bytes() >= TABLE_STREAM_BYTES {
+            let desired = workers_for_background_threads(background_threads);
+            let workers =
+                workers_for_capacity(memory.limit_bytes() - TABLE_IO_BUFFER_BYTES, desired, false);
+            let writer = BgzfWriter::new(
+                BufWriter::with_capacity(TABLE_IO_BUFFER_BYTES, file),
+                level,
+                workers,
+                false,
+            )
+            .map_err(|source| io_error("create cytosine BGZF", &partial, source))?;
+            TableSink::Direct(Box::new(writer))
+        } else {
+            let scratch = tempfile::tempfile_in(
+                path.parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new(".")),
+            )
+            .map_err(|e| io_error("stage cytosine rows", &partial, e))?;
+            TableSink::Deferred {
+                rows: StagedRows {
+                    file: BufWriter::with_capacity(TABLE_IO_BUFFER_BYTES, scratch),
+                    bytes: 0,
+                    crc: crc32fast::Hasher::new(),
+                },
+                target: file,
+                level,
+            }
+        };
         Ok(Self {
             path: path.to_owned(),
             partial_path: partial,
             encoder,
-            row_buf: Vec::with_capacity(TABLE_ROW_BUFFER_BYTES + 256),
             rows: 0,
-            _worker_credit: worker_credit,
             partial_guard,
         })
     }
 
     pub(super) fn write_row(&mut self, row: std::fmt::Arguments<'_>) -> Result<(), String> {
-        self.row_buf
-            .write_fmt(row)
-            .map_err(|error| format!("format cytosine output {}: {error}", self.path.display()))?;
-        self.row_buf.push(b'\n');
-        self.rows += 1;
-        if self.row_buf.len() >= TABLE_ROW_BUFFER_BYTES {
-            self.flush_row_buf()?;
-        }
-        Ok(())
-    }
-
-    fn flush_row_buf(&mut self) -> Result<(), String> {
-        if self.row_buf.is_empty() {
-            return Ok(());
-        }
-        self.encoder
-            .write_all(&self.row_buf)
+        let output: &mut dyn Write = match &mut self.encoder {
+            TableSink::Direct(writer) => writer.as_mut(),
+            TableSink::Deferred { rows, .. } => rows,
+        };
+        writeln!(output, "{row}")
             .map_err(|error| format!("write cytosine output {}: {error}", self.path.display()))?;
-        self.row_buf.clear();
+        self.rows += 1;
         Ok(())
     }
 
@@ -134,12 +211,6 @@ impl TableWriter {
     }
 
     pub(super) fn finish(mut self) -> Result<TableStats, SiteAggregationError> {
-        if !self.row_buf.is_empty() {
-            self.encoder
-                .write_all(&self.row_buf)
-                .map_err(|source| io_error("write cytosine output", &self.partial_path, source))?;
-            self.row_buf.clear();
-        }
         let output = self
             .encoder
             .finish()
@@ -155,7 +226,7 @@ impl TableWriter {
             .sync_all()
             .map_err(|source| io_error("sync cytosine output", &self.partial_path, source))?;
         drop(writer);
-        fs::rename(&self.partial_path, &self.path)
+        crate::runtime::publish::move_exclusive(&self.partial_path, &self.path)
             .map_err(|source| io_error("publish cytosine output", &self.path, source))?;
         self.partial_guard.disarm();
         Ok(TableStats {
@@ -236,8 +307,8 @@ impl<'a> CoverageWriter<'a> {
         reference: &'a CanonicalReference,
         config: &BismarkCoverageConfig,
         output_threads: usize,
-        memory: &MemoryBudget,
-        headroom_bytes: usize,
+        memory: &Capacity,
+        after_reduction: &Capacity,
     ) -> Result<Self, SiteAggregationError> {
         let [cx_threads, cpg_threads, cov_threads, merged_threads] = partition_table_threads(
             output_threads,
@@ -248,52 +319,60 @@ impl<'a> CoverageWriter<'a> {
                 config.merged_coverage_path.is_some(),
             ],
         );
+        let tables = [
+            &config.coverage_path,
+            &config.cx_report_path,
+            &config.cpg_report_path,
+            &config.merged_coverage_path,
+        ]
+        .into_iter()
+        .flatten()
+        .count();
+        let memory = &memory
+            .share(tables.max(1))
+            .map_err(|e| io_error("plan table writers", Path::new("."), io::Error::other(e)))?;
+        if tables > 0 && memory.limit_bytes() < TABLE_STREAM_BYTES {
+            // The other temporary files keep one small buffer each. The
+            // active writer also copies its input through a stack buffer.
+            memory
+                .check(TABLE_IO_BUFFER_BYTES)
+                .and_then(|()| {
+                    after_reduction.check(TABLE_STREAM_BYTES + tables * TABLE_IO_BUFFER_BYTES)
+                })
+                .map_err(|e| {
+                    io_error(
+                        "plan deferred table compression",
+                        Path::new("."),
+                        io::Error::other(e),
+                    )
+                })?;
+        }
         let level = config.compression_level.min(9);
         let cx_report = config
             .cx_report_path
             .as_deref()
             .map(|report_path| {
-                CxReportWriter::create(
-                    report_path,
-                    reference,
-                    level,
-                    cx_threads,
-                    memory,
-                    headroom_bytes,
-                )
+                CxReportWriter::create(report_path, reference, level, cx_threads, memory)
             })
             .transpose()?;
         let cpg_report = config
             .cpg_report_path
             .as_deref()
             .map(|report_path| {
-                CpgReportWriter::create(
-                    report_path,
-                    reference,
-                    level,
-                    cpg_threads,
-                    memory,
-                    headroom_bytes,
-                )
+                CpgReportWriter::create(report_path, reference, level, cpg_threads, memory)
             })
             .transpose()?;
         let coverage = config
             .coverage_path
             .as_deref()
-            .map(|path| TableWriter::create(path, level, cov_threads, memory, headroom_bytes))
+            .map(|path| TableWriter::create(path, level, cov_threads, memory))
             .transpose()?;
         let merged_coverage = config
             .merged_coverage_path
             .as_deref()
             .map(|report_path| {
                 Ok::<_, SiteAggregationError>(MergedCoverageWriter {
-                    table: TableWriter::create(
-                        report_path,
-                        level,
-                        merged_threads,
-                        memory,
-                        headroom_bytes,
-                    )?,
+                    table: TableWriter::create(report_path, level, merged_threads, memory)?,
                     contigs: ContigCursor::new(reference),
                     pending: None,
                 })
@@ -414,14 +493,42 @@ mod tests {
     }
 
     #[test]
+    fn damaged_staged_rows_are_never_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("coverage.gz");
+        for damage in 0..3 {
+            let mut writer =
+                TableWriter::create(&path, 6, 0, &Capacity::new(64 << 10).unwrap()).unwrap();
+            writer.write_row(format_args!("abc")).unwrap();
+            writer.write_row(format_args!("def")).unwrap();
+            let TableSink::Deferred { rows, .. } = &mut writer.encoder else {
+                panic!()
+            };
+            rows.flush().unwrap();
+            let file = rows.file.get_mut();
+            match damage {
+                0 => file.set_len(4).unwrap(),
+                1 => file.write_all(b"ghi\n").unwrap(),
+                _ => {
+                    file.rewind().unwrap();
+                    file.write_all(b"x").unwrap();
+                }
+            }
+            assert!(writer.finish().is_err());
+            assert!(!path.exists());
+            assert!(!partial_path(&path).exists());
+        }
+    }
+
+    #[test]
     fn multithreaded_table_writer_drops_cleanly_and_removes_partial_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("methylation.CX_report.txt.gz");
         let partial = partial_path(&path);
-        let memory = MemoryBudget::new(32 * 1024 * 1024).unwrap();
+        let memory = Capacity::new(32 * 1024 * 1024).unwrap();
 
         {
-            let mut writer = TableWriter::create(&path, 6, 4, &memory, 0).unwrap();
+            let mut writer = TableWriter::create(&path, 6, 4, &memory).unwrap();
             assert!(partial.exists());
             for i in 0..5000_u64 {
                 writer
@@ -436,7 +543,6 @@ mod tests {
             "partial file must be removed after writer drop"
         );
         assert!(!path.exists(), "final file must not exist on failure");
-        assert_eq!(memory.snapshot().current_bytes, 0);
-        assert!(memory.snapshot().peak_bytes <= memory.limit_bytes());
+        assert!(!partial_path(&path).exists());
     }
 }

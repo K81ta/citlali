@@ -13,6 +13,7 @@ pub(crate) mod call_records;
 mod coverage;
 mod cpg_counts;
 mod cytosine_report;
+mod decode;
 mod fragment_length;
 mod mbias;
 mod molecule;
@@ -21,7 +22,7 @@ mod pat;
 pub use mbias::MbiasData;
 #[cfg(test)]
 pub(crate) use molecule::NonConversion;
-pub(crate) use molecule::{observation_can_call, ContigCalls, EvidenceBuilder, MolecularEvidence};
+pub(crate) use molecule::{observation_can_call, ContigCalls, MolecularEvidence};
 pub use molecule::{
     ContextBreakdown, MethylationDetails, MethylationSettings, MolecularMethylationConsumer,
 };

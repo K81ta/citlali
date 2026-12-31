@@ -12,11 +12,12 @@ mod consumer;
 mod duplicate_states;
 mod encode;
 mod index;
+mod join;
 mod projection;
 mod sort_record;
 mod writer;
 
-pub(crate) use consumer::{BamConsumer, BamInput, BamProjector};
+pub(crate) use consumer::{BamConsumer, BamInput};
 pub(crate) use duplicate_states::{DuplicateState, DuplicateStates};
 use index::{choose_index_kind, BamIndexKind};
 #[cfg(test)]

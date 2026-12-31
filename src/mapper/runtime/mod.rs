@@ -2,7 +2,7 @@
 
 use std::error::Error;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use crossbeam_channel as channel;
@@ -13,17 +13,17 @@ use crate::fragment_record::CapturedFragmentRecord;
 use crate::input::{BatchMode, FastqInput, InputBatch, InputError, InputReader};
 use crate::mapper::model::AnalysisMode;
 use crate::reference::CanonicalReference;
-use crate::runtime::memory::{MemoryAccount, MemoryBudget, MemoryBudgetSnapshot, MemoryError};
+use crate::runtime::memory::{Capacity, MemoryError};
 use crate::search::SearchIndex;
 
 mod preparation;
 mod worker;
-pub(crate) use preparation::{ChunkPreparation, OrderedSink};
+use preparation::Delivery;
 pub(crate) use worker::ProjectionScratch;
 use worker::{MappingWorkers, WorkerScratch};
 
 pub(crate) const THREAD_STACK_BYTES: usize = 1024 * 1024;
-const SCHEDULER_PROGRESS_RESERVE_BYTES: usize = 256 * 1024;
+const SCHEDULER_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RuntimeConfig {
@@ -65,18 +65,20 @@ fn active_workers(config: RuntimeConfig) -> Result<usize, RuntimeError> {
             "invalid mapping chunk byte target".to_owned(),
         ));
     }
-    if config.memory_budget_bytes <= SCHEDULER_PROGRESS_RESERVE_BYTES {
+    if config.memory_budget_bytes <= SCHEDULER_BYTES {
         return Err(RuntimeError::Configuration(
-            "memory budget must exceed durable sink and scheduler progress reservation".to_owned(),
+            "memory budget cannot hold the mapping scheduler".to_owned(),
         ));
     }
-    // Preserve the low-memory path: it never retains multiple finalized records
-    // or waits for a credit held by another chunk.
+    // Small configurations stream one record at a time on the caller thread.
     if config.memory_budget_bytes < PARALLEL_MEMORY_FLOOR {
         return Ok(1);
     }
     let available = thread::available_parallelism().map_or(1, usize::from);
-    Ok(config.worker_count.min(available))
+    Ok(config
+        .worker_count
+        .min(available)
+        .min(config.memory_budget_bytes / (4 << 20)))
 }
 
 pub(crate) const CHUNK_BYTES: usize = 24 * 1024;
@@ -84,67 +86,93 @@ pub(crate) const PARALLEL_MEMORY_FLOOR: usize = 32 * 1024 * 1024;
 pub(crate) const CHUNKS_PER_WORKER: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MappingMemory {
+    pub(crate) limit_bytes: usize,
+    pub(crate) current_bytes: usize,
+    /// Upper envelope of observed worker workspace and result slot sizes.
+    /// Excludes the parser, prefix cache and scheduler.
+    pub(crate) peak_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RuntimeStats {
-    pub(crate) memory: MemoryBudgetSnapshot,
+    pub(crate) memory: MappingMemory,
     pub(crate) active_worker_count: usize,
 }
 
 pub(crate) struct MappingInput {
     pub(crate) reader: InputReader,
-    memory: MemoryBudget,
     cancelled: Arc<AtomicBool>,
-    progress: usize,
     config: RuntimeConfig,
-    active_workers: usize,
     window: Arc<ChunkWindow>,
+    solo: Capacity,
+    worker: Capacity,
+    result: Capacity,
 }
 
-pub(crate) fn open_input<C>(
+pub(crate) fn open_captured_input(
     sources: Vec<FastqInput>,
-    config: RuntimeConfig,
+    mut config: RuntimeConfig,
 ) -> Result<MappingInput, RuntimeError> {
-    let active_workers = active_workers(config)?;
-    let window = Arc::new(ChunkWindow::for_workers(active_workers)?);
-    // Account for bounded scheduler storage as well as record allocations.
-    // Threads and their stacks are budgeted in production::runtime_config.
-    let progress = SCHEDULER_PROGRESS_RESERVE_BYTES
-        .checked_add(
-            window
-                .limit
-                .saturating_mul(size_of::<ChunkMessage<C>>() + 4 * size_of::<usize>()),
-        )
-        .and_then(|n| {
-            n.checked_add(
-                window
-                    .limit
-                    .saturating_mul(size_of::<Option<ChunkResult<C>>>()),
-            )
-        })
-        .and_then(|n| n.checked_add(active_workers.saturating_mul(size_of::<Mutex<WorkerCache>>())))
-        .filter(|&bytes| bytes < config.memory_budget_bytes)
+    config.worker_count = active_workers(config)?;
+    let window = Arc::new(ChunkWindow::for_workers(config.worker_count)?);
+    // Worker stacks are already excluded by production::runtime_config.
+    // The bounded channel also needs one panic notification per worker.
+    let messages = window
+        .limit
+        .checked_add(config.worker_count)
+        .ok_or(RuntimeError::CounterOverflow("result channel"))?;
+    let pending = window
+        .limit
+        .checked_mul(size_of::<Option<ChunkResult<Delivery>>>())
+        .ok_or(RuntimeError::CounterOverflow("pending results"))?;
+    let caches = config
+        .worker_count
+        .checked_mul(size_of::<Mutex<WorkerCache>>())
+        .ok_or(RuntimeError::CounterOverflow("worker caches"))?;
+    let scheduler = messages
+        .checked_mul(size_of::<ChunkMessage<Delivery>>() + 4 * size_of::<usize>())
+        .and_then(|n| n.checked_add(pending))
+        .and_then(|n| n.checked_add(caches))
+        .and_then(|n| n.checked_add(SCHEDULER_BYTES))
+        .ok_or(RuntimeError::CounterOverflow("scheduler"))?;
+    let available = config
+        .memory_budget_bytes
+        .checked_sub(scheduler)
         .ok_or_else(|| {
-            RuntimeError::Configuration(
-                "memory budget cannot hold chunk scheduling state".to_owned(),
-            )
+            RuntimeError::Configuration("insufficient space for mapping scheduler".into())
         })?;
-    let memory = MemoryBudget::new(config.memory_budget_bytes)?;
+    // Parser growth can overlap the old allocation. A second stream is
+    // open during replay, and an isolated input and its owned copy coexist.
+    let fragment = (available / 32).min(128 << 20);
+    let replay = (available / 16).min(16 << 20);
+    let usable = available - replay - 6 * fragment;
+    let per_worker = usable / config.worker_count;
+    let result = Capacity::new(per_worker / 2 / CHUNKS_PER_WORKER)?;
+    // Each slot holds both the fixed record fields and the alignment paths.
+    // Bound read-ahead even when the caller supplies a much larger target.
+    // Use four interval widths per input byte as a sizing heuristic.
+    // capture checks actual capacities before copying any borrowed bytes.
+    let ratio = 4 * size_of::<crate::fragment_record::AlignedInterval>();
+    let target = config
+        .input_batch_byte_target
+        .min((result.limit_bytes() / ratio).max(1));
+    config.input_batch_byte_target = target;
+    // During growth a normal input arena and its replacement may coexist.
+    let input = 4 * target;
+    let solo = Capacity::new(usable.saturating_sub(input))?;
+    let worker =
+        Capacity::new(per_worker.saturating_sub(input + CHUNKS_PER_WORKER * result.limit_bytes()))?;
     let cancelled = Arc::new(AtomicBool::new(false));
-    let reader = InputReader::with_memory(
-        sources,
-        config.input_batch_byte_target,
-        memory.clone(),
-        progress,
-        config.memory_budget_bytes - progress,
-        cancelled.clone(),
-    )?;
+    let reader = InputReader::with_limits(sources, target, fragment, replay, cancelled.clone())?;
     Ok(MappingInput {
         reader,
-        memory,
         cancelled,
-        progress,
         config,
-        active_workers,
         window,
+        solo,
+        worker,
+        result,
     })
 }
 
@@ -152,52 +180,47 @@ pub(crate) fn run_captured_records(
     sources: Vec<FastqInput>,
     context: MapperRunContext<'_>,
     config: RuntimeConfig,
-    mut sink: impl FnMut(CapturedFragmentRecord) -> Result<(), String>,
+    sink: impl FnMut(CapturedFragmentRecord) -> Result<(), String>,
 ) -> Result<RuntimeStats, RuntimeError> {
-    run_ordered(
-        open_input::<preparation::CapturedChunk>(sources, config)?,
-        context,
-        &preparation::KeepRecords,
-        &mut sink,
-    )
+    run_captured_input(open_captured_input(sources, config)?, context, sink)
 }
 
-pub(crate) fn run_ordered<P: ChunkPreparation>(
+pub(crate) fn run_captured_input(
     input: MappingInput,
     context: MapperRunContext<'_>,
-    preparation: &P,
-    sink: &mut impl OrderedSink<P::Chunk>,
+    mut sink: impl FnMut(CapturedFragmentRecord) -> Result<(), String>,
 ) -> Result<RuntimeStats, RuntimeError> {
     validate_run_context(context)?;
     let MappingInput {
         mut reader,
-        memory,
         cancelled,
-        progress,
         config,
-        active_workers,
         window,
+        solo,
+        worker,
+        result,
     } = input;
+    let stats = crate::mapper::engine::stats::Stats::enabled();
     let workers = MappingWorkers {
-        bam_enabled: preparation.bam_enabled(),
         context,
-        config: RuntimeConfig {
-            worker_count: active_workers,
-            ..config
-        },
-        progress_reserve_bytes: progress,
-        memory: &memory,
-        mapper_stats: crate::mapper::engine::stats::Stats::enabled(),
+        config,
+        capacity: solo,
+        mapper_stats: stats.as_ref(),
         cancelled: &cancelled,
     };
-    if active_workers == 1 {
+    let mut peak = 0;
+    if config.worker_count == 1 {
         let mut scratch = WorkerScratch::default();
         let mut recycled = InputBatch::default();
         loop {
             let (batch, error, _) = reader.refill_mapping_batch(recycled, BatchMode::Serial);
-            workers.map_batch(&batch, &mut scratch, |record, projection| {
-                sink.one(record, projection).map_err(RuntimeError::Sink)
+            if !workers.fits(&batch, &scratch) {
+                scratch = WorkerScratch::default();
+            }
+            workers.map_batch(&batch, &mut scratch, |record| {
+                sink(record.into_owned()).map_err(RuntimeError::Sink)
             })?;
+            peak = peak.max(scratch.peak + batch.capacity_bytes());
             if let Some(error) = error {
                 return Err(error.into());
             }
@@ -209,52 +232,79 @@ pub(crate) fn run_ordered<P: ChunkPreparation>(
             }
             recycled = batch;
         }
+        drop(reader);
     } else {
+        let parallel = MappingWorkers {
+            capacity: worker,
+            ..workers
+        };
+        let slots = ParallelSlots {
+            worker_peak: AtomicUsize::new(0),
+            result_peak: AtomicUsize::new(0),
+            result,
+        };
         run_parallel(
             ChunkReader {
                 reader,
                 next: 0,
                 done: false,
                 exclusive: false,
-                max_parallel_bases: parallel_query_limit(
-                    config,
-                    context.mode,
-                    active_workers,
-                    progress,
-                ),
+                max_parallel_bases: parallel_query_limit(worker, context.mode),
             },
-            &workers,
-            active_workers,
+            &parallel,
             &window,
-            preparation,
-            &mut |chunk| sink.chunk(chunk).map_err(RuntimeError::Sink),
+            &slots,
+            &mut |delivery| {
+                match delivery {
+                    Delivery::Records(records) => {
+                        for record in records {
+                            sink(record).map_err(RuntimeError::Sink)?;
+                        }
+                    }
+                    Delivery::Exclusive(batch) => {
+                        let mut scratch = WorkerScratch::default();
+                        workers.map_batch(&batch, &mut scratch, |record| {
+                            sink(record.into_owned()).map_err(RuntimeError::Sink)
+                        })?;
+                        peak = peak.max(scratch.peak + batch.capacity_bytes());
+                    }
+                }
+                Ok(())
+            },
         )?;
+        peak = peak.max(
+            slots.worker_peak.load(Ordering::Relaxed) * config.worker_count
+                + slots.result_peak.load(Ordering::Relaxed) * window.limit,
+        );
     }
+    debug_assert_eq!(Arc::strong_count(&cancelled), 1);
     if let Some(stats) = &workers.mapper_stats {
         stats.report();
     }
-    let memory = memory.snapshot();
-    debug_assert_eq!(memory.current_bytes, 0);
     Ok(RuntimeStats {
-        memory,
-        active_worker_count: active_workers,
+        memory: MappingMemory {
+            current_bytes: 0,
+            peak_bytes: peak,
+            limit_bytes: config.memory_budget_bytes,
+        },
+        active_worker_count: config.worker_count,
     })
 }
 
-fn parallel_query_limit(
-    config: RuntimeConfig,
-    mode: AnalysisMode,
-    workers: usize,
-    progress_bytes: usize,
-) -> usize {
-    // Reserve half the share for queued results. A long query can retain a
-    // separate interval per observation in each shortlisted placement.
-    let share = (config.memory_budget_bytes - progress_bytes) / 2 / workers;
+struct ParallelSlots {
+    worker_peak: AtomicUsize,
+    result_peak: AtomicUsize,
+    result: Capacity,
+}
+
+fn parallel_query_limit(worker: Capacity, mode: AnalysisMode) -> usize {
+    // Isolate long queries before batching. The exact workspace check also
+    // considers retained scratch, mate count and the configured gap.
     let arms = if mode == AnalysisMode::Meth { 4 } else { 2 };
     let per_base = crate::mapper::policy::scaled(16, 4)
         * arms
         * size_of::<crate::fragment_record::AlignedInterval>();
-    (share / per_base).min(config.input_batch_byte_target / 2)
+    worker.limit_bytes() / per_base
 }
 
 /// The reader assigns consecutive chunk numbers. An issued chunk occupies its
@@ -332,11 +382,12 @@ impl ChunkReader {
     fn next(
         &mut self,
         window: &ChunkWindow,
-        cancelled: &AtomicBool,
+        workers: &MappingWorkers<'_>,
         cache: &mut WorkerCache,
         peers: &[Mutex<WorkerCache>],
         worker: usize,
     ) -> Option<(u64, InputBatch, Option<InputError>)> {
+        let cancelled = workers.cancelled;
         if self.done || !window.wait(self.next, self.exclusive, cancelled) {
             return None;
         }
@@ -347,24 +398,25 @@ impl ChunkReader {
                 max_bases: self.max_parallel_bases,
             },
         );
-        if deferred {
-            // The parser still owns the next complete fragment. An oversized
-            // fragment, or a first fragment that could not be admitted, gets
-            // the same working budget as a serial chunk, without reading again.
+        if deferred || !workers.fits(&batch, &cache.scratch) {
+            // A long fragment is still in parser scratch. An ordinary batch
+            // may also require more workspace than a single worker owns.
             if !window.wait(self.next, true, cancelled) {
                 return None;
             }
             // The reader lock excludes new work. Every earlier worker dropped
             // its cache guard before publishing, so the drained slot can use
             // the full budget, even after a long run of ordinary chunks.
-            drop(batch);
             *cache = WorkerCache::default();
             for (id, peer) in peers.iter().enumerate() {
                 if id != worker {
                     *peer.lock().expect("worker cache poisoned") = WorkerCache::default();
                 }
             }
-            (batch, error, _) = self.reader.next_mapping_batch(BatchMode::OneFragment);
+            if deferred {
+                drop(batch);
+                (batch, error, _) = self.reader.next_mapping_batch(BatchMode::OneFragment);
+            }
             self.exclusive = true;
         }
         self.done = batch.is_empty() || error.is_some();
@@ -393,47 +445,46 @@ struct WorkerCache {
     scratch: WorkerScratch,
 }
 
-fn map_chunks<P: ChunkPreparation>(
+fn map_chunks(
     worker: usize,
     caches: &[Mutex<WorkerCache>],
     reader: &Mutex<ChunkReader>,
     workers: &MappingWorkers<'_>,
     window: &ChunkWindow,
-    results: &channel::Sender<ChunkMessage<P::Chunk>>,
-    preparation: &P,
+    results: &channel::Sender<ChunkMessage<Delivery>>,
+    slots: &ParallelSlots,
 ) {
     loop {
         let mut input = reader.lock().expect("chunk reader mutex poisoned");
         let mut cache = caches[worker].lock().expect("worker cache poisoned");
         let Some((index, batch, parse_error)) =
-            input.next(window, workers.cancelled, &mut cache, caches, worker)
+            input.next(window, workers, &mut cache, caches, worker)
         else {
             break;
         };
         let exclusive = input.exclusive;
         drop(input);
-        let mut output = None;
-        let error = workers
-            .map_batch(&batch, &mut cache.scratch, |mapped, projection| {
-                if output.is_none() {
-                    let credit = MemoryAccount::new(workers.memory, workers.progress_reserve_bytes);
-                    output =
-                        Some(preparation.start(mapped.as_record().ordinal, batch.len(), credit)?);
-                }
-                let chunk = output.as_mut().expect("chunk initialized");
-                preparation.add(chunk, mapped, projection).inspect_err(|_| {
-                    // An incompletely prepared record must not reach the writer.
-                    output = None;
-                })
-            })
-            .err()
-            .or_else(|| parse_error.map(RuntimeError::from));
-        if exclusive {
-            *cache = WorkerCache::default();
-            drop(batch);
+        let output = if exclusive {
+            Ok(Delivery::Exclusive(batch))
         } else {
+            let mapped = preparation::capture(
+                workers,
+                &batch,
+                &mut cache.scratch,
+                slots.result,
+                &slots.result_peak,
+            );
+            slots.worker_peak.fetch_max(
+                cache.scratch.peak + batch.capacity_bytes(),
+                Ordering::Relaxed,
+            );
             cache.batch = batch;
-        }
+            mapped
+        };
+        let (output, error) = match output {
+            Ok(delivery) => (Some(delivery), parse_error.map(RuntimeError::from)),
+            Err(error) => (None, Some(error)),
+        };
         drop(cache);
         let result = ChunkResult { output, error };
         let terminal = result.error.is_some();
@@ -454,19 +505,19 @@ impl Drop for StopWorkers<'_, '_> {
     }
 }
 
-fn run_parallel<P: ChunkPreparation>(
+fn run_parallel(
     reader: ChunkReader,
     workers: &MappingWorkers<'_>,
-    worker_count: usize,
     window: &ChunkWindow,
-    preparation: &P,
-    sink: &mut impl FnMut(P::Chunk) -> Result<(), RuntimeError>,
+    slots: &ParallelSlots,
+    sink: &mut impl FnMut(Delivery) -> Result<(), RuntimeError>,
 ) -> Result<(), RuntimeError> {
+    let worker_count = workers.config.worker_count;
     let reader = Mutex::new(reader);
     let caches = &Vec::from_iter((0..worker_count).map(|_| Mutex::new(WorkerCache::default())));
     // At most one message per numbered chunk (plus one panic per worker).
     // The window's head advances only once its chunk has been delivered.
-    let (result_tx, result_rx) = channel::unbounded();
+    let (result_tx, result_rx) = channel::bounded(window.limit + worker_count);
     thread::scope(|scope| {
         // A consumer can unwind as well as return an error. Wake both sets
         // of waiters before the scope tries to join the workers.
@@ -479,15 +530,7 @@ fn run_parallel<P: ChunkPreparation>(
                 .stack_size(THREAD_STACK_BYTES)
                 .spawn_scoped(scope, move || {
                     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        map_chunks(
-                            worker,
-                            caches,
-                            reader,
-                            workers,
-                            window,
-                            &sender,
-                            preparation,
-                        )
+                        map_chunks(worker, caches, reader, workers, window, &sender, slots)
                     }))
                     .is_err()
                     {
@@ -564,17 +607,11 @@ pub(crate) enum RuntimeError {
     Mapper(String),
     Sink(String),
     MemoryRequestTooLarge {
+        ordinal: u64,
         requested_bytes: usize,
-        reserved_progress_bytes: usize,
         limit_bytes: usize,
     },
-    FragmentMemoryUnavailable {
-        component: &'static str,
-        requested_bytes: usize,
-        reserved_progress_bytes: usize,
-        current_bytes: usize,
-        limit_bytes: usize,
-    },
+    Capacity(MemoryError),
     InputBatchTooLargeForRuntime {
         batch_bytes: usize,
         maximum_admissible_bytes: usize,
@@ -595,24 +632,9 @@ impl fmt::Display for RuntimeError {
             Self::Input(error) => write!(f, "input error: {error}"),
             Self::Mapper(message) => write!(f, "mapper error: {message}"),
             Self::Sink(message) => write!(f, "FragmentRecord sink error: {message}"),
-            Self::MemoryRequestTooLarge {
-                requested_bytes,
-                reserved_progress_bytes,
-                limit_bytes,
-            } => write!(
-                f,
-                "memory request of {requested_bytes} bytes with {reserved_progress_bytes} bytes reserved for progress exceeds the {limit_bytes}-byte budget"
-            ),
-            Self::FragmentMemoryUnavailable {
-                component,
-                requested_bytes,
-                reserved_progress_bytes,
-                current_bytes,
-                limit_bytes,
-            } => write!(
-                f,
-                "fragment {component} requires {requested_bytes} additional accounted bytes while {current_bytes} bytes are live and {reserved_progress_bytes} bytes are reserved for runtime progress under the {limit_bytes}-byte budget"
-            ),
+            Self::MemoryRequestTooLarge {ordinal, requested_bytes, limit_bytes} => write!(f,
+                "mapping fragment {ordinal} requires {requested_bytes} workspace bytes, limit {limit_bytes}"),
+            Self::Capacity(error) => write!(f, "mapping capacity: {error}"),
             Self::InputBatchTooLargeForRuntime {
                 batch_bytes,
                 maximum_admissible_bytes,
@@ -632,6 +654,7 @@ impl Error for RuntimeError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Input(error) => Some(error),
+            Self::Capacity(error) => Some(error),
             Self::ThreadSpawn { source, .. } => Some(source),
             _ => None,
         }
@@ -641,7 +664,7 @@ impl Error for RuntimeError {
 impl From<InputError> for RuntimeError {
     fn from(value: InputError) -> Self {
         match value {
-            InputError::Memory(error) => error.into(),
+            InputError::Cancelled => Self::Cancelled,
             InputError::ManagedBufferLimit {
                 requested_bytes,
                 maximum_bytes,
@@ -654,40 +677,9 @@ impl From<InputError> for RuntimeError {
     }
 }
 
-impl RuntimeError {
-    fn memory_at(value: MemoryError, component: &'static str) -> Self {
-        match value {
-            MemoryError::Configuration(message) => Self::Configuration(message),
-            MemoryError::MemoryRequestTooLarge {
-                requested_bytes,
-                reserved_progress_bytes,
-                limit_bytes,
-            } => Self::MemoryRequestTooLarge {
-                requested_bytes,
-                reserved_progress_bytes,
-                limit_bytes,
-            },
-            MemoryError::MemoryUnavailable {
-                requested_bytes,
-                reserved_progress_bytes,
-                current_bytes,
-                limit_bytes,
-            } => Self::FragmentMemoryUnavailable {
-                component,
-                requested_bytes,
-                reserved_progress_bytes,
-                current_bytes,
-                limit_bytes,
-            },
-            MemoryError::CounterOverflow(name) => Self::CounterOverflow(name),
-            MemoryError::Cancelled => Self::Cancelled,
-        }
-    }
-}
-
 impl From<MemoryError> for RuntimeError {
     fn from(value: MemoryError) -> Self {
-        Self::memory_at(value, "mapper working storage")
+        Self::Capacity(value)
     }
 }
 
@@ -926,7 +918,8 @@ mod tests {
 
         // The second search is charged with the first one still held.
         // A budget without room for both beside the scheduler's reserve fails.
-        let enough = peak + super::SCHEDULER_PROGRESS_RESERVE_BYTES + (64 << 10);
+        // The fixed input partition also covers parser growth and replay.
+        let enough = peak * 4 / 3 + super::SCHEDULER_BYTES + (64 << 10);
         assert_eq!(run(r1, &r2, enough).unwrap().0, record);
         assert!(run(r1, &r2, peak - 1).is_err());
 
@@ -1074,9 +1067,7 @@ mod tests {
         .unwrap_err();
         assert!(matches!(
             error,
-            RuntimeError::FragmentMemoryUnavailable { .. }
-                | RuntimeError::MemoryRequestTooLarge { .. }
-                | RuntimeError::Configuration(_)
+            RuntimeError::MemoryRequestTooLarge { .. } | RuntimeError::Configuration(_)
         ));
     }
 
@@ -1124,10 +1115,9 @@ mod tests {
         }
         let window = super::ChunkWindow::new(1);
         let stop = super::AtomicBool::new(false);
-        let memory = super::MemoryBudget::new(64 << 20).unwrap();
+        let memory = super::Capacity::new(64 << 20).unwrap();
         let pairs = Pairs::new(b"CCAACACCAACCCC");
         let workers = super::MappingWorkers {
-            bam_enabled: false,
             context: MapperRunContext {
                 interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
                 mode: AnalysisMode::Dna,
@@ -1135,8 +1125,7 @@ mod tests {
                 index: std::slice::from_ref(&pairs.index),
             },
             config: config(64 << 20),
-            progress_reserve_bytes: 0,
-            memory: &memory,
+            capacity: memory,
             mapper_stats: None,
             cancelled: &stop,
         };
@@ -1375,9 +1364,8 @@ mod tests {
                 .unwrap();
             // Enough for the fixed worker, overlap scratch and raw bytes,
             // but not the query's two raw offsets per physical column.
-            let memory = super::MemoryBudget::new(2 << 20).unwrap();
+            let memory = super::Capacity::new(2 << 20).unwrap();
             let workers = super::MappingWorkers {
-                bam_enabled: false,
                 context: MapperRunContext {
                     interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
                     mode: AnalysisMode::Dna,
@@ -1385,22 +1373,21 @@ mod tests {
                     index: std::slice::from_ref(&pairs.index),
                 },
                 config: config(memory.limit_bytes()),
-                progress_reserve_bytes: 0,
-                memory: &memory,
+                capacity: memory,
                 mapper_stats: None,
                 cancelled: &super::AtomicBool::new(false),
             };
             let mut scratch = super::WorkerScratch::default();
             let err = workers
-                .map_batch(&batch, &mut scratch, |_, _| panic!("unadmitted projection"))
+                .map_batch(&batch, &mut scratch, |_| panic!("unadmitted projection"))
                 .unwrap_err();
             assert!(matches!(err, RuntimeError::MemoryRequestTooLarge { .. }));
-            assert_eq!(memory.snapshot().peak_bytes, 0);
+            assert_eq!(scratch.peak, 0);
         }
     }
 
     #[test]
-    fn ordinary_batches_reuse_their_reservation_and_borrow_the_input() {
+    fn ordinary_batches_reuse_their_workspace_and_borrow_the_input() {
         let genome = random_bases(77)(512);
         let pairs = Pairs::new(&genome);
         let reads = ["r1", "r2"].map(|name| pairs.dir.path().join(name));
@@ -1416,19 +1403,17 @@ mod tests {
             .unwrap()
             .unwrap()
             .owned_bytes();
-        let memory = super::MemoryBudget::new(32 << 20).unwrap();
+        let memory = super::Capacity::new(32 << 20).unwrap();
         let stop = std::sync::Arc::new(super::AtomicBool::new(false));
-        let mut reader = super::InputReader::with_memory(
+        let mut reader = super::InputReader::with_limits(
             vec![source],
             16 * one,
-            memory.clone(),
-            0,
             memory.limit_bytes(),
+            0,
             stop.clone(),
         )
         .unwrap();
         let workers = super::MappingWorkers {
-            bam_enabled: false,
             context: MapperRunContext {
                 interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
                 mode: AnalysisMode::Dna,
@@ -1439,15 +1424,14 @@ mod tests {
                 input_batch_byte_target: 16 * one,
                 ..config(memory.limit_bytes())
             },
-            progress_reserve_bytes: 0,
-            memory: &memory,
+            capacity: memory,
             mapper_stats: None,
             cancelled: &stop,
         };
         let mut batch = super::InputBatch::default();
         let mut scratch = super::WorkerScratch::default();
         let mut arena = None;
-        let mut held = None;
+        let mut peak = None;
         for round in 0..2 {
             let (refilled, error, deferred) =
                 reader.refill_mapping_batch(batch, super::BatchMode::Serial);
@@ -1458,7 +1442,7 @@ mod tests {
             assert_eq!(*arena.get_or_insert(address), address);
             let mut delivered = 0;
             workers
-                .map_batch(&batch, &mut scratch, |mapped, _| {
+                .map_batch(&batch, &mut scratch, |mapped| {
                     let record = mapped.as_record();
                     let raw = batch.fragment(delivered).unwrap();
                     assert_eq!(record.ordinal, (round * 16 + delivered) as u64);
@@ -1473,17 +1457,9 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(delivered, batch.len());
-            if round == 0 {
-                // Any fresh admission in the second batch would fail.
-                held = Some(
-                    memory
-                        .reserve_now(memory.limit_bytes() - memory.snapshot().current_bytes)
-                        .unwrap(),
-                );
-            }
+            assert_eq!(*peak.get_or_insert(scratch.peak), scratch.peak);
+            assert!(scratch.peak <= memory.limit_bytes());
         }
-        drop((held, batch, scratch));
-        assert_eq!(memory.snapshot().current_bytes, 0);
     }
 
     #[test]
@@ -1513,18 +1489,17 @@ mod tests {
 
     #[test]
     fn delayed_head_holds_the_window_until_ordered_delivery() {
-        let memory = super::MemoryBudget::new(4).unwrap();
+        let owner = std::sync::Arc::new(());
         let window = super::ChunkWindow::new(4);
         let (result_tx, result_rx) = super::channel::unbounded();
         // The head cannot finish until all three later results are waiting.
         for ordinal in [3, 1, 2, 0] {
-            let mut credit = super::MemoryAccount::new(&memory, 0);
-            credit.ensure(1).unwrap();
+            let slot = owner.clone();
             result_tx
                 .send(super::ChunkMessage::Mapped(
                     ordinal,
                     super::ChunkResult {
-                        output: Some((ordinal, credit)),
+                        output: Some((ordinal, slot)),
                         error: None,
                     },
                 ))
@@ -1533,16 +1508,16 @@ mod tests {
         }
         drop(result_tx);
         let mut observed = Vec::new();
-        super::receive_chunks(&result_rx, &window, &mut |(ordinal, _credit)| {
+        super::receive_chunks(&result_rx, &window, &mut |(ordinal, _slot)| {
             assert_eq!(*window.delivered.lock().unwrap(), observed.len() as u64);
-            assert_eq!(memory.snapshot().current_bytes, 4 - observed.len());
+            assert_eq!(std::sync::Arc::strong_count(&owner) - 1, 4 - observed.len());
             observed.push(ordinal);
             Ok(())
         })
         .unwrap();
         assert_eq!(observed, [0, 1, 2, 3]);
         assert_eq!(*window.delivered.lock().unwrap(), 4);
-        assert_eq!(memory.snapshot().current_bytes, 0);
+        assert_eq!(std::sync::Arc::strong_count(&owner) - 1, 0);
     }
 
     #[test]
@@ -1589,15 +1564,13 @@ mod tests {
             index: std::slice::from_ref(&pairs.index),
         };
         let (on_wait, blocked) = super::channel::bounded(1);
-        let mut input =
-            super::open_input::<super::preparation::CapturedChunk>(vec![source], config).unwrap();
+        let mut input = super::open_captured_input(vec![source], config).unwrap();
         std::sync::Arc::get_mut(&mut input.window).unwrap().on_wait = Some(on_wait);
         let window = input.window.clone();
         let mut ordinals = Vec::new();
-        let result = super::run_ordered(
+        let result = super::run_captured_input(
             input,
             context,
-            &super::preparation::KeepRecords,
             &mut |record: crate::fragment_record::CapturedFragmentRecord| {
                 if ordinals.is_empty() {
                     // Keep the head in the sink until the actual FASTQ reader tries
@@ -1635,30 +1608,88 @@ mod tests {
 
     #[test]
     fn large_query_is_isolated_below_the_input_chunk_size() {
-        let mut runtime = config(35 << 20);
-        runtime.input_batch_byte_target = super::CHUNK_BYTES;
+        let worker = super::Capacity::new(2 << 20).unwrap();
         let expensive_bases = 4000;
-        let limit = super::parallel_query_limit(runtime, AnalysisMode::Dna, 5, 256 << 10);
+        let limit = super::parallel_query_limit(worker, AnalysisMode::Dna);
         assert!(
             limit >= 2 * 151,
             "ordinary pairs should use read-ahead: {limit}"
         );
         assert!(
-            limit < expensive_bases && expensive_bases * 2 + 128 < runtime.input_batch_byte_target,
+            limit < expensive_bases && expensive_bases * 2 + 128 < super::CHUNK_BYTES,
             "the query should require isolation within a chunk: {limit}"
         );
 
-        runtime.memory_budget_bytes = 128 << 20;
+        let worker = super::Capacity::new(5 << 20).unwrap();
         for mode in [
             AnalysisMode::Meth,
             AnalysisMode::MethDirectional,
             AnalysisMode::MethPbat,
         ] {
-            let limit = super::parallel_query_limit(runtime, mode, 8, 256 << 10);
+            let limit = super::parallel_query_limit(worker, mode);
             assert!(
                 limit >= 2 * 151,
                 "ordinary {mode:?} pairs should use read-ahead: {limit}"
             );
+        }
+    }
+
+    #[test]
+    fn a_drained_head_streams_once_before_issuing_the_next_batch() {
+        let pairs = Pairs::new(b"CCAACACCAACCCC");
+        let path = pairs.dir.path().join("mixed.fq");
+        let long = "N".repeat(256);
+        fs::write(
+            &path,
+            format!(
+                "@large\n{long}\n+\n{}\n@a\nACGT\n+\nIIII\n@b\nACGT\n+\nIIII\n",
+                "I".repeat(long.len())
+            ),
+        )
+        .unwrap();
+        let context = MapperRunContext {
+            interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
+            mode: AnalysisMode::Dna,
+            reference: &pairs.reference,
+            index: std::slice::from_ref(&pairs.index),
+        };
+        for fail in [false, true] {
+            let mut input = super::open_captured_input(
+                vec![FastqInput::single(&path)],
+                RuntimeConfig {
+                    worker_count: 2,
+                    input_batch_byte_target: 64,
+                    ..config(64 << 20)
+                },
+            )
+            .unwrap();
+            input
+                .reader
+                .sample_prefix(2, pairs.dir.path(), |_| {})
+                .unwrap();
+            // Force a workspace overflow also for the small second batch.
+            input.worker = super::Capacity::new(1).unwrap();
+            let window = input.window.clone();
+            let mut seen = Vec::new();
+            let result = super::run_captured_input(input, context, |record| {
+                let ordinal = record.as_record().ordinal;
+                if window.limit > 0 {
+                    assert_eq!(*window.delivered.lock().unwrap(), ordinal);
+                }
+                seen.push(ordinal);
+                if fail && ordinal == 1 {
+                    Err("stop at second".into())
+                } else {
+                    Ok(())
+                }
+            });
+            if fail {
+                assert!(matches!(result, Err(RuntimeError::Sink(ref s)) if s == "stop at second"));
+                assert_eq!(seen, [0, 1]);
+            } else {
+                result.unwrap();
+                assert_eq!(seen, [0, 1, 2]);
+            }
         }
     }
 

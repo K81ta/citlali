@@ -71,5 +71,7 @@ fn read_manifest(file: File) -> Result<Manifest> {
             .checked_add(c.base_length)
             .ok_or_else(|| invalid("reference length overflow"))?;
     }
+    drop(seen);
+    manifest.contigs.shrink_to_fit();
     Ok(manifest)
 }

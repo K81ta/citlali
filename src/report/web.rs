@@ -71,45 +71,113 @@ pub(crate) fn number_table(html: &mut String, head: &[&str], rows: &[Vec<String>
     html.push_str("</tbody></table></div>");
 }
 
-fn script_data(value: &impl serde::Serialize) -> String {
-    let json = serde_json::to_string(value).expect("report fields are JSON serializable");
-    let mut out = String::with_capacity(json.len());
-    for c in json.chars() {
-        match c {
-            '<' => out.push_str("\\u003c"),
-            '>' => out.push_str("\\u003e"),
-            '&' => out.push_str("\\u0026"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            other => out.push(other),
-        }
+// Hold only a possible leading E2 or E2 80 between writes. All other UTF-8
+// bytes are copied verbatim, including multibyte scalars split by serde.
+struct ScriptData<'a, W> {
+    out: &'a mut W,
+    pending: usize,
+}
+impl<W: std::io::Write> ScriptData<'_, W> {
+    fn drain_prefix(&mut self) -> std::io::Result<()> {
+        self.out.write_all(&[0xe2, 0x80][..self.pending])?;
+        self.pending = 0;
+        Ok(())
     }
-    out
+}
+impl<W: std::io::Write> std::io::Write for ScriptData<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let mut start = 0;
+        for (i, &b) in bytes.iter().enumerate() {
+            if self.pending != 0 {
+                match (self.pending, b) {
+                    (1, 0x80) => {
+                        self.pending = 2;
+                        start = i + 1;
+                        continue;
+                    }
+                    (2, 0xa8 | 0xa9) => {
+                        self.out
+                            .write_all(if b == 0xa8 { br"\u2028" } else { br"\u2029" })?;
+                        self.pending = 0;
+                        start = i + 1;
+                        continue;
+                    }
+                    _ => self.drain_prefix()?,
+                }
+            }
+            let replacement: &[u8] = match b {
+                b'<' => br"\u003c",
+                b'>' => br"\u003e",
+                b'&' => br"\u0026",
+                0xe2 => {
+                    self.pending = 1;
+                    b""
+                }
+                _ => continue,
+            };
+            self.out.write_all(&bytes[start..i])?;
+            self.out.write_all(replacement)?;
+            start = i + 1;
+        }
+        self.out.write_all(&bytes[start..])?;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
 }
 
-pub(crate) fn render(title: &str, body: &str, data: &impl serde::Serialize, page: &str) -> String {
-    format!(
-        include_str!("web/shell.html"),
-        title = escape_html(title),
-        css = include_str!("web/style.css"),
-        body = body,
-        data = script_data(data),
-        licenses = concat!(
-            include_str!("assets/ECHARTS-NOTICE"),
-            "\n",
-            include_str!("assets/ECHARTS-LICENSE"),
-            "\n",
-            include_str!("assets/D3-LICENSE"),
-            "\n",
-            include_str!("assets/ZRENDER-LICENSE"),
-            "\n",
-            include_str!("assets/TSLIB-LICENSE"),
-        ),
-        engine = include_str!("assets/echarts.min.js"),
-        common = include_str!("web/common.js"),
-        charts = include_str!("web/charts.js"),
-        page = page,
-    )
+fn script_data(
+    out: &mut impl std::io::Write,
+    value: &impl serde::Serialize,
+) -> std::io::Result<()> {
+    let mut escaped = ScriptData { out, pending: 0 };
+    serde_json::to_writer(&mut escaped, value)?;
+    escaped.drain_prefix()
+}
+
+pub(crate) fn write(
+    out: &mut impl std::io::Write,
+    title: &str,
+    body: &str,
+    data: &impl serde::Serialize,
+    page: &str,
+) -> std::io::Result<()> {
+    let mut template = include_str!("web/shell.html");
+    let licenses = concat!(
+        include_str!("assets/ECHARTS-NOTICE"),
+        "\n",
+        include_str!("assets/ECHARTS-LICENSE"),
+        "\n",
+        include_str!("assets/D3-LICENSE"),
+        "\n",
+        include_str!("assets/ZRENDER-LICENSE"),
+        "\n",
+        include_str!("assets/TSLIB-LICENSE"),
+    );
+    for (key, value) in [
+        ("{title}", escape_html(title).as_str()),
+        ("{css}", include_str!("web/style.css")),
+        ("{body}", body),
+        ("{data}", ""),
+        ("{licenses}", licenses),
+        ("{engine}", include_str!("assets/echarts.min.js")),
+        ("{common}", include_str!("web/common.js")),
+        ("{charts}", include_str!("web/charts.js")),
+        ("{page}", page),
+    ] {
+        let (before, rest) = template
+            .split_once(key)
+            .expect("ordered bundled report fields");
+        out.write_all(before.as_bytes())?;
+        if key == "{data}" {
+            script_data(out, data)?;
+        } else {
+            out.write_all(value.as_bytes())?;
+        }
+        template = rest;
+    }
+    out.write_all(template.as_bytes())
 }
 
 #[cfg(test)]
@@ -169,8 +237,33 @@ mod tests {
     #[test]
     fn script_data_round_trips_markup_and_line_separators() {
         let input = "</script><script>alert(1)</script>&\u{2028}\u{2029}";
-        let escaped = super::script_data(&input);
+        let mut bytes = Vec::new();
+        super::script_data(&mut bytes, &input).unwrap();
+        let escaped = String::from_utf8(bytes).unwrap();
         assert!(!escaped.contains(['<', '>', '&', '\u{2028}', '\u{2029}']));
         assert_eq!(serde_json::from_str::<String>(&escaped).unwrap(), input);
+    }
+
+    #[test]
+    fn split_utf8_and_write_failures_are_handled() {
+        use std::io::Write;
+        let input = "日</script>→&\u{2028}…\u{2029}🍀";
+        for size in 1..=input.len() {
+            let mut bytes = Vec::new();
+            let mut escaped = super::ScriptData {
+                out: &mut bytes,
+                pending: 0,
+            };
+            for chunk in input.as_bytes().chunks(size) {
+                escaped.write_all(chunk).unwrap();
+            }
+            escaped.drain_prefix().unwrap();
+            assert_eq!(
+                String::from_utf8(bytes).unwrap(),
+                r"日\u003c/script\u003e→\u0026\u2028…\u2029🍀"
+            );
+        }
+        let mut short = &mut [0; 3][..];
+        assert!(super::script_data(&mut short, &input).is_err());
     }
 }

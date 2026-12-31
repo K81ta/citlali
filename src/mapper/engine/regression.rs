@@ -8,7 +8,7 @@ use crate::input::{FastqInput, InputReader};
 use crate::mapper::align::{ComparisonPolicy, MethConversion};
 use crate::mapper::runtime::{run_captured_records, MapperRunContext, RuntimeConfig};
 use crate::reference::CanonicalReference;
-use crate::runtime::memory::MemoryBudget;
+use crate::runtime::memory::Capacity;
 use crate::search::{SearchIndex, SearchSpace};
 use std::fs;
 
@@ -115,7 +115,7 @@ fn inferred_overlap_round_trips_and_projects_in_both_directions() {
         .next_batch()
         .unwrap()
         .unwrap();
-    let memory = MemoryBudget::new(64 << 20).unwrap();
+    let memory = Capacity::new(64 << 20).unwrap();
     let catalog = RunSemanticCatalog::new(
         fixture.reference.reference_id(),
         context.mode,

@@ -19,21 +19,10 @@ fn meter(n: u64, total: u64, tone: &str) -> String {
 }
 
 // Average both central observations, including pair spans in the plotted distribution.
-fn median_length(hist: &std::collections::BTreeMap<u64, u64>, total: u64) -> String {
-    if total == 0 {
+fn median_length(hist: &super::Histogram) -> String {
+    let (Some(a), Some(b)) = (hist.quartiles[1], hist.upper_middle) else {
         return "–".into();
-    }
-    let at = |index| {
-        let mut seen = 0;
-        hist.iter()
-            .find_map(|(&bp, &n)| {
-                seen += n;
-                (seen > index).then_some(bp)
-            })
-            .expect("rank within the histogram")
     };
-    let a = at((total - 1) / 2);
-    let b = at(total / 2);
     let fraction = if (b - a) % 2 == 0 { "" } else { ".5" };
     format!("{}{fraction} bp", count(a + (b - a) / 2))
 }
@@ -53,7 +42,17 @@ fn unchecked_pairs(keys: &MoleculeKeyCounts, unit: &str) -> Option<String> {
         .then(|| format!("{unit} not checked for duplicates: {}.", reasons.join(", ")))
 }
 
+#[cfg(test)]
 pub(super) fn render(summary: &WorkflowSummary) -> String {
+    let mut html = Vec::new();
+    write(&mut html, summary).unwrap();
+    String::from_utf8(html).unwrap()
+}
+
+pub(super) fn write(
+    out: &mut impl std::io::Write,
+    summary: &WorkflowSummary,
+) -> std::io::Result<()> {
     let mapping = &summary.mapping_summary;
     let run = &summary.execution_summary;
     let methylation = summary.mode == "meth";
@@ -133,10 +132,10 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
         }
     }
     if !methylation {
-        let total = mapping.insert_sizes.values().sum();
+        let total = mapping.insert_sizes.total;
         stats.push((
             "Median length",
-            median_length(&mapping.insert_sizes, total),
+            median_length(&mapping.insert_sizes),
             format!("{} fragments", count(total)),
         ));
     }
@@ -388,7 +387,7 @@ pub(super) fn render(summary: &WorkflowSummary) -> String {
     } else {
         include_str!("web/report.js")
     };
-    web::render(title, &html, summary, js)
+    web::write(out, title, &html, summary, js)
 }
 
 fn rule_label(rule: NonConversionFilter) -> String {
