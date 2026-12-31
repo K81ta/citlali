@@ -74,7 +74,7 @@ fn opposite_q30_alleles_never_inherit_a_representative_margin() {
     let evidence = FragmentEvidenceView::new(raw, &extent);
     for contig in reference.contigs() {
         let src = q
-            .source(&reference, arm, contig.base_offset, 0..n, &[])
+            .ungapped(&reference, arm, contig.base_offset, 0..n, 0..n)
             .unwrap();
         assert_eq!(fragment::score(ctx, evidence, &[src]), 4 * n as i32 - loss);
     }
@@ -148,7 +148,7 @@ fn local_junction_compares_every_outer_arm_in_both_nomination_orders() {
         chemistry: ChemistryComparison::G2A,
     };
     let anchor = job.parts[1]
-        .source(&reference, forward, 120, 0..30, &[])
+        .ungapped(&reference, forward, 120, 0..30, 0..30)
         .unwrap();
     for order in [[0, 1], [1, 0]] {
         let mut pool = Choices::default();
@@ -166,7 +166,9 @@ fn local_junction_compares_every_outer_arm_in_both_nomination_orders() {
             });
             pool.offer(
                 94,
-                vec![q.source(&reference, arm, position, range, &[]).unwrap()],
+                vec![q
+                    .ungapped(&reference, arm, position, range.clone(), range)
+                    .unwrap()],
             );
         }
         assert!(pipeline.local_split(q, &mut pool, ctx, (true, &outer), &anchor, 50));
@@ -187,7 +189,7 @@ fn local_junction_compares_every_outer_arm_in_both_nomination_orders() {
         mate.offer(
             60,
             vec![job.parts[1]
-                .source(&reference, forward, 78, 0..30, &[])
+                .ungapped(&reference, forward, 78, 0..30, 0..30)
                 .unwrap()],
         );
         for split in pool.hits.iter().filter(|h| h.sources.len() == 2) {
@@ -244,7 +246,7 @@ fn disjoint_representatives_match_an_exhaustive_fragment_product() {
                         span.offer(
                             150 - cost,
                             vec![job.parts[side]
-                                .source(&reference, arm, start, 0..75, &[])
+                                .ungapped(&reference, arm, start, 0..75, 0..75)
                                 .unwrap()],
                         );
                     }
@@ -345,7 +347,7 @@ fn clipping_each_mate_preserves_the_measured_endpoints_and_order() {
                     continue;
                 }
                 let s = job.separated()[m]
-                    .source(&reference, arm, pos, range, &[])
+                    .ungapped(&reference, arm, pos, range.clone(), range)
                     .unwrap();
                 found.offer(fragment::score(ctx, ev, std::slice::from_ref(&s)), vec![s]);
             }

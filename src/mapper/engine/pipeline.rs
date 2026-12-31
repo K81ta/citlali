@@ -17,7 +17,7 @@ use crate::fragment_record::{
 use crate::input::{FragmentView, ReadRole};
 use crate::mapper::policy::scaled;
 use crate::mapper::runtime::MapperRunContext;
-use crate::reference::CanonicalReference;
+use crate::reference::{CanonicalReference, ContigRecord};
 use crate::search::Result as SearchResult;
 use std::cmp::Reverse;
 use std::ops::Range;
@@ -36,7 +36,6 @@ mod tests;
 pub(super) mod trace;
 
 pub(crate) const BATCH_SLOTS: usize = 64;
-const MATCH: AlignedOp = AlignedOp::Match { certain: true };
 pub(super) const COSTS: Penalties = {
     let mut out = [8; 256];
     let mut q = 0;
@@ -63,6 +62,14 @@ fn prepare_query(arm: Arm, bases: &[u8], phred: &[u8], costs: &Penalties) -> Pre
     } else {
         Prepared::new(arm, bases, phred, costs)
     }
+}
+
+fn locate(reference: &CanonicalReference, start: u64) -> Option<(&ContigRecord, u64)> {
+    let contigs = reference.contigs();
+    let c = contigs
+        .partition_point(|c| c.base_offset <= start)
+        .checked_sub(1)?;
+    Some((&contigs[c], start - contigs[c].base_offset))
 }
 
 type Raw = [Option<u32>; 2];
@@ -173,6 +180,49 @@ impl Query {
         )
     }
 
+    /// Observation and guard boundaries are the only places where a run
+    /// can change, so no projection has to be walked column by column.
+    fn ungapped(
+        &self,
+        reference: &CanonicalReference,
+        arm: Arm,
+        start: u64,
+        range: Range<usize>,
+        certain: Range<usize>,
+    ) -> Option<AlignedSource> {
+        let (contig, mut at) = locate(reference, start)?;
+        if range.is_empty() || at + range.len() as u64 > contig.base_length {
+            return None;
+        }
+        let reverse = arm.orientation == GenomicOrientation::Reverse;
+        let [lo, hi] = self
+            .joint
+            .as_ref()
+            .map_or([0; 2], |joint| joint.cuts(reverse));
+        let mut cuts = [lo, hi, certain.start, certain.end, range.end];
+        cuts.sort_unstable();
+        let mut intervals = Vec::with_capacity(3);
+        let mut q = range.start;
+        for cut in cuts {
+            let end = cut.min(range.end);
+            if end <= q {
+                continue;
+            }
+            let pos = if reverse { self.raw.len() - 1 - q } else { q };
+            intervals.push(AlignedInterval {
+                op: AlignedOp::Match {
+                    certain: certain.contains(&q),
+                },
+                length: (end - q) as u32,
+                read_start: self.raw[pos],
+                reference_start: at,
+            });
+            at += (end - q) as u64;
+            q = end;
+        }
+        Some(emit::source(contig.internal_id, arm, intervals))
+    }
+
     fn source(
         &self,
         reference: &CanonicalReference,
@@ -181,42 +231,10 @@ impl Query {
         range: Range<usize>,
         ops: &[AlignedOp],
     ) -> Option<AlignedSource> {
-        let c = reference
-            .contigs()
-            .partition_point(|c| c.base_offset <= start)
-            .checked_sub(1)?;
-        let contig = &reference.contigs()[c];
-        let mut at = start - contig.base_offset;
+        let (contig, mut at) = locate(reference, start)?;
         let mut intervals: Vec<AlignedInterval> = Vec::with_capacity(3);
         let mut q = range.start;
         let reverse = arm.orientation == GenomicOrientation::Reverse;
-        // Precomputed observation boundaries avoid walking the same
-        // interval for every projected copy of a consensus.
-        if ops.is_empty() {
-            if range.is_empty() || at + range.len() as u64 > contig.base_length {
-                return None;
-            }
-            let [lo, hi] = self
-                .joint
-                .as_ref()
-                .map_or([0; 2], |joint| joint.cuts(reverse));
-            for cut in [lo, hi, range.end] {
-                let end = cut.min(range.end);
-                if end <= q {
-                    continue;
-                }
-                let pos = if reverse { self.raw.len() - 1 - q } else { q };
-                intervals.push(AlignedInterval {
-                    op: MATCH,
-                    length: (end - q) as u32,
-                    read_start: self.raw[pos],
-                    reference_start: at,
-                });
-                at += (end - q) as u64;
-                q = end;
-            }
-            return Some(emit::source(contig.internal_id, arm, intervals));
-        }
         let mut prev: Raw = [None; 2];
         for &op in ops {
             let raw = if op == AlignedOp::Deletion {
@@ -395,6 +413,14 @@ struct Choices {
 }
 
 impl Choices {
+    /// Record a path whose construction already makes its identity unique.
+    /// Comparing it with every earlier path would cost their product.
+    fn add(&mut self, score: i32, sources: Vec<AlignedSource>) {
+        let h = Hypothesis::new(score, sources);
+        debug_assert!(!self.hits.iter().any(|p| emit::same_identity(p, &h)));
+        self.hits.push(h);
+    }
+
     fn offer(&mut self, score: i32, sources: Vec<AlignedSource>) {
         let h = Hypothesis::new(score, sources);
         if let Some(same) = self.hits.iter_mut().find(|p| emit::same_identity(p, &h)) {

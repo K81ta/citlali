@@ -3,6 +3,8 @@ use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
 use crate::input::{FastqInput, InputReader};
 use crate::search::{SearchIndex, SearchSpace};
 
+const MATCH: AlignedOp = AlignedOp::Match { certain: true };
+
 pub(super) fn pair(template: &[u8], length: usize, errors: &[usize]) -> crate::input::InputBatch {
     let dir = tempfile::tempdir().unwrap();
     let paths = ["r1", "r2"].map(|name| dir.path().join(name));
@@ -983,6 +985,52 @@ fn separated_mates_require_compatible_nonoverlapping_spans() {
 }
 
 #[test]
+fn ungapped_runs_match_an_explicit_walk_over_every_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let fasta = dir.path().join("reference.fa");
+    let root = dir.path().join("idx");
+    std::fs::write(&fasta, b">x\nACGTACGTAC\n>y\nGTACGTACGTACG\n").unwrap();
+    crate::reference::prepare_reference(&fasta, &root).unwrap();
+    let reference = CanonicalReference::open(&root).unwrap();
+    // R1, both mates and R2 contribute in turn to the joint span.
+    let raw = |i: u32| [(i < 8).then_some(i), (i >= 3).then(|| 10 - i)];
+    let mut joint = Query::joint(11);
+    let mut single = Query::single(11);
+    for i in 0..11 {
+        joint.raw.push(raw(i));
+        single.raw.push([Some(i), None]);
+        joint.joint.as_mut().unwrap().push(
+            raw(i),
+            (b'A', 30),
+            (3..8).contains(&i).then_some((b'A', 30)),
+        );
+    }
+    for q in [&joint, &single] {
+        for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
+            let arm = Arm {
+                orientation,
+                chemistry: ChemistryComparison::C2T,
+            };
+            for start in [0, 9, 10, 12, 14] {
+                for (a, b) in (0..11).flat_map(|a| (a + 1..=11).map(move |b| (a, b))) {
+                    for (c, d) in (a..b).flat_map(|c| (c + 1..=b).map(move |d| (c, d))) {
+                        let ops: Vec<_> = (a..b)
+                            .map(|i| AlignedOp::Match {
+                                certain: (c..d).contains(&i),
+                            })
+                            .collect();
+                        assert_eq!(
+                            q.ungapped(&reference, arm, start, a..b, c..d),
+                            q.source(&reference, arm, start, a..b, &ops)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn overlap_projection_preserves_gaps_certainty_and_raw_offsets() {
     let dir = tempfile::tempdir().unwrap();
     let fasta = dir.path().join("reference.fa");
@@ -1507,7 +1555,7 @@ fn crossing_origins_preserve_the_same_observations_in_both_searches() {
         Hypothesis::new(
             0,
             vec![q
-                .source(&reference, arm, start, 0..q.raw.len(), &[])
+                .ungapped(&reference, arm, start, 0..q.raw.len(), 0..q.raw.len())
                 .unwrap()],
         )
     };

@@ -4,7 +4,7 @@
 use super::corridor::Hit;
 use super::verify::{Evidence, Prepared};
 use super::{Arm, ChemistryComparison, GenomicOrientation};
-use crate::fragment_record::{AlignedOp, AnalysisMode};
+use crate::fragment_record::AnalysisMode;
 
 use crate::reference::CanonicalReference;
 use std::ops::Range;
@@ -287,35 +287,30 @@ fn junction(a: &Profile, b: &Profile, n: usize, penalty: i32, min_arm: usize) ->
     best
 }
 
-fn piece(d: &Diagonal<'_>, p: &Profile, range: Range<usize>, fixed: Range<usize>) -> (Arm, Hit) {
+/// An ungapped arm in reference order. Its edges and the guarded columns
+/// are ranges, so a path costs the same however long the read is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Piece {
+    pub(super) arm: Arm,
+    pub(super) read: Range<usize>,
+    pub(super) certain: Range<usize>,
+    pub(super) start: u64,
+}
+
+fn piece(d: &Diagonal<'_>, range: Range<usize>, certain: Range<usize>) -> Piece {
     let arm = d.query.arm;
     let len = d.query.bases().len();
-    let score = p.score[range.end] - p.score[range.start];
     let read = orient(arm, len, range);
-    let fixed = orient(arm, len, fixed);
-    let ops = read
-        .clone()
-        .map(|i| AlignedOp::Match {
-            certain: fixed.contains(&i),
-        })
-        .collect();
-    let reference = (d.projected_start + read.start as i64) as u64
-        ..(d.projected_start + read.end as i64) as u64;
-    (
+    Piece {
         arm,
-        Hit {
-            score,
-            read,
-            reference,
-            ops,
-        },
-    )
+        certain: orient(arm, len, certain),
+        start: (d.projected_start + read.start as i64) as u64,
+        read,
+    }
 }
 
 pub(super) fn workspace_bytes(diagonals: usize, length: usize) -> usize {
-    diagonals * (size_of::<Profile>() + (length + 1) * size_of::<i32>())
-        + 3 * size_of::<(Arm, Hit)>()
-        + length * size_of::<AlignedOp>()
+    diagonals * (size_of::<Profile>() + (length + 1) * size_of::<i32>()) + 3 * size_of::<Piece>()
 }
 
 /// Arm selection already happened on fragment evidence. Stream each
@@ -325,7 +320,7 @@ pub(super) fn resolve(
     reference: &CanonicalReference,
     mode: AnalysisMode,
     arms: &[Diagonal<'_>],
-    mut visit: impl FnMut(i32, &[(Arm, Hit)]),
+    mut visit: impl FnMut(i32, &[Piece]),
 ) -> bool {
     let Some(first) = arms.first() else {
         return false;
@@ -341,7 +336,7 @@ pub(super) fn resolve(
             if let Some((score, r)) = p.clip(n)
                 && r.len() < n
             {
-                visit(score, &[piece(d, p, r.clone(), r)]);
+                visit(score, &[piece(d, r.clone(), r)]);
             }
         }
     }
@@ -389,10 +384,7 @@ pub(super) fn resolve(
                     };
                     visit(
                         j.score,
-                        &[
-                            piece(a, pa, 0..end, 0..left),
-                            piece(b, pb, start..n, right..n),
-                        ],
+                        &[piece(a, 0..end, 0..left), piece(b, start..n, right..n)],
                     );
                 }
             }
@@ -427,9 +419,9 @@ pub(super) fn resolve(
                     visit(
                         pa.score[r.start] + middle + tail - 2 * global,
                         &[
-                            piece(a, pa, 0..r.start, 0..r.start),
-                            piece(mid, pm, r.clone(), r.clone()),
-                            piece(b, pb, r.end..n, r.end..n),
+                            piece(a, 0..r.start, 0..r.start),
+                            piece(mid, r.clone(), r.clone()),
+                            piece(b, r.end..n, r.end..n),
                         ],
                     );
                 }
@@ -445,7 +437,7 @@ mod tests {
     #[derive(Debug, PartialEq, Eq)]
     struct Resolution {
         score: i32,
-        pieces: Vec<(Arm, Hit)>,
+        pieces: Vec<Piece>,
     }
     fn resolve(
         reference: &CanonicalReference,
@@ -463,6 +455,7 @@ mod tests {
         hits.sort_by_key(|h| std::cmp::Reverse(h.score));
         hits
     }
+    use crate::fragment_record::AlignedOp;
     use crate::mapper::engine::corridor::Corridor;
 
     const OT: Arm = Arm {
@@ -613,8 +606,8 @@ mod tests {
             let arms = [verify(&reference, &query, 0)];
             let clip = &resolve(&reference, AnalysisMode::MethDirectional, &arms)[0];
             assert_eq!(clip.score, 58);
-            assert_eq!(clip.pieces[0].1.read, 0..32);
-            assert_eq!(clip_cost(&clip.pieces[0].1, 64), 6);
+            assert_eq!(clip.pieces[0].read, 0..32);
+            assert_eq!(ends(clip.pieces[0].read.clone(), 64), 6);
         }
     }
 
@@ -681,10 +674,10 @@ mod tests {
                     result.score,
                     128 - global_split(mode, reference.base_count())
                 );
-                assert_eq!(result.pieces[0].0, a);
-                assert_eq!(result.pieces[1].0, b);
-                assert_eq!(result.pieces[0].1.read, 0..32);
-                assert_eq!(result.pieces[1].1.read, 0..32);
+                assert_eq!(result.pieces[0].arm, a);
+                assert_eq!(result.pieces[1].arm, b);
+                assert_eq!(result.pieces[0].read, 0..32);
+                assert_eq!(result.pieces[1].read, 0..32);
                 assert_eq!(
                     results.iter().filter(|r| r.score == result.score).count(),
                     if local { 1 } else { 2 }
@@ -798,13 +791,12 @@ mod tests {
         assert_eq!(result.pieces.len(), 2);
         // The optimal boundary spans 32..=36. Only the displayed cut
         // moves to 34. No disputed cycle becomes certain.
-        assert_eq!(result.pieces[0].1.read, 0..34);
-        assert_eq!(result.pieces[1].1.read, 34..64);
+        assert_eq!(result.pieces[0].read, 0..34);
+        assert_eq!(result.pieces[1].read, 34..64);
         let uncertain: Vec<_> = result
             .pieces
             .iter()
-            .flat_map(|(_, hit)| hit.read.clone().zip(&hit.ops))
-            .filter_map(|(i, op)| (*op == AlignedOp::Match { certain: false }).then_some(i))
+            .flat_map(|p| p.read.clone().filter(|i| !p.certain.contains(i)))
             .collect();
         assert_eq!(uncertain, [30, 31, 32, 33, 34, 35, 36, 37]);
     }
@@ -822,8 +814,8 @@ mod tests {
         let arms = [verify(&reference, &q, 0), verify(&reference, &q, 64)];
         let result = &resolve(&reference, AnalysisMode::MethDirectional, &arms)[0];
         // Cuts 30 and 34 pay for two substitutions, cut 32 for four.
-        assert_eq!(result.pieces[0].1.read, 0..30);
-        assert_eq!(result.pieces[1].1.read, 30..64);
+        assert_eq!(result.pieces[0].read, 0..30);
+        assert_eq!(result.pieces[1].read, 30..64);
     }
 
     #[test]
@@ -838,8 +830,8 @@ mod tests {
             result.score,
             (29 + 30) * 2 - global_split(AnalysisMode::MethDirectional, reference.base_count())
         );
-        assert_eq!(result.pieces[0].1.read, 0..29);
-        assert_eq!(result.pieces[1].1.read, 34..64);
+        assert_eq!(result.pieces[0].read, 0..29);
+        assert_eq!(result.pieces[1].read, 34..64);
     }
 
     #[test]

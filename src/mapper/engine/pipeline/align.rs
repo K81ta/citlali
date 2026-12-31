@@ -56,8 +56,8 @@ impl Query {
         if score < MIN_PLACEMENT_SCORE {
             return;
         }
-        if let Some(source) = self.source(ctx.reference, arm, start as u64, 0..self.raw.len(), &[])
-        {
+        let all = 0..self.raw.len();
+        if let Some(source) = self.ungapped(ctx.reference, arm, start as u64, all.clone(), all) {
             let physical = if let (Some(joint), Some(e)) = (&self.joint, evidence) {
                 if joint.canonical() && joint.clip_fee(e.mapping_mask()) == 0 {
                     joint.perfect()
@@ -71,7 +71,8 @@ impl Query {
             } else {
                 score
             };
-            found.offer(physical, vec![source]);
+            // Nomination merged equal starts, and projections come first.
+            found.add(physical, vec![source]);
         }
     }
 
@@ -482,15 +483,30 @@ impl Pipeline {
         diags: &[Diagonal<'_>],
         result: &mut Choices,
     ) {
+        // Distinct diagonals give each combination of arms its own identity,
+        // and only this pass joins sources. A lone clip can still repeat an
+        // affine path. A window can also propose the same local arm twice.
+        let local = diags.iter().any(|d| d.local);
         let limited = residual::resolve(ctx.reference, ctx.mode, diags, |score, pieces| {
+            if score < MIN_PLACEMENT_SCORE {
+                return;
+            }
             let Some(sources) = pieces
                 .iter()
-                .map(|(arm, h)| q.hit_source(ctx.reference, *arm, h))
+                .map(|p| {
+                    let (read, certain) = (p.read.clone(), p.certain.clone());
+                    q.ungapped(ctx.reference, p.arm, p.start, read, certain)
+                })
                 .collect::<Option<Vec<_>>>()
             else {
                 return;
             };
-            result.offer_path(ctx, evidence, score, sources);
+            let score = evidence.map_or(score, |e| fragment::score(ctx, e, &sources));
+            if local || sources.len() == 1 {
+                result.offer(score, sources);
+            } else {
+                result.add(score, sources);
+            }
         });
         result.limited |= limited;
     }
