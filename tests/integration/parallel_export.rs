@@ -112,9 +112,7 @@ impl Fixture {
         .unwrap();
         let reference = CanonicalReference::open(&at("ref")).unwrap();
         let mut reader = open(&at("run/mapping.citlali-fragments"), &reference);
-        let records = std::iter::from_fn(|| reader.next_record().unwrap())
-            .map(|record| record.clone())
-            .collect();
+        let records = std::iter::from_fn(|| reader.next_record().unwrap()).collect();
         Self {
             root,
             reference,

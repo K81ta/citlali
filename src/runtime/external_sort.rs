@@ -101,15 +101,10 @@ pub trait SortRecordCodec<R> {
     fn encode_record(&self, record: &R, output: &mut SortEncoder<'_>) -> Result<(), EncodeError>;
     /// Use the sort key in place of a separate encoded record.
     ///
-    /// When true, the sorter skips `encode_record` and passes the key to
-    /// `decode_record`. The key must describe the entire record.
+    /// When true, the sorter skips `encode_record` and `finish_borrowed`
+    /// delivers an empty payload. The key must describe the entire record.
     fn record_is_sort_key(&self) -> bool {
         false
-    }
-    /// Owned decoding for `finish`. Codecs that need more than the payload
-    /// can instead use `finish_borrowed` and decode directly in the sink.
-    fn decode_record(&self, _encoded: &[u8]) -> Result<R, String> {
-        Err("this codec requires finish_borrowed".to_owned())
     }
 }
 
@@ -1523,20 +1518,6 @@ where
         self.runs.is_empty() && self.writing.is_none()
     }
 
-    pub fn finish(
-        mut self,
-        mut on_record: impl FnMut(R) -> Result<(), String>,
-    ) -> Result<(), ExternalSortError> {
-        let key_only = self.codec.record_is_sort_key();
-        self.finish_with(|codec, key, _, payload| {
-            let bytes = if key_only { key } else { payload };
-            let record = codec
-                .decode_record(bytes)
-                .map_err(ExternalSortError::Codec)?;
-            on_record(record).map_err(ExternalSortError::Sink)
-        })
-    }
-
     /// Visit the original key, tie key and payload without constructing an
     /// owned record. Slices live only for the call. A key-only codec has an
     /// empty payload. Spilled rows are checked before the sink sees them.
@@ -1544,14 +1525,14 @@ where
         mut self,
         mut on_record: impl FnMut(&[u8], &[u8], &[u8]) -> Result<(), String>,
     ) -> Result<(), ExternalSortError> {
-        self.finish_with(|_, key, tie, payload| {
+        self.finish_with(|key, tie, payload| {
             on_record(key, tie, payload).map_err(ExternalSortError::Sink)
         })
     }
 
     fn finish_with(
         &mut self,
-        mut consume: impl FnMut(&C, &[u8], &[u8], &[u8]) -> Result<(), ExternalSortError>,
+        mut emit: impl FnMut(&[u8], &[u8], &[u8]) -> Result<(), ExternalSortError>,
     ) -> Result<(), ExternalSortError> {
         self.collect_run()?;
         // A run that could not be written took its rows with it. Its error
@@ -1564,7 +1545,7 @@ where
             let data = &self.buffer.data;
             for row in &self.buffer.records {
                 crate::runtime::cancel::check().map_err(|_| ExternalSortError::Cancelled)?;
-                consume(&self.codec, row.key(data), row.tie(data), row.payload(data))?;
+                emit(row.key(data), row.tie(data), row.payload(data))?;
             }
             return self.close();
         }
@@ -1578,8 +1559,6 @@ where
             self.write_buffer(false, 0)?;
         }
         let mut runs = std::mem::take(&mut self.runs);
-        let mut emit =
-            |key: &[u8], tie: &[u8], payload: &[u8]| consume(&self.codec, key, tie, payload);
         let count = loop {
             if runs.len() == 1 && self.buffer.records.is_empty() {
                 let run = runs.single(&self.workspace)?;

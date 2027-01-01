@@ -1792,7 +1792,7 @@ fn run_winner_case(
     mode: &str,
     options: &[&str],
     gap: u64,
-) -> citlali::fragment_record::artifact::AdmittedFragmentRecord {
+) -> citlali::fragment_record::FragmentRecord {
     use citlali::fragment_record::artifact::ArtifactReader;
     use citlali::runtime::memory::Capacity;
     use noodles_sam::alignment::record::cigar::op::Kind;

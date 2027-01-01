@@ -37,23 +37,20 @@ impl SortRecordCodec<TestRecord> for TestCodec {
         output.extend(&len.to_le_bytes())?;
         output.extend(&record.payload)
     }
+}
 
-    fn decode_record(&self, encoded: &[u8]) -> Result<TestRecord, String> {
-        if encoded.len() < 12 {
-            return Err("short record".to_owned());
-        }
-        let key = u32::from_le_bytes(encoded[0..4].try_into().unwrap());
-        let tie = u32::from_le_bytes(encoded[4..8].try_into().unwrap());
-        let len = u32::from_le_bytes(encoded[8..12].try_into().unwrap()) as usize;
-        if encoded.len() != 12 + len {
-            return Err("payload length mismatch".to_owned());
-        }
-        Ok(TestRecord {
-            key,
-            tie,
-            payload: encoded[12..].to_vec(),
-        })
-    }
+fn decode_test_record(key: &[u8], tie: &[u8], encoded: &[u8]) -> TestRecord {
+    assert!(encoded.len() >= 12);
+    let row = TestRecord {
+        key: u32::from_le_bytes(encoded[..4].try_into().unwrap()),
+        tie: u32::from_le_bytes(encoded[4..8].try_into().unwrap()),
+        payload: encoded[12..].to_vec(),
+    };
+    let len = u32::from_le_bytes(encoded[8..12].try_into().unwrap());
+    assert_eq!(row.payload.len(), len as usize);
+    assert_eq!(key, row.key.to_be_bytes());
+    assert_eq!(tie, row.tie.to_be_bytes());
+    row
 }
 
 fn record(key: u32, tie: u32) -> TestRecord {
@@ -85,8 +82,8 @@ fn run_sort(
     }
     let mut output = Vec::new();
     sorter
-        .finish(|item| {
-            output.push(item);
+        .finish_borrowed(|key, tie, payload| {
+            output.push(decode_test_record(key, tie, payload));
             Ok(())
         })
         .unwrap();
@@ -325,8 +322,8 @@ fn serial_spills_merge_the_sorted_tail_without_writing_it() {
         assert_eq!(sorter.buffer.records.len(), 6000);
         let mut output = Vec::new();
         sorter
-            .finish(|row| {
-                output.push(row);
+            .finish_borrowed(|key, tie, payload| {
+                output.push(decode_test_record(key, tie, payload));
                 Ok(())
             })
             .unwrap();
@@ -361,8 +358,8 @@ fn compressed_merge_reduces_width_and_cleans_up_on_cancel() {
         }
         assert!(!sorter.runs.fits_sink(64, budget.limit_bytes()));
         let mut count = 0;
-        let result = sorter.finish_with(|_, _, _, bytes| {
-            let row = TestCodec.decode_record(bytes).unwrap();
+        let result = sorter.finish_with(|key, tie, bytes| {
+            let row = decode_test_record(key, tie, bytes);
             assert_eq!(row.key, count);
             count += 1;
             if cancel && count == 3 {
@@ -372,6 +369,7 @@ fn compressed_merge_reduces_width_and_cleans_up_on_cancel() {
         });
         if cancel {
             assert!(matches!(result, Err(ExternalSortError::Cancelled)));
+            assert_eq!(count, 3);
         } else {
             result.unwrap();
             assert_eq!(count, 64);
@@ -443,13 +441,14 @@ fn borrowed_parts_are_identical_across_spill_boundaries() {
         output
     };
     let arena = sort(usize::MAX);
+    assert_eq!(arena.len(), records.len());
     assert_eq!(arena, sort(records.len()));
     assert_eq!(arena, sort(3));
     records.sort_by_key(|r| (r.key, r.tie));
     for ((key, tie, payload), expected) in arena.into_iter().zip(records) {
         assert_eq!(key, expected.key.to_be_bytes());
         assert_eq!(tie, expected.tie.to_be_bytes());
-        assert_eq!(TestCodec.decode_record(&payload).unwrap(), expected);
+        assert_eq!(decode_test_record(&key, &tie, &payload), expected);
     }
 }
 
@@ -547,13 +546,6 @@ fn sorts_record_keys_without_storing_a_payload() {
         fn record_is_sort_key(&self) -> bool {
             true
         }
-
-        fn decode_record(&self, bytes: &[u8]) -> Result<u32, String> {
-            bytes
-                .try_into()
-                .map(u32::from_be_bytes)
-                .map_err(|_| "invalid key".to_owned())
-        }
     }
 
     let root = tempfile::tempdir().unwrap();
@@ -591,8 +583,9 @@ fn sorts_record_keys_without_storing_a_payload() {
         }
         let mut keys = Vec::new();
         sorter
-            .finish(|key| {
-                keys.push(key);
+            .finish_borrowed(|key, tie, payload| {
+                assert!(tie.is_empty() && payload.is_empty());
+                keys.push(u32::from_be_bytes(key.try_into().unwrap()));
                 Ok(())
             })
             .unwrap();
@@ -670,8 +663,8 @@ fn merges_of_any_width_give_the_same_order_within_the_budget() {
         assert!(!sorter.runs.fits_sink(100, 4096));
         let mut output = Vec::new();
         sorter
-            .finish(|record| {
-                output.push(record);
+            .finish_borrowed(|key, tie, payload| {
+                output.push(decode_test_record(key, tie, payload));
                 Ok(())
             })
             .unwrap();
@@ -838,36 +831,25 @@ fn single_raw_run_drains_with_only_row_bytes_left() {
     };
     let budget = Capacity::new(32_768).unwrap();
     let tracker = SpillDiskTracker::new();
-    for borrowed in [false, true] {
-        let mut sorter = ExternalSorter::new(TestCodec, &config, &budget, &tracker).unwrap();
-        sorter.push(record(1, 2)).unwrap();
-        sorter.spill().unwrap();
-        assert_eq!(sorter.runs.len(), 1);
-        let run = &sorter.runs.inspect(&sorter.workspace)[0];
-        assert_eq!(run.max_compressed, 0);
-        let remaining = run.max_body_bytes;
-        assert!(remaining < size_of::<HeapNode>() + size_of::<SpillReader>());
-        sorter.capacity = Capacity::new(remaining).unwrap();
-        let mut seen = Vec::new();
-        if borrowed {
-            sorter
-                .finish_borrowed(|_, _, payload| {
-                    seen.push(TestCodec.decode_record(payload)?);
-                    Ok(())
-                })
-                .unwrap();
-        } else {
-            sorter
-                .finish(|row| {
-                    seen.push(row);
-                    Ok(())
-                })
-                .unwrap();
-        }
-        assert_eq!(seen, [record(1, 2)]);
+    let mut sorter = ExternalSorter::new(TestCodec, &config, &budget, &tracker).unwrap();
+    sorter.push(record(1, 2)).unwrap();
+    sorter.spill().unwrap();
+    assert_eq!(sorter.runs.len(), 1);
+    let run = &sorter.runs.inspect(&sorter.workspace)[0];
+    assert_eq!(run.max_compressed, 0);
+    let remaining = run.max_body_bytes;
+    assert!(remaining < size_of::<HeapNode>() + size_of::<SpillReader>());
+    sorter.capacity = Capacity::new(remaining).unwrap();
+    let mut seen = Vec::new();
+    sorter
+        .finish_borrowed(|key, tie, payload| {
+            seen.push(decode_test_record(key, tie, payload));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(seen, [record(1, 2)]);
 
-        assert_eq!(tracker.live_bytes(), 0);
-    }
+    assert_eq!(tracker.live_bytes(), 0);
 }
 
 #[test]
@@ -892,7 +874,7 @@ fn single_raw_run_rejects_insufficient_space_before_delivery() {
 }
 
 #[test]
-fn near_limit_raw_drain_checks_crc_before_owned_or_borrowed_delivery() {
+fn near_limit_raw_drain_checks_crc_before_delivery() {
     let root = tempfile::tempdir().unwrap();
     let config = ExternalSortConfig {
         temp_root: root.path().to_owned(),
@@ -906,71 +888,50 @@ fn near_limit_raw_drain_checks_crc_before_owned_or_borrowed_delivery() {
         tie: 2,
         payload: vec![7; 32_512],
     };
-    for borrowed in [false, true] {
-        for damage in [false, true] {
-            let mut sorter = ExternalSorter::new(TestCodec, &config, &budget, &tracker).unwrap();
-            sorter.push(expected.clone()).unwrap();
-            let run = &sorter.runs.inspect(&sorter.workspace)[0];
-            assert_eq!((run.max_block, run.max_compressed), (512, 0));
-            assert!(run.max_block + run.max_payload_bytes > budget.limit_bytes());
-            if damage {
-                let mut data = fs::read(&run.path).unwrap();
-                *data.last_mut().unwrap() ^= 1;
-                fs::write(&run.path, data).unwrap();
-            }
-            let mut seen = Vec::new();
-            let result = if borrowed {
-                sorter.finish_borrowed(|key, tie, payload| {
-                    assert_eq!(key, expected.key.to_be_bytes());
-                    assert_eq!(tie, expected.tie.to_be_bytes());
-                    seen.push(TestCodec.decode_record(payload)?);
-                    Ok(())
-                })
-            } else {
-                sorter.finish(|record| {
-                    seen.push(record);
-                    Ok(())
-                })
-            };
-            if damage {
-                assert!(
-                    matches!(result, Err(ExternalSortError::CorruptSpill { detail, .. }) if detail.contains("checksum"))
-                );
-                assert!(seen.is_empty());
-            } else {
-                result.unwrap();
-                assert_eq!(seen, std::slice::from_ref(&expected));
-            }
-            assert_eq!(tracker.live_bytes(), 0);
+    for damage in [false, true] {
+        let mut sorter = ExternalSorter::new(TestCodec, &config, &budget, &tracker).unwrap();
+        sorter.push(expected.clone()).unwrap();
+        let run = &sorter.runs.inspect(&sorter.workspace)[0];
+        assert_eq!((run.max_block, run.max_compressed), (512, 0));
+        assert!(run.max_block + run.max_payload_bytes > budget.limit_bytes());
+        if damage {
+            let mut data = fs::read(&run.path).unwrap();
+            *data.last_mut().unwrap() ^= 1;
+            fs::write(&run.path, data).unwrap();
         }
+        let mut seen = Vec::new();
+        let result = sorter.finish_borrowed(|key, tie, payload| {
+            seen.push(decode_test_record(key, tie, payload));
+            Ok(())
+        });
+        if damage {
+            assert!(
+                matches!(result, Err(ExternalSortError::CorruptSpill { detail, .. }) if detail.contains("checksum"))
+            );
+            assert!(seen.is_empty());
+        } else {
+            result.unwrap();
+            assert_eq!(seen, std::slice::from_ref(&expected));
+        }
+        assert_eq!(tracker.live_bytes(), 0);
+    }
+}
+
+struct Bytes;
+impl SortRecordCodec<Vec<u8>> for Bytes {
+    fn encode_sort_key(&self, key: &Vec<u8>, out: &mut SortEncoder<'_>) -> Result<(), EncodeError> {
+        out.extend(key)
+    }
+    fn encode_record(&self, _: &Vec<u8>, _: &mut SortEncoder<'_>) -> Result<(), EncodeError> {
+        unreachable!()
+    }
+    fn record_is_sort_key(&self) -> bool {
+        true
     }
 }
 
 #[test]
 fn near_limit_raw_key_drain_checks_crc_before_delivery() {
-    struct KeyCodec;
-    impl SortRecordCodec<Vec<u8>> for KeyCodec {
-        fn encode_sort_key(
-            &self,
-            key: &Vec<u8>,
-            out: &mut SortEncoder<'_>,
-        ) -> Result<(), EncodeError> {
-            out.extend(key)
-        }
-
-        fn encode_record(&self, _: &Vec<u8>, _: &mut SortEncoder<'_>) -> Result<(), EncodeError> {
-            unreachable!()
-        }
-
-        fn record_is_sort_key(&self) -> bool {
-            true
-        }
-
-        fn decode_record(&self, bytes: &[u8]) -> Result<Vec<u8>, String> {
-            Ok(bytes.to_vec())
-        }
-    }
-
     let root = tempfile::tempdir().unwrap();
     let config = ExternalSortConfig {
         temp_root: root.path().to_owned(),
@@ -981,7 +942,7 @@ fn near_limit_raw_key_drain_checks_crc_before_delivery() {
     let tracker = SpillDiskTracker::new();
     let key = vec![7; 32_512];
     for damage in [false, true] {
-        let mut sorter = ExternalSorter::new(KeyCodec, &config, &budget, &tracker).unwrap();
+        let mut sorter = ExternalSorter::new(Bytes, &config, &budget, &tracker).unwrap();
         sorter.push(key.clone()).unwrap();
         let run = &sorter.runs.inspect(&sorter.workspace)[0];
         assert_eq!((run.max_block, run.max_compressed), (512, 0));
@@ -992,8 +953,9 @@ fn near_limit_raw_key_drain_checks_crc_before_delivery() {
             fs::write(&run.path, data).unwrap();
         }
         let mut seen = Vec::new();
-        let result = sorter.finish(|row| {
-            seen.push(row);
+        let result = sorter.finish_borrowed(|bytes, tie, payload| {
+            assert!(tie.is_empty() && payload.is_empty());
+            seen.push(bytes.to_vec());
             Ok(())
         });
         if damage {
@@ -1100,8 +1062,8 @@ fn borrowed_merge_feeds_an_independently_bounded_downstream_sorter() {
         .unwrap();
     let mut keys = Vec::new();
     downstream
-        .finish(|row| {
-            keys.push(row.key);
+        .finish_borrowed(|key, tie, payload| {
+            keys.push(decode_test_record(key, tie, payload).key);
             Ok(())
         })
         .unwrap();
@@ -1139,7 +1101,7 @@ fn descriptor_limited_merge_spills_tail_before_merging_compressed_runs() {
     assert!(sorter.runs.fits_sink(6, budget.limit_bytes()));
     let mut count = 0;
     sorter
-        .finish_with(|_, _, _, _| {
+        .finish_with(|_, _, _| {
             count += 1;
             Ok(())
         })
@@ -1232,7 +1194,8 @@ fn compression_is_selected_from_the_fixed_capacity() {
             .all(|r| (r.max_compressed > 0) == compressed));
         let mut count = 0;
         sorter
-            .finish(|row| {
+            .finish_borrowed(|key, tie, payload| {
+                let row = decode_test_record(key, tie, payload);
                 assert_eq!(row.key, count / 5000);
                 count += 1;
                 Ok(())
@@ -1266,8 +1229,8 @@ fn explicit_spill_and_in_memory_finish_agree() {
         assert_eq!(tracker.live_bytes() > 0, expect_spill);
         let mut records = Vec::new();
         sorter
-            .finish(|record| {
-                records.push(record);
+            .finish_borrowed(|key, tie, payload| {
+                records.push(decode_test_record(key, tie, payload));
                 Ok(())
             })
             .unwrap();
@@ -1301,8 +1264,8 @@ fn over_budget_record_does_not_commit_partial_bytes() {
     sorter.push(record(0, 1)).unwrap();
     let mut output = Vec::new();
     sorter
-        .finish(|record| {
-            output.push(record);
+        .finish_borrowed(|key, tie, payload| {
+            output.push(decode_test_record(key, tie, payload));
             Ok(())
         })
         .unwrap();
@@ -1381,7 +1344,7 @@ fn truncation_boundary_drop_trailing_bytes_and_bit_flip_are_detected() {
     // Bit-flipped payload in a single-run spill must fail before invoking the sink
     fs::write(&meta.path, flipped).unwrap();
     let mut sink_calls = 0_usize;
-    let result = sorter.finish(|_record| {
+    let result = sorter.finish_borrowed(|_, _, _| {
         sink_calls += 1;
         Ok(())
     });
@@ -1409,7 +1372,8 @@ fn failed_sink_cleans_temp_state_and_disk_usage() {
         sorter.push(record(value, 0)).unwrap();
     }
     let mut count = 0;
-    let result = sorter.finish(|_item| {
+    let result = sorter.finish_borrowed(|key, tie, payload| {
+        assert_eq!(decode_test_record(key, tie, payload), record(count, 0));
         count += 1;
         if count == 7 {
             Err("intentional sink failure".to_owned())
@@ -1418,6 +1382,7 @@ fn failed_sink_cleans_temp_state_and_disk_usage() {
         }
     });
     assert!(matches!(result, Err(ExternalSortError::Sink(_))));
+    assert_eq!(count, 7);
     assert_eq!(tracker.live_bytes(), 0);
 
     assert!(fs::read_dir(root.path()).unwrap().next().is_none());
@@ -1458,7 +1423,7 @@ fn generation_list_detects_torn_extended_and_damaged_entries() {
         }
         fs::write(list, bytes).unwrap();
         assert!(matches!(
-            sorter.finish(|_| panic!("corrupt generation delivered")),
+            sorter.finish_borrowed(|_, _, _| panic!("corrupt generation delivered")),
             Err(ExternalSortError::CorruptSpill { .. })
         ));
         assert_eq!(tracker.live_bytes(), 0);
@@ -1489,7 +1454,8 @@ fn concentrated_keys_keep_source_order_across_bounded_generations() {
     assert_eq!(sorter.runs.len(), 257);
     let mut index = 0u32;
     sorter
-        .finish(|row| {
+        .finish_borrowed(|key, tie, payload| {
+            let row = decode_test_record(key, tie, payload);
             assert_eq!(row.payload, index.to_be_bytes());
             index += 1;
             Ok(())
@@ -1501,22 +1467,6 @@ fn concentrated_keys_keep_source_order_across_bounded_generations() {
 
 #[test]
 fn two_unmergeable_heads_fail_without_delivery_or_another_generation() {
-    struct LongKey;
-    impl SortRecordCodec<Vec<u8>> for LongKey {
-        fn encode_sort_key(
-            &self,
-            key: &Vec<u8>,
-            out: &mut SortEncoder<'_>,
-        ) -> Result<(), EncodeError> {
-            out.extend(key)
-        }
-        fn encode_record(&self, _: &Vec<u8>, _: &mut SortEncoder<'_>) -> Result<(), EncodeError> {
-            unreachable!()
-        }
-        fn record_is_sort_key(&self) -> bool {
-            true
-        }
-    }
     let root = tempfile::tempdir().unwrap();
     let tracker = SpillDiskTracker::new();
     let config = ExternalSortConfig {
@@ -1525,7 +1475,7 @@ fn two_unmergeable_heads_fail_without_delivery_or_another_generation() {
         merge_fan_in: 2,
     };
     let mut sorter =
-        ExternalSorter::new(LongKey, &config, &Capacity::new(4096).unwrap(), &tracker).unwrap();
+        ExternalSorter::new(Bytes, &config, &Capacity::new(4096).unwrap(), &tracker).unwrap();
     for byte in [0, 1] {
         sorter.push(vec![byte; 3000]).unwrap();
     }
@@ -1620,8 +1570,8 @@ fn dedicated_run_charges_the_writer_only_during_spill() {
     assert!(tracker.high_water_bytes() > 0);
     let mut keys = Vec::new();
     sorter
-        .finish(|r| {
-            keys.push(r.key);
+        .finish_borrowed(|key, tie, payload| {
+            keys.push(decode_test_record(key, tie, payload).key);
             Ok(())
         })
         .unwrap();
@@ -1643,25 +1593,6 @@ fn growth_counts_only_simultaneous_allocations() {
 
 #[test]
 fn prefixes_order_keys_of_any_length_by_their_bytes() {
-    struct Bytes;
-    impl SortRecordCodec<Vec<u8>> for Bytes {
-        fn encode_sort_key(
-            &self,
-            key: &Vec<u8>,
-            out: &mut SortEncoder<'_>,
-        ) -> Result<(), EncodeError> {
-            out.extend(key)
-        }
-        fn encode_record(&self, _: &Vec<u8>, _: &mut SortEncoder<'_>) -> Result<(), EncodeError> {
-            unreachable!()
-        }
-        fn record_is_sort_key(&self) -> bool {
-            true
-        }
-        fn decode_record(&self, key: &[u8]) -> Result<Vec<u8>, String> {
-            Ok(key.to_vec())
-        }
-    }
     // Zeros look like the padding, and differences fall on both sides of it.
     let mut keys = Vec::new();
     for shared in [0, 7, 14, 15, 16, 17, 30] {
@@ -1682,8 +1613,9 @@ fn prefixes_order_keys_of_any_length_by_their_bytes() {
     }
     let mut sorted = Vec::new();
     sorter
-        .finish(|key| {
-            sorted.push(key);
+        .finish_borrowed(|key, tie, payload| {
+            assert!(tie.is_empty() && payload.is_empty());
+            sorted.push(key.to_vec());
             Ok(())
         })
         .unwrap();
@@ -1732,8 +1664,8 @@ fn background_runs_keep_the_order_and_share_the_capacity() {
             boundaries.push(starts);
             let mut output = Vec::new();
             sorter
-                .finish(|r| {
-                    output.push(r);
+                .finish_borrowed(|key, tie, payload| {
+                    output.push(decode_test_record(key, tie, payload));
                     Ok(())
                 })
                 .unwrap();
@@ -1802,7 +1734,9 @@ fn a_failed_run_never_delivers_partial_results() {
                 if continued {
                     sorter.push(record(5, 0)).unwrap();
                 }
-                let error = sorter.finish(|_| panic!("partial output")).unwrap_err();
+                let error = sorter
+                    .finish_borrowed(|_, _, _| panic!("partial output"))
+                    .unwrap_err();
                 assert!(error.to_string().contains("record count"), "{error}");
                 assert_eq!(tracker.live_bytes(), 0);
                 assert!(root.path().read_dir().unwrap().next().is_none());
@@ -1819,7 +1753,9 @@ fn finish_reports_a_late_write_error() {
     fs::write(sorter.workspace.run_path(0, 0), b"").unwrap();
     sorter.push(record(1, 0)).unwrap();
     sorter.push(record(2, 0)).unwrap();
-    let error = sorter.finish(|_| panic!("partial output")).unwrap_err();
+    let error = sorter
+        .finish_borrowed(|_, _, _| panic!("partial output"))
+        .unwrap_err();
     assert!(error.to_string().contains("create spill"), "{error}");
 }
 
@@ -1836,8 +1772,8 @@ fn a_row_larger_than_a_run_waits_for_the_writer() {
     sorter.push(large).unwrap();
     let mut keys = Vec::new();
     sorter
-        .finish(|row| {
-            keys.push(row.key);
+        .finish_borrowed(|key, tie, payload| {
+            keys.push(decode_test_record(key, tie, payload).key);
             Ok(())
         })
         .unwrap();
@@ -1854,5 +1790,5 @@ fn finish_propagates_a_writer_panic() {
         run: thread::spawn(|| panic!("writer panic")),
         bytes: 0,
     });
-    let _ = sorter.finish(|_| Ok(()));
+    let _ = sorter.finish_borrowed(|_, _, _| Ok(()));
 }

@@ -220,7 +220,7 @@ fn inferred_overlap_round_trips_and_projects_in_both_directions() {
     let mut reader = ArtifactReader::open(&path, context.reference, &memory).unwrap();
     for record in expected {
         let decoded = reader.next_record().unwrap().unwrap();
-        assert_eq!(*decoded, record);
+        assert_eq!(decoded, record);
         let projected = consumer.projector().project(&decoded).unwrap();
         assert_eq!(projected.len(), 2);
         assert_eq!(projected, consumer.projector().project(&record).unwrap());
@@ -971,24 +971,25 @@ fn a_shorter_alignment_on_the_same_diagonal_still_disputes_the_last_cycle() {
 }
 
 #[test]
-fn optional_seed_join_counts_leave_sparse_placements_unchanged() {
+fn sparse_separated_ends_keep_the_full_fragment_without_candidate_pruning() {
     let template = random(160);
     let fixture = Fixture::new(&template);
     let ctx = fixture.context(AnalysisMode::Dna);
     let batch = adapter_pair(&template[..75], &rc(&template[85..]));
     let raw = batch.fragment(0).unwrap();
     let mut pipeline = Pipeline::default();
-    let mut jobs = [false, true].map(|_| Job::new(raw, ctx.interpreter.interpret(raw)));
-    pipeline.search(&mut jobs, ctx).unwrap();
-    let [untracked, tracked] = jobs;
-    let mut off = Events::default();
-    let mut on = Events::new(true);
-    let a = pipeline.finish(untracked, ctx, 10, &mut off).unwrap();
-    let b = pipeline.finish(tracked, ctx, 10, &mut on).unwrap();
-    assert!(!a.as_record().search_limited);
-    assert_eq!(off.joined, None);
-    assert_eq!(on.joined, Some(true));
-    assert_eq!(a.as_record(), b.as_record());
+    let mut job = Job::new(raw, ctx.interpreter.interpret(raw));
+    pipeline
+        .search(std::slice::from_mut(&mut job), ctx)
+        .unwrap();
+    let capture = pipeline
+        .finish(job, ctx, 10, &mut Events::default())
+        .unwrap();
+    let record = capture.as_record();
+    assert!(!record.search_limited);
+    assert_eq!(record.sources.len(), 1);
+    assert_eq!(record.sources[0].reference_range(), 0..160);
+    assert_eq!(capture.evidence().fragment.unwrap().aligned_atoms, 150);
 }
 
 #[test]
@@ -1032,12 +1033,10 @@ fn separated_repeat_lists_have_a_unique_joint_placement_in_both_orders() {
                 pipeline
                     .search(std::slice::from_mut(&mut job), ctx)
                     .unwrap();
-                let mut events = Events::new(true);
+                let mut events = Events::default();
                 let placement = pipeline.finish(job, ctx, 10, &mut events).unwrap();
                 let record = placement.as_record();
-                assert!(
-                    events.long_postings && events.joined == Some(true) && record.search_limited
-                );
+                assert!(events.long_postings && record.search_limited);
                 assert_eq!(record.sources.len(), 1);
                 let src = &record.sources[0];
                 assert_eq!(f.reference.contigs()[src.contig_id as usize].name, "truth");

@@ -492,20 +492,6 @@ struct BlockRecords {
     ordinal: u64,
 }
 
-pub struct AdmittedFragmentRecord {
-    record: FragmentRecord,
-}
-impl std::ops::Deref for AdmittedFragmentRecord {
-    type Target = FragmentRecord;
-    fn deref(&self) -> &Self::Target {
-        &self.record
-    }
-}
-impl std::fmt::Debug for AdmittedFragmentRecord {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(&self.record, f)
-    }
-}
 impl ArtifactReader {
     pub fn open(path: &Path, reference: &CanonicalReference, memory: &Capacity) -> Result<Self> {
         memory
@@ -569,7 +555,7 @@ impl ArtifactReader {
     }
     /// The reader partition includes one restored record. Callers retaining
     /// earlier records must provide separate space for those records.
-    pub fn next_record(&mut self) -> Result<Option<AdmittedFragmentRecord>> {
+    pub fn next_record(&mut self) -> Result<Option<FragmentRecord>> {
         if self.summary.is_some() {
             return Ok(None);
         }
@@ -757,7 +743,7 @@ impl BlockRecords {
         metadata: &ArtifactMetadata,
         memory: &Capacity,
         retained: usize,
-    ) -> Result<Option<AdmittedFragmentRecord>> {
+    ) -> Result<Option<FragmentRecord>> {
         if self.remaining == 0 {
             return Ok(None);
         }
@@ -769,7 +755,7 @@ impl BlockRecords {
         if self.remaining == 0 && !self.columns.is_empty() {
             return Err(err("artifact block has trailing bytes"));
         }
-        Ok(Some(AdmittedFragmentRecord { record }))
+        Ok(Some(record))
     }
 }
 
@@ -1031,7 +1017,7 @@ mod tests {
             let mut reader = ArtifactReader::open(&self.path(name), &self.reference, memory)?;
             let mut records = Vec::new();
             while let Some(record) = reader.next_record()? {
-                records.push(record.record);
+                records.push(record);
             }
             Ok(records)
         }
@@ -1074,7 +1060,7 @@ mod tests {
         let mut records = Vec::new();
         while let Some(record) = decoded.next(metadata, memory, 0)? {
             assert!(block.payload.len() + record.owned_heap_bytes() <= memory.limit_bytes());
-            records.push(record.record);
+            records.push(record);
         }
         Ok(records)
     }
@@ -1337,7 +1323,7 @@ mod tests {
         let retained = reader.metadata_bytes;
         let record = reader.next_record().unwrap().unwrap();
         drop(reader);
-        assert_eq!(*record, expected);
+        assert_eq!(record, expected);
         assert!(record.owned_heap_bytes() > 2 * 64 * 1024);
         let header_budget = Capacity::new(IO_BUFFER_BYTES).unwrap();
         assert!(matches!(
@@ -1387,13 +1373,13 @@ mod tests {
                     .next(&metadata, &Capacity::new(limit).unwrap(), 0)
             };
             let restored = restore(memory.limit_bytes()).unwrap().unwrap();
-            assert_eq!(*restored, record);
+            assert_eq!(restored, record);
             let required = block.payload.len() + restored.owned_heap_bytes();
             assert!(matches!(
                 restore(required - 1),
                 Err(ArtifactError::Resource(_))
             ));
-            assert_eq!(*restore(required).unwrap().unwrap(), record);
+            assert_eq!(restore(required).unwrap().unwrap(), record);
         }
     }
 
@@ -1422,7 +1408,7 @@ mod tests {
         assert!(required > 410 << 10);
         assert_eq!(reader.memory.limit_bytes(), required);
         for record in records {
-            assert_eq!(*reader.next_record().unwrap().unwrap(), record);
+            assert_eq!(reader.next_record().unwrap().unwrap(), record);
         }
         assert!(reader.next_record().unwrap().is_none());
         assert_eq!(reader.finish().unwrap().fragments, 16);
@@ -1452,7 +1438,7 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         let mut reader = open();
         reader.plan_blocks(1).unwrap();
-        assert_eq!(*reader.next_record().unwrap().unwrap(), unmapped(0));
+        assert_eq!(reader.next_record().unwrap().unwrap(), unmapped(0));
         assert_eq!(
             reader.next_record().unwrap_err().to_string(),
             "artifact block header checksum mismatch"
@@ -1475,7 +1461,7 @@ mod tests {
         drop(source);
         reader.input = BufReader::with_capacity(IO_BUFFER_BYTES, File::from(OwnedFd::from(sink)));
         assert_eq!(reader.plan_blocks(4096).unwrap(), 1 << 19);
-        assert_eq!(*reader.next_record().unwrap().unwrap(), unmapped(0));
+        assert_eq!(reader.next_record().unwrap().unwrap(), unmapped(0));
         assert!(reader.next_record().unwrap().is_none());
         assert_eq!(reader.finish().unwrap().fragments, 1);
     }

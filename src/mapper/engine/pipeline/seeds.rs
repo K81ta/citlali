@@ -866,7 +866,7 @@ impl Job<'_> {
             if repetitive_runs && ctx.mode != AnalysisMode::Dna {
                 _probes += self.whole_span(ctx, group, absent, &mut votes)?;
             }
-            self.select(ctx, gap, events, votes);
+            self.select(ctx, gap, votes);
         }
         self.limited |= nominated < occurrences;
         #[cfg(feature = "diagnostics")]
@@ -911,13 +911,7 @@ impl Job<'_> {
         Ok(())
     }
 
-    fn select(
-        &mut self,
-        ctx: MapperRunContext<'_>,
-        gap: u64,
-        events: &mut Events,
-        mut votes: Vec<Anchor>,
-    ) {
+    fn select(&mut self, ctx: MapperRunContext<'_>, gap: u64, mut votes: Vec<Anchor>) {
         votes.sort_unstable_by_key(|v| v.key());
         votes.dedup_by(|a, b| {
             if a.key() != b.key() {
@@ -926,27 +920,21 @@ impl Job<'_> {
             b.support = b.support.saturating_add(a.support);
             true
         });
-        let spans = self.separated();
         let limit = capacity();
-        let dense = votes.len() > limit;
-        if dense {
-            self.rank_dense(ctx, &mut votes);
-        }
-        let mut partners = Vec::new();
-        if spans.len() == 2 && (dense || events.joined == Some(false)) {
-            partners.resize(votes.len(), Partner::default());
-            mates(&votes, &mut partners, spans, self.parts.len() - 2, gap);
-            if events.joined == Some(false) {
-                events.joined = Some(partners.iter().any(|p| p.index.is_some()));
-            }
-        }
-        if !dense {
+        if votes.len() <= limit {
             self.anchors.extend(votes);
             return;
         }
         self.limited = true;
         #[cfg(feature = "diagnostics")]
         crate::diagnostics::anchor_budget_reached();
+        self.rank_dense(ctx, &mut votes);
+        let spans = self.separated();
+        let mut partners = Vec::new();
+        if spans.len() == 2 {
+            partners.resize(votes.len(), Partner::default());
+            mates(&votes, &mut partners, spans, self.parts.len() - 2, gap);
+        }
         // Admit both endpoints of a proposal atomically. Affine
         // scheduling will recompute partners from the measured scores.
         self.consider_splits(ctx, gap, &mut partners, |i| (votes[i], votes[i].support));

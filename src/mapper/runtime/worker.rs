@@ -141,7 +141,7 @@ impl MappingWorkers<'_> {
                 if self.cancelled.load(Ordering::Acquire) {
                     return Err(RuntimeError::Cancelled);
                 }
-                let mut flags = Events::new(self.mapper_stats.is_some());
+                let mut flags = Events::default();
                 let record = {
                     #[cfg(feature = "diagnostics")]
                     let _trace = crate::diagnostics::begin_mapping(job.ordinal());

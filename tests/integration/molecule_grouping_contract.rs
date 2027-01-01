@@ -418,7 +418,7 @@ fn chimera_component_confidence_survives_export_and_shared_molecule_reduction() 
         let mut reader = ArtifactReader::open(&artifact, &reference, &memory).unwrap();
         for expected in &records {
             let actual = reader.next_record().unwrap().unwrap();
-            assert_eq!(&*actual, expected);
+            assert_eq!(&actual, expected);
         }
         assert!(reader.next_record().unwrap().is_none());
         drop(reader);

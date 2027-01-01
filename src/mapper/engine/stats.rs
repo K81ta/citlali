@@ -3,8 +3,6 @@ use std::sync::Mutex;
 
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Events {
-    // Only telemetry needs a partner search when every anchor survives.
-    pub joined: Option<bool>,
     pub dp: bool,
     pub corridor: bool,
     pub split: bool,
@@ -13,17 +11,7 @@ pub(crate) struct Events {
     pub search_limited: bool,
 }
 
-impl Events {
-    pub(crate) fn new(collect_stats: bool) -> Self {
-        Self {
-            joined: collect_stats.then_some(false),
-            ..Self::default()
-        }
-    }
-}
-
-const NAMES: [&str; 7] = [
-    "fragment_seed_join",
+const NAMES: [&str; 6] = [
     "dp_invocation",
     "corridor_rescue",
     "split",
@@ -41,7 +29,6 @@ impl Counts {
     pub(crate) fn add(&mut self, events: Events) {
         self.total += 1;
         for (count, flag) in self.counts.iter_mut().zip([
-            events.joined == Some(true),
             events.dp,
             events.corridor,
             events.split,
