@@ -54,6 +54,12 @@ For a full human library, budget for disk space as well as memory. In a run of [
 
 We tested that workload on a larger Linux host with a 13 GiB memory limit for the job, including the file cache, and swap disabled. That leaves about 2 GB for the system on a 16 GB PC. Reference preparation and mapping from raw FASTQ both completed after clearing the relevant files from cache. The static Linux build reached 5.03 GB peak resident memory while preparing the reference with 10 threads and 6.70 GB while processing the raw reads with 16 threads. Total memory charged to the job reached the limit as the cache filled. Use the scheduler's memory accounting as well as peak RSS to decide how many jobs to run together.
 
+### Run several samples on one host
+
+Use a separate invocation and output directory for each sample. Jobs using the same reference can read the same prepared directory. Start with one job and measure its memory and temporary space before running several at once. For overlapping runs, divide the CPUs and set [`--mem` per process](troubleshooting.md#size-a-cluster-job). Automatic detection cannot reserve capacity for a second process that has yet to start.
+
+In one test, two jobs shared a 13 GiB limit. We assigned eight physical cores to each, set `-t 8 --mem 6656MiB` per job and used separate temporary directories. Each processed one million pairs. Both finished together in 33.26 seconds, compared with 35.99 seconds running them one after the other on all 16 cores. This test used small inputs. Full libraries can require substantially more space and time for sorting.
+
 ### Earlier measurements for individual indexes
 
 The following measurements come from the [PR #370 benchmark](https://github.com/K81ta/citlali/pull/370) at commit `ac130e1` on an AMD Ryzen 9 9950X. Each row describes a reference prepared for one mode. Disk includes the prepared reference and index. Peak resident memory (RSS) and disk use decimal GB.
@@ -66,8 +72,6 @@ The following measurements come from the [PR #370 benchmark](https://github.com/
 | GRCm38 DNA | 3.5 GB | 4.5 GB | 8.6 s | 13.4 s | 32.6 s | Unmeasured |
 
 Preparation ran once per thread count. Mapping used 100,000 read pairs per library and a 12 GB memory budget. The human samples were WGBS and ordinary DNA. The mouse methylation runs used PBAT libraries with the same index used for WGBS.
-
-Test a representative sample before scheduling several jobs per node. [Resource settings](troubleshooting.md#size-a-cluster-job) let you limit each job separately.
 
 ## Upgrade a prepared reference
 

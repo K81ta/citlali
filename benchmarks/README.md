@@ -200,6 +200,18 @@ On autosomes, CITLALI 0.6.0 and trimmed minibwa both covered 24,529,895 CpGs. CI
 
 We compared both 0.6.0 runs in this table with the memory-limited run. The three fragment archives matched byte for byte, as did their strand-specific CpG tables. Every BAM alignment record, index counts and indexed retrieval on chromosomes 1, X, Y and M agreed. We excluded command lines from the comparison of program headers.
 
+#### Processing two samples with a shared limit
+
+We processed the one-million-pair WGBS and EM-seq subsets with the static 0.6.0 build under a single 13 GiB limit with swap disabled. Each invocation produced both coverage tables as well as the fragment archive, reports, BAM and BAM index. We checked that no pages of the input reads or prepared reference were resident before each schedule. Between jobs within a schedule we kept the cache.
+
+| Schedule | Physical cores per job | Memory setting per job | Seconds for both samples |
+| --- | ---: | ---: | ---: |
+| Sequential | 16 | Automatic | 35.99 |
+| Sequential | 8 | 6,656 MiB | 57.42 |
+| Concurrent | 8 | 6,656 MiB | 33.26 |
+
+For concurrent processing we assigned disjoint cores. Although each mapping job requested eight threads, we observed up to 11 OS threads per process including helpers. For each sample the BAM records, index queries, fragment archive, coverage tables and reports agreed across schedules. Each schedule ran once. These results do not establish the best level of concurrency for full libraries or larger batches.
+
 ## CITLALI v0.4
 
 [PR #370](https://github.com/K81ta/citlali/pull/370) compared `ac130e1` with main at `7284537` and the PR baseline at `006386c`. The chr22 simulations pooled equal numbers of WGBS, short-insert, PBAT and chimeric pairs. CpG totals include all mapping qualities. Throughput divides correct calls by summed CPU time.
