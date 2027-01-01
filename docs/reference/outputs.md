@@ -22,6 +22,8 @@ The interactive HTML reports embed Apache ECharts and the data they display. Ope
 
 With the same inputs, analysis settings and CITLALI version, changing the thread count, memory budget, or output directory leaves `citlali.json` and `citlali.html` byte-for-byte identical. The CLI prints elapsed time to standard error. The reports omit runtime and memory measurements, output checksums and internal file format versions.
 
+For automated analysis, read the complete summaries in `citlali.json`. The HTML report embeds only the data its charts use. The structure of that embedded data can change between releases.
+
 In `citlali.json`, `execution_summary` names output files relative to the report directory. For `export`, `artifact` gives only the input archive’s filename. The archive stays in its original directory. The reference identity appears in `mapping_summary.reference_identity` and under **Settings** in the HTML report.
 
 ## BAM tags

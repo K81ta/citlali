@@ -8,13 +8,15 @@ A DNA insert can be shorter than one read, long enough for partial overlap, or l
 
 For a short insert, the sequence after the fragment boundary is excluded from the genomic evidence. In an overlap, both observations retain their original base qualities and read positions. When the reads do not meet, the length of the intervening DNA is unknown. Its possible extent constrains where the two ends can lie. The unobserved interval contributes no sequence score, deletion penalty or methylation calls.
 
+After the requested end trims, CITLALI excludes runs of `N` with Phred quality 0 at either boundary of the observed sequence. All candidate placements use those same boundaries. An instrument no-call at the end therefore cannot favor one proposed fragment length over another by changing the clipping penalty. The original cycles remain available for read QC.
+
 Single-end analysis uses the same distinction between observed sequence and physical extent. An adapter can reveal the far end of a short insert even when only one read is available.
 
 ## Place converted DNA
 
 In bisulfite sequencing, an unmethylated cytosine generally appears as T after conversion and amplification. A protected cytosine can remain C. On the complementary strand the corresponding comparison involves G and A. An ordinary DNA comparison would penalize many expected changes and could preferentially retain methylated molecules.
 
-CITLALI uses conversion-neutral comparisons when looking for placements. For the relevant strand, C and T can support the same reference cytosine, or G and A the corresponding reverse-strand observation. The library orientation limits which strand interpretations are possible. Ordinary DNA mapping uses the original alphabet without this allowance.
+CITLALI uses conversion-neutral comparisons when looking for placements. For the relevant strand, C and T can support the same reference cytosine, or G and A the corresponding reverse-strand observation. The library orientation limits which strand interpretations are possible. Ordinary DNA mapping uses the original alphabet without this allowance. A partial IUPAC call in a DNA read can support any of the bases it represents during scoring. For example, `R` supports A or G in both gapped and ungapped alignments. Exact DNA search keys require unambiguous bases.
 
 In non-directional mode the original conversion is unknown. Each candidate uses one conversion in fragment order, including across a change of genomic origin. A change of reference strand can therefore change the comparison on the reference. Choose the known library direction when possible. Switching a C to a T in the input can affect the competing interpretation, even when both bases are equivalent under the true conversion.
 

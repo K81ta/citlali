@@ -73,7 +73,7 @@ Test a representative sample before scheduling several jobs per node. [Resource 
 
 Run `citlali --version` to see the formats your executable reads. The reference version is also in `manifest.json` under the prepared directory.
 
-| Reference | Compatibility with CITLALI 0.5 |
+| Reference | Compatibility with CITLALI 0.6 |
 | --- | --- |
 | Format 5, `meth` with `CTLMETH1` | Use for any supported methylation library. |
 | Format 5, `dna` with `CTLDNA01` | Use for ordinary DNA. |
@@ -83,7 +83,7 @@ Run `citlali --version` to see the formats your executable reads. The reference 
 Prepare a new directory and keep the old one while earlier jobs still depend on it. Omit `-i` to build both indexes.
 
 ```sh
-citlali prepare genome.fa.gz -o refs/genome-v05
+citlali prepare genome.fa.gz -o refs/genome-v06
 ```
 
 Saved mappings have a separate format, currently 9. Keep the producing executable and matching reference if you plan to [re-export older runs](troubleshooting.md#recover-a-run).
