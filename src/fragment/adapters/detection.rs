@@ -1,7 +1,7 @@
 //! Decide once, before any fragment is interpreted. A vote is evidence
 //! for the library preparation only. Each boundary still needs verification.
 use super::{matches, AdapterKit};
-use crate::fragment::physical::{overlap_score, OverlapScratch};
+use crate::fragment::physical::overlap_score;
 use crate::input::{FragmentRecords, ReadRole};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -105,7 +105,6 @@ pub(crate) struct Detector {
     seen: HashSet<u128>,
     primary: Test,
     core: Test,
-    scratch: OverlapScratch,
 }
 
 impl Detector {
@@ -117,7 +116,6 @@ impl Detector {
             seen: HashSet::new(),
             primary: Test::default(),
             core: Test::default(),
-            scratch: OverlapScratch::default(),
         }
     }
 
@@ -144,7 +142,7 @@ impl Detector {
                     }
                 }
             }
-        } else if let Some(kit) = paired_hit(fragment, self.meth, &mut self.scratch)
+        } else if let Some(kit) = paired_hit(fragment, self.meth)
             && self.seen.insert(identity(fragment))
         {
             self.primary.vote(kit, 0, false);
@@ -237,11 +235,7 @@ fn single_hit(read: &[u8], role: ReadRole, length: usize) -> ProbeResult {
     hit
 }
 
-fn paired_hit(
-    fragment: &FragmentRecords<'_>,
-    meth: bool,
-    scratch: &mut OverlapScratch,
-) -> Option<AdapterKit> {
+fn paired_hit(fragment: &FragmentRecords<'_>, meth: bool) -> Option<AdapterKit> {
     let a = fragment.r1;
     let b = fragment.r2.expect("paired input");
     let left = &a.sequence[..a.sequence.len().min(b.sequence.len())];
@@ -259,7 +253,7 @@ fn paired_hit(
                     .iter()
                     .any(|r| right.eq_ignore_ascii_case(&r.sequence[..10]))
                     && (pos == 0
-                        || score(a.sequence, a.quality, b.sequence, b.quality, pos, scratch) > 0)
+                        || score([a.sequence, b.sequence], [a.quality, b.quality], pos) > 0)
             })
         });
         if found && hit.replace(kit).is_some() {
@@ -464,14 +458,31 @@ mod tests {
     }
 
     #[test]
+    fn long_probe_can_start_after_the_first_core_or_in_another_candidate() {
+        let role = ReadRole::R1;
+        let core = &adapter(Nextera, role)[..13];
+        for candidate in Nextera.candidates(role) {
+            let mut detector = Detector::new(Some(role), false);
+            for i in 0..3 {
+                let read = [core, b"NNN", candidate.sequence, &barcode(i)].concat();
+                observe(&mut detector, &read, None);
+            }
+            let result = detector.finish();
+            assert_eq!(result.kit, Some(Nextera));
+            assert_eq!(result.votes.nextera, 3);
+        }
+    }
+
+    #[test]
     fn no_vote_when_two_kits_match_the_same_test() {
         let a = [adapter(Truseq, ReadRole::R1), adapter(Mgi, ReadRole::R1)].concat();
-        for length in [13, 16] {
-            assert!(matches!(
-                single_hit(&a, ReadRole::R1, length),
-                ProbeResult::MultiKit
-            ));
-        }
+        assert!(matches!(
+            [13, 16].map(|len| single_hit(&a, ReadRole::R1, len)),
+            [ProbeResult::MultiKit, ProbeResult::MultiKit]
+        ));
+        let mut single = Detector::new(Some(ReadRole::R1), false);
+        observe(&mut single, &a, None);
+        assert_eq!(single.finish().status, NoHits);
         // Palindromic prefix at the second candidate gives positive geometry.
         let a = b"AGATCGGAAGCTTCCGATCTAAGTCGGAGG";
         let b = b"AGATCGGAAGCTTCCGATCTAAGTCGGATC";

@@ -6,36 +6,6 @@ use std::path::Path;
 
 const BASE_CODE_T: u8 = 0x8;
 
-// Packing emits single bytes, but digest implementations process whole blocks.
-pub(super) struct ByteBatch {
-    bytes: [u8; 1024],
-    used: usize,
-}
-
-impl ByteBatch {
-    pub(super) fn new() -> Self {
-        Self {
-            bytes: [0; 1024],
-            used: 0,
-        }
-    }
-
-    pub(super) fn push(&mut self, byte: u8) -> Option<&[u8]> {
-        self.bytes[self.used] = byte;
-        self.used += 1;
-        if self.used == self.bytes.len() {
-            self.used = 0;
-            Some(&self.bytes)
-        } else {
-            None
-        }
-    }
-
-    pub(super) fn tail(&self) -> &[u8] {
-        &self.bytes[..self.used]
-    }
-}
-
 pub(super) const SEQUENCE_BLOCK: usize = 8192;
 
 pub(super) struct GlobalBaseWriter {
@@ -55,9 +25,6 @@ impl GlobalBaseWriter {
 
     /// Pair across input blocks and contigs. Only the final low nibble is padded.
     pub(super) fn push_codes(&mut self, mut codes: &[u8]) -> Result<()> {
-        if codes.is_empty() {
-            return Ok(());
-        }
         if let Some(high) = self.pending_high.take() {
             self.file.write_all(&[(high << 4) | codes[0]])?;
             codes = &codes[1..];
@@ -103,26 +70,13 @@ pub(crate) const fn base_code(base: u8) -> Option<u8> {
     })
 }
 
-pub(crate) fn decode_base(code: u8) -> Result<u8> {
-    Ok(match code {
-        0x1 => b'A',
-        0x2 => b'C',
-        0x3 => b'M',
-        0x4 => b'G',
-        0x5 => b'R',
-        0x6 => b'S',
-        0x7 => b'V',
-        BASE_CODE_T => b'T',
-        0x9 => b'W',
-        0xa => b'Y',
-        0xb => b'H',
-        0xc => b'K',
-        0xd => b'D',
-        0xe => b'B',
-        0xf => b'N',
-        0 => return Err(reserved_base_code()),
-        _ => unreachable!(),
-    })
+const BASES: &[u8; 16] = b"\0ACMGRSVTWYHKDBN";
+
+pub(super) fn decode_base(code: u8) -> Result<u8> {
+    match BASES[usize::from(code)] {
+        0 => Err(reserved_base_code()),
+        base => Ok(base),
+    }
 }
 
 pub(super) fn reserved_base_code() -> ReferenceError {
@@ -131,11 +85,10 @@ pub(super) fn reserved_base_code() -> ReferenceError {
 
 /// The two bases of every packed byte. The reserved code decodes to zero.
 pub(crate) const BASE_PAIRS: [[u8; 2]; 256] = {
-    let bases = b"\0ACMGRSVTWYHKDBN";
     let mut pairs = [[0; 2]; 256];
     let mut pair = 0;
     while pair < 256 {
-        pairs[pair] = [bases[pair >> 4], bases[pair & 0x0f]];
+        pairs[pair] = [BASES[pair >> 4], BASES[pair & 0x0f]];
         pair += 1;
     }
     pairs
@@ -208,14 +161,12 @@ fn scalar_words(bytes: &[u8]) -> bool {
         .all(|&w| definite(u64::from_ne_bytes(w)))
 }
 
-pub(super) fn validate_base_padding(total_base_count: u64, bases: &[u8]) -> Result<()> {
-    if total_base_count % 2 == 1 {
-        let last = bases
-            .last()
-            .ok_or_else(|| invalid("bases.bin is unexpectedly empty"))?;
-        if last & 0x0f != 0 {
-            return Err(invalid("unused bases.bin low nibble is not zero"));
-        }
+pub(super) fn validate_base_layout(total_base_count: u64, bases: &[u8]) -> Result<()> {
+    if bases.len() as u64 != total_base_count.div_ceil(2) {
+        return Err(invalid("bases.bin size does not match reference length"));
+    }
+    if total_base_count % 2 == 1 && bases[bases.len() - 1] & 0x0f != 0 {
+        return Err(invalid("unused bases.bin low nibble is not zero"));
     }
     Ok(())
 }
@@ -322,8 +273,8 @@ mod tests {
 
     #[test]
     fn unused_packed_bits_are_validated() {
-        assert!(validate_base_padding(3, &[0x12, 0x40]).is_ok());
-        assert!(validate_base_padding(3, &[0x12, 0x41]).is_err());
+        assert!(validate_base_layout(3, &[0x12, 0x40]).is_ok());
+        assert!(validate_base_layout(3, &[0x12, 0x41]).is_err());
     }
 
     #[test]

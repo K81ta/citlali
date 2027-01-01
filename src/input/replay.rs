@@ -107,9 +107,10 @@ impl PrefixReplayReader {
         match mode {
             BatchMode::Serial => {}
             BatchMode::ReadAhead { max_bases }
-                if batch.fragments().all(|fragment| {
-                    fragment.reads().map(|r| r.sequence().len()).sum::<usize>() <= max_bases
-                }) && batch.owned_bytes() <= target => {}
+                if batch.owned_bytes() <= target
+                    && batch.fragments().all(|fragment| {
+                        fragment.reads().map(|r| r.sequence().len()).sum::<usize>() <= max_bases
+                    }) => {}
             _ => return None,
         }
         self.batches.pop_front()
@@ -176,6 +177,51 @@ mod tests {
             assert_eq!(reader.next_ordinal, 0);
             drop(reader);
             assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn replay_defers_the_whole_pair_and_preserves_the_following_fragment() {
+        for replay in [0, 1 << 20] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("pairs.fq");
+            let pairs = concat!(
+                "@a/1\nA\n+\n!\n@a/2\nT\n+\n~\n",
+                "@b/1 1:N:0:A\r\nAC\r\n+\r\n!I\r\n@b/2\t2:N:0:A\nG\n+\nJ\n",
+                "@c/1\nC\n+\nH\n@c/2\nG\n+\nI\n",
+            );
+            fs::write(&path, pairs).unwrap();
+            let mut reader = InputReader::with_limits(
+                vec![FastqInput::Interleaved(path)],
+                4096,
+                4096,
+                replay,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+            reader.sample_prefix(2, root.path(), |_| {}).unwrap();
+            let mode = BatchMode::ReadAhead { max_bases: 2 };
+            let (first, error, deferred) = reader.next_mapping_batch(mode);
+            assert!(error.is_none() && !deferred);
+            assert_eq!(first.len(), 1);
+            assert_eq!(first.fragment(0).unwrap().r1().identity(), b"a");
+            let (empty, error, deferred) = reader.next_mapping_batch(mode);
+            assert!(error.is_none() && deferred && empty.is_empty());
+            let (middle, error, deferred) = reader.next_mapping_batch(BatchMode::OneFragment);
+            assert!(error.is_none() && !deferred);
+            assert_eq!(middle.len(), 1);
+            let pair = middle.fragment(0).unwrap();
+            assert_eq!(pair.ordinal(), 1);
+            assert_eq!(pair.r1().quality(), b"!I");
+            let mate = pair.read(ReadRole::R2).unwrap();
+            assert_eq!(mate.identity(), b"b");
+            assert_eq!(mate.header(), b"@b/2\t2:N:0:A");
+            assert_eq!(mate.quality(), b"J");
+            let last = reader.next_batch().unwrap().unwrap();
+            assert_eq!(last.len(), 1);
+            assert_eq!(last.fragment(0).unwrap().ordinal(), 2);
+            assert_eq!(last.fragment(0).unwrap().r1().identity(), b"c");
+            assert!(reader.next_batch().unwrap().is_none());
         }
     }
 

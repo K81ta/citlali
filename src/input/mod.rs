@@ -255,7 +255,12 @@ impl<'a> FragmentView<'a> {
     }
 
     pub fn read(self, role: ReadRole) -> Option<ReadView<'a>> {
-        self.reads().find(|read| read.role() == role)
+        // try_push appends R1 followed by the optional R2, even for mixed lanes.
+        let descriptor = self.descriptor();
+        (role.index() < descriptor.read_len as usize).then(|| ReadView {
+            batch: self.batch,
+            index: descriptor.read_start as usize + role.index(),
+        })
     }
 
     pub(crate) fn r1(self) -> ReadView<'a> {
@@ -473,13 +478,17 @@ impl InputReader {
             self.replay = None;
         }
         loop {
-            if self.active.is_none() {
-                let Some(input) = self.inputs.next() else {
-                    return Ok(false);
-                };
-                self.active = Some(SourceReader::open(input, self.fragment_limit)?);
-            }
-            if self.active.as_mut().unwrap().read_next_fragment()? {
+            let reader = match &mut self.active {
+                Some(reader) => reader,
+                None => {
+                    let Some(input) = self.inputs.next() else {
+                        return Ok(false);
+                    };
+                    self.active
+                        .insert(SourceReader::open(input, self.fragment_limit)?)
+                }
+            };
+            if reader.read_next_fragment()? {
                 return Ok(true);
             }
             self.active = None;
@@ -508,17 +517,7 @@ impl InputReader {
                 Some(prefix) => prefix.current_records(),
                 None => self.active.as_ref().unwrap().current_records(),
             };
-            let read_ahead = if let BatchMode::ReadAhead { max_bases } = mode {
-                let bases = records.iter().map(|(_, r)| r.sequence.len()).sum::<usize>();
-                if bases > max_bases {
-                    self.pending = true;
-                    return Ok(batch.is_empty());
-                }
-                true
-            } else {
-                false
-            };
-            if !batch.try_push(self.next_ordinal, &records, self.byte_target, !read_ahead)? {
+            if !batch.try_push(self.next_ordinal, &records, self.byte_target, mode)? {
                 // The complete next fragment remains in the parser scratch.
                 self.pending = true;
                 return Ok(batch.is_empty());
@@ -543,12 +542,18 @@ impl InputBatch {
         ordinal: u64,
         records: &FragmentRecords<'_>,
         target: usize,
-        isolated: bool,
+        mode: BatchMode,
     ) -> Result<bool, InputError> {
-        let raw_bytes = records
-            .iter()
-            .map(|(_, r)| r.header.len() + r.sequence.len() + r.quality.len())
-            .sum::<usize>();
+        // Both live and spilled FASTQ have passed the same length checks.
+        // Cached records borrow those bytes unchanged.
+        let bases = records.bases();
+        if let BatchMode::ReadAhead { max_bases } = mode
+            && bases > max_bases
+        {
+            return Ok(false);
+        }
+        let raw_bytes =
+            2 * bases + records.r1.header.len() + records.r2.map_or(0, |r| r.header.len());
         let required = [
             self.raw.len().saturating_add(raw_bytes),
             self.reads.len() + 1 + usize::from(records.r2.is_some()),
@@ -558,7 +563,10 @@ impl InputBatch {
             raw.saturating_add(reads.saturating_mul(size_of::<ReadDescriptor>()))
                 .saturating_add(fragments.saturating_mul(size_of::<FragmentDescriptor>()))
         };
-        if bytes(required) > target && (!self.is_empty() || !isolated) {
+        let required_bytes = bytes(required);
+        if required_bytes > target
+            && (!self.is_empty() || matches!(mode, BatchMode::ReadAhead { .. }))
+        {
             return Ok(false);
         }
         let mut current = [
@@ -566,10 +574,10 @@ impl InputBatch {
             self.reads.capacity(),
             self.fragments.capacity(),
         ];
-        if bytes(required) > target || (0..3).any(|i| required[i] > current[i]) {
+        if required_bytes > target || (0..3).any(|i| required[i] > current[i]) {
             // A large fragment uses a fresh arena, with no growth slack.
-            let limit = if bytes(required) > target {
-                bytes(required)
+            let limit = if required_bytes > target {
+                required_bytes
             } else {
                 target.saturating_mul(2)
             }
@@ -844,6 +852,32 @@ mod tests {
             }
             let mut reader = InputReader::new(vec![FastqInput::paired(r1, r2)], 4096).unwrap();
             assert!(reader.next_batch().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn role_lookup_stays_inside_each_fragment_across_mixed_lanes() {
+        let dir = tempfile::tempdir().unwrap();
+        let single = dir.path().join("single.fq");
+        let pair = dir.path().join("pair.fq");
+        write_plain(&single, b"@a\n\n+\n\n");
+        write_plain(&pair, b"@b 1:N:0:X\nA\n+\n!\n@b/2\nT\n+\n~\n");
+        let mut reader = InputReader::new(
+            vec![FastqInput::single(single), FastqInput::Interleaved(pair)],
+            4096,
+        )
+        .unwrap();
+        let batch = reader.next_batch().unwrap().unwrap();
+        assert_eq!(batch.len(), 2);
+        let single = batch.fragment(0).unwrap();
+        assert!(single.read(ReadRole::R2).is_none());
+        assert_eq!(single.read(ReadRole::R1).unwrap().identity(), b"a");
+        let pair = batch.fragment(1).unwrap();
+        for (role, quality) in [(ReadRole::R1, b"!"), (ReadRole::R2, b"~")] {
+            let read = pair.read(role).unwrap();
+            assert_eq!(read.role(), role);
+            assert_eq!(read.identity(), b"b");
+            assert_eq!(read.quality(), quality);
         }
     }
 
@@ -1177,6 +1211,7 @@ mod tests {
                 b"@x\n\n+\n",
                 "truncated four-line FASTQ record",
             ),
+            ("bare-cr", b"@x\nA\n+\n\r", "invalid Phred+33 quality byte"),
             ("invalid", b"@x\nACG!\n+\nIIII\n", "invalid sequence byte"),
             (
                 "length",

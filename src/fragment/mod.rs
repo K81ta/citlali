@@ -40,7 +40,7 @@ pub enum End3p {
 
 /// The bases of each read that its own two end settings keep. A base of the
 /// other mate at the same place of the fragment has its own settings.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(crate) struct FragmentEndMask([(u64, u64); 2]);
 
 impl FragmentEndMask {
@@ -213,14 +213,7 @@ impl<'a> FragmentInterpreter<'a> {
         fragment: FragmentView<'_>,
         scratch: &mut OverlapScratch,
     ) -> FragmentInterpretation {
-        let (extent, provisional_dna) = physical::infer::<true>(fragment, self.adapters, scratch);
-        FragmentInterpretation {
-            extent,
-            provisional_dna,
-            primer_lengths: self.primer_lengths,
-            trim_lengths_3p: self.trim_lengths_3p,
-            end_3p: self.end_3p,
-        }
+        self.interpret_mode::<true>(fragment, scratch)
     }
 
     #[cfg(test)]
@@ -233,7 +226,15 @@ impl<'a> FragmentInterpreter<'a> {
         fragment: FragmentView<'_>,
         scratch: &mut OverlapScratch,
     ) -> FragmentInterpretation {
-        let (extent, provisional_dna) = physical::infer::<false>(fragment, self.adapters, scratch);
+        self.interpret_mode::<false>(fragment, scratch)
+    }
+
+    fn interpret_mode<const METH: bool>(
+        &self,
+        fragment: FragmentView<'_>,
+        scratch: &mut OverlapScratch,
+    ) -> FragmentInterpretation {
+        let (extent, provisional_dna) = physical::infer::<METH>(fragment, self.adapters, scratch);
         FragmentInterpretation {
             extent,
             provisional_dna,

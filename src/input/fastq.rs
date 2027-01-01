@@ -3,6 +3,7 @@ use super::{FastqInput, InputError, ReadRole};
 use crate::runtime::parser_io::buffer_sequence;
 use std::fs::File;
 use std::io::{self, BufRead, Read};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 pub(super) struct SourceReader {
@@ -73,11 +74,8 @@ impl SourceReader {
             let pair = self.pairs_read + 1;
             match (first, second) {
                 (Some(r1), Some(r2)) => {
-                    check_paired_headers(
-                        pair,
-                        (left, r1.record(&self.scratch).header),
-                        (right, r2.record(&self.scratch).header),
-                    )?;
+                    check_paired_headers(pair, &self.scratch, (left, &r1), (right, &r2))?;
+                    self.r1 = r1;
                     self.r2 = Some(r2);
                 }
                 (None, None) => return Ok(false),
@@ -87,7 +85,7 @@ impl SourceReader {
                         left.display()
                     )))
                 }
-                _ => {
+                (first, _) => {
                     let (short, long) = if first.is_none() {
                         (left, right)
                     } else {
@@ -102,9 +100,11 @@ impl SourceReader {
                     )));
                 }
             }
+        } else if let Some(r1) = first {
+            self.r1 = r1;
+        } else {
+            return Ok(false);
         }
-        let Some(r1) = first else { return Ok(false) };
-        self.r1 = r1;
         self.pairs_read += 1;
         Ok(true)
     }
@@ -112,7 +112,7 @@ impl SourceReader {
     pub(super) fn current_records(&self) -> FragmentRecords<'_> {
         FragmentRecords {
             r1: self.r1.record(&self.scratch),
-            r2: self.r2.map(|r| r.record(&self.scratch)),
+            r2: self.r2.as_ref().map(|r| r.record(&self.scratch)),
         }
     }
 
@@ -125,22 +125,30 @@ impl SourceReader {
 
 // Both mates share one reusable byte buffer. Store line boundaries, not a
 // normalized header or a second copy of the sequence.
-#[derive(Clone, Copy, Default)]
-struct RecordLines([usize; 5]);
+#[derive(Default)]
+struct RecordLines {
+    header: Range<usize>,
+    sequence: Range<usize>,
+    quality: Range<usize>,
+    name_end: usize,
+    comment_start: usize,
+    suffix: Option<ReadRole>,
+}
 
 impl RecordLines {
-    fn line<'a>(&self, bytes: &'a [u8], i: usize) -> &'a [u8] {
-        let s = &bytes[self.0[i]..self.0[i + 1]];
-        s.strip_suffix(b"\r\n")
-            .or_else(|| s.strip_suffix(b"\n"))
-            .unwrap_or(s)
+    fn identity<'a>(&self, bytes: &'a [u8]) -> (&'a [u8], Option<ReadRole>, &'a [u8]) {
+        (
+            &bytes[self.header.start + 1..self.name_end],
+            self.suffix,
+            &bytes[self.comment_start..self.header.end],
+        )
     }
 
     fn record<'a>(&self, bytes: &'a [u8]) -> RawRecord<'a> {
         RawRecord {
-            header: self.line(bytes, 0),
-            sequence: self.line(bytes, 1),
-            quality: self.line(bytes, 3),
+            header: &bytes[self.header.clone()],
+            sequence: &bytes[self.sequence.clone()],
+            quality: &bytes[self.quality.clone()],
         }
     }
 }
@@ -177,7 +185,6 @@ impl FastqReader {
             message,
         };
         let mut lines = RecordLines::default();
-        lines.0[0] = bytes.len();
         for i in 0..4 {
             // Grow within one physical fragment slot, including both mates.
             // At the boundary inspect the next buffer without consuming a byte.
@@ -211,29 +218,42 @@ impl FastqReader {
                     break;
                 }
             }
-            let n = bytes.len() - start;
-            if n == 0 {
+            if bytes.len() == start {
                 return if i == 0 {
                     Ok(None)
                 } else {
                     Err(invalid("truncated four-line FASTQ record".into()))
                 };
             }
-            lines.0[i + 1] = bytes.len();
+            // Keep physical bytes for the shared budget, but strip each line ending once.
+            let line = &bytes[start..];
+            let line = line
+                .strip_suffix(b"\n")
+                .map_or(line, |s| s.strip_suffix(b"\r").unwrap_or(s));
+            let span = start..start + line.len();
             // Validate each structural line before waiting for more pipe data.
             if i == 0 {
-                let header = lines.line(bytes, i);
-                if !header.starts_with(b"@") {
+                if !line.starts_with(b"@") {
                     return Err(invalid("header must start with '@'".into()));
                 }
-                let (name, _, _) = read_identity(header);
+                let (name, suffix, comment) = read_identity(line);
                 if name.is_empty() || name.len() > 254 || name.contains(&0) {
                     return Err(invalid(
                         "read name must be 1..=254 bytes without NUL".into(),
                     ));
                 }
-            } else if i == 2 && !lines.line(bytes, i).starts_with(b"+") {
-                return Err(invalid("third FASTQ line must start with '+'".into()));
+                lines.name_end = start + 1 + name.len();
+                lines.comment_start = span.end - comment.len();
+                lines.header = span;
+                lines.suffix = suffix;
+            } else if i == 1 {
+                lines.sequence = span;
+            } else if i == 2 {
+                if !line.starts_with(b"+") {
+                    return Err(invalid("third FASTQ line must start with '+'".into()));
+                }
+            } else {
+                lines.quality = span;
             }
         }
         let raw = lines.record(bytes);
@@ -298,20 +318,23 @@ impl RawRecord<'_> {
 }
 
 impl<'a> FragmentRecords<'a> {
+    pub(super) fn bases(&self) -> usize {
+        self.r1.sequence.len() + self.r2.map_or(0, |r| r.sequence.len())
+    }
+
     pub(crate) fn iter(&self) -> impl Iterator<Item = (ReadRole, RawRecord<'a>)> + '_ {
-        [(ReadRole::R1, Some(self.r1)), (ReadRole::R2, self.r2)]
-            .into_iter()
-            .filter_map(|(role, record)| record.map(|record| (role, record)))
+        std::iter::once((ReadRole::R1, self.r1)).chain(self.r2.map(|record| (ReadRole::R2, record)))
     }
 }
 
 fn check_paired_headers(
     pair: u64,
-    (left_path, left_header): (&Path, &[u8]),
-    (right_path, right_header): (&Path, &[u8]),
+    bytes: &[u8],
+    (left_path, r1): (&Path, &RecordLines),
+    (right_path, r2): (&Path, &RecordLines),
 ) -> Result<(), InputError> {
-    let (left, left_suffix, left_comment) = read_identity(left_header);
-    let (right, right_suffix, right_comment) = read_identity(right_header);
+    let (left, left_suffix, left_comment) = r1.identity(bytes);
+    let (right, right_suffix, right_comment) = r2.identity(bytes);
     if left != right {
         return Err(InputError::Message(format!(
             "R1 and R2 read names differ at pair {pair}: {} ({}) and {} ({})",

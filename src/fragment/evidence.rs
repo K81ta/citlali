@@ -12,13 +12,34 @@ pub(crate) struct FragmentEvidenceView<'a, 'i> {
 
 impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
     pub(crate) fn new(raw: FragmentView<'a>, interpretation: &'i FragmentInterpretation) -> Self {
-        let mut view = Self {
+        // FragmentEndMask already clips each read to its physical end.
+        // Only a paired spacing can establish an end beyond the observed read.
+        let r2 = raw.read(ReadRole::R2);
+        let lengths = [
+            raw.r1().sequence().len(),
+            r2.map_or(0, |read| read.sequence().len()),
+        ];
+        let ends = ReadRole::ALL.map(|role| {
+            interpretation
+                .extent
+                .end(role)
+                .filter(|&end| r2.is_some() || end < lengths[role.index()])
+                .map(|end| end as u64)
+        });
+        let mapping_mask = FragmentEndMask::new(
+            lengths.map(|n| n as u64),
+            ends,
+            interpretation.primer_lengths.map(|n| n as u64),
+            &[(
+                interpretation.trim_lengths_3p.map(|n| n as u64),
+                interpretation.end_3p,
+            )],
+        );
+        Self {
             raw,
             interpretation,
-            mapping_mask: FragmentEndMask::default(),
-        };
-        view.mapping_mask = view.compute_mask(view.physical_overlap());
-        view
+            mapping_mask,
+        }
     }
 
     pub(crate) const fn raw(self) -> FragmentView<'a> {
@@ -30,12 +51,10 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
     }
 
     pub(crate) fn read(self, role: ReadRole) -> Option<ReadView<'a>> {
-        match role {
-            ReadRole::R1 => Some(self.raw.r1()),
-            ReadRole::R2 => self.raw.read(ReadRole::R2),
-        }
+        self.raw.read(role)
     }
 
+    #[cfg(test)]
     pub(crate) fn terminal_start(self, role: ReadRole) -> Option<usize> {
         let end = self.extent().end(role)?;
         (end < self.read(role)?.sequence().len()).then_some(end)
@@ -56,23 +75,6 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
     #[cfg(test)]
     pub(crate) fn resolved_interpretation(self, length: usize) -> FragmentInterpretation {
         self.interpretation.with_reference_length(length)
-    }
-
-    fn compute_mask(self, length: Option<usize>) -> FragmentEndMask {
-        FragmentEndMask::new(
-            ReadRole::ALL.map(|role| self.template_offsets(role).end as u64),
-            // An adapter shows the fragment end of a single read as well.
-            ReadRole::ALL.map(|role| {
-                length
-                    .or_else(|| self.terminal_start(role))
-                    .map(|n| n as u64)
-            }),
-            self.interpretation.primer_lengths.map(|n| n as u64),
-            &[(
-                self.interpretation.trim_lengths_3p.map(|n| n as u64),
-                self.interpretation.end_3p,
-            )],
-        )
     }
 
     pub(crate) const fn mapping_mask(self) -> FragmentEndMask {
