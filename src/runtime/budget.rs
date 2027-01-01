@@ -286,6 +286,7 @@ where
     // A parent ceiling is shared with siblings. Discount their current
     // charges once, always relative to the original leaf. The leaf itself
     // includes this process and is already covered by the plan.
+    // Clean inactive file pages can be dropped at once and do not count.
     let usage = if file_name == "memory.max" {
         "memory.current"
     } else {
@@ -295,6 +296,9 @@ where
     let leaf_usage = read_file(&leaf.join(usage))
         .as_deref()
         .and_then(parse_cgroup_limit);
+    let leaf_cache = read_file(&leaf.join("memory.stat"))
+        .as_deref()
+        .and_then(clean_inactive_file);
     loop {
         if let Some(value) = read_file(&current_dir.join(file_name))
             .as_deref()
@@ -303,11 +307,17 @@ where
             let siblings = if current_dir == leaf {
                 0
             } else {
-                read_file(&current_dir.join(usage))
+                let charged = read_file(&current_dir.join(usage))
                     .as_deref()
                     .and_then(parse_cgroup_limit)
                     .zip(leaf_usage)
-                    .map_or(0, |(parent, own)| parent.saturating_sub(own))
+                    .map_or(0, |(parent, own)| parent.saturating_sub(own));
+                let cache = read_file(&current_dir.join("memory.stat"))
+                    .as_deref()
+                    .and_then(clean_inactive_file)
+                    .zip(leaf_cache)
+                    .map_or(0, |(parent, own)| parent.saturating_sub(own));
+                charged.saturating_sub(cache)
             };
             let available = value.saturating_sub(siblings);
             limit = Some(limit.map_or(available, |current: u64| current.min(available)));
@@ -332,6 +342,26 @@ fn parse_cgroup_limit(value: &str) -> Option<u64> {
         .parse::<u64>()
         .ok()
         .filter(|&bytes| bytes < (1_u64 << 60))
+}
+
+#[cfg(target_os = "linux")]
+fn clean_inactive_file(stat: &str) -> Option<u64> {
+    let field = |name: &str| {
+        stat.lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))?
+            .parse::<u64>()
+            .ok()
+    };
+    // Version 1 counts descendants only in the total_ fields. The inactive
+    // list excludes tmpfs. Dirty pages must reach storage before reclaim, so
+    // they stay charged, as does everything when a field is missing.
+    let [inactive, dirty, writeback] = if field("total_inactive_file").is_some() {
+        ["total_inactive_file", "total_dirty", "total_writeback"]
+    } else {
+        ["inactive_file", "file_dirty", "file_writeback"]
+    }
+    .map(field);
+    Some(inactive?.saturating_sub(dirty?.saturating_add(writeback?)))
 }
 
 #[cfg(target_os = "linux")]
@@ -459,6 +489,50 @@ mod tests {
             ],
         );
         assert_eq!(limit, Some(800));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sibling_usage_excludes_only_clean_inactive_file_pages() {
+        let v2 = |leaf_stat, parent_stat| {
+            fake_cgroup_limit(
+                "0::/a/leaf",
+                "1 2 0:1 / /cg rw - cgroup2 cgroup rw",
+                &[
+                    ("/cg/a/leaf/memory.current", "100"),
+                    ("/cg/a/leaf/memory.stat", leaf_stat),
+                    ("/cg/a/memory.max", "1200"),
+                    ("/cg/a/memory.current", "900"),
+                    ("/cg/a/memory.stat", parent_stat),
+                ],
+            )
+        };
+        // Siblings hold 800 bytes: 500 inactive, of which 60 await storage.
+        let leaf = "file 40\nfile_dirty 10\nfile_writeback 0\ninactive_file 30\n";
+        let parent = "file 700\nshmem 150\nfile_dirty 50\nfile_writeback 20\ninactive_file 530\nactive_file 20\n";
+        assert_eq!(v2(leaf, parent), Some(840));
+        // Without every count, all sibling usage stays charged.
+        assert_eq!(v2("", parent), Some(400));
+        assert_eq!(v2(leaf, "inactive_file 530\n"), Some(400));
+
+        let v1 = fake_cgroup_limit(
+            "7:memory:/a/leaf",
+            "1 2 0:1 / /cg rw - cgroup cgroup rw,memory",
+            &[
+                ("/cg/a/leaf/memory.usage_in_bytes", "100"),
+                (
+                    "/cg/a/leaf/memory.stat",
+                    "total_dirty 10\ntotal_writeback 0\ntotal_inactive_file 30\n",
+                ),
+                ("/cg/a/memory.limit_in_bytes", "1200"),
+                ("/cg/a/memory.usage_in_bytes", "900"),
+                (
+                    "/cg/a/memory.stat",
+                    "dirty 0\nwriteback 0\ninactive_file 0\ntotal_dirty 50\ntotal_writeback 20\ntotal_inactive_file 530\n",
+                ),
+            ],
+        );
+        assert_eq!(v1, Some(840));
     }
 
     #[test]

@@ -39,9 +39,11 @@ citlali run meth -r refs/genome -1 R1.fastq.gz -2 R2.fastq.gz \
   -d directional -t 7 -m 12GiB -T "$PWD/scratch" -o results/libA
 ```
 
-- **Memory.** `-m` sets a working budget. Leave headroom for process overhead and other programs. Size suffixes use powers of 1024, and a bare integer specifies bytes. Use `-m 12000000000` to match the benchmark's decimal 12 GB. Reduce concurrency if several samples share a node.
-- **Threads.** `-t` sets mapping threads. With multiple mapping workers, one extra thread orders the output. A smaller memory budget can reduce the worker count. Check the scheduler's peak RSS before increasing parallelism.
+- **Memory.** `-m` sets a working budget. Leave headroom for process overhead and other programs. Size suffixes use powers of 1024, and a bare integer specifies bytes. Use `-m 12000000000` to request a working budget of 12 decimal GB. CITLALI can reduce the requested budget when it detects a tighter limit. Reduce concurrency if several samples share a node.
+- **Threads.** `-t` sets mapping threads. With multiple mapping workers, one extra thread orders the output. A smaller memory budget can reduce the worker count. Check both peak RSS and the memory charged to the job, including the file cache, before increasing parallelism.
 - **Temporary storage.** `-T` must point to an existing writable directory. Substitute your scheduler's local scratch path when available. Without `-T`, temporary files go beside the output. If sorting runs out of space, check both scratch and the destination quota.
+
+On Linux, CITLALI estimates the memory available at startup. When other jobs share a parent cgroup limit, it counts their current usage against that limit. It treats clean, inactive file pages as reclaimable when the kernel reports enough detail. Dirty pages, shared memory and anonymous allocations still count. Reserve extra room if those jobs can grow or if the scheduler protects their cache with `memory.min`. Give concurrent runs separate memory limits where possible.
 
 ## Recover a run
 
