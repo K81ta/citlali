@@ -349,15 +349,14 @@ fn make_consumers<'a>(
     } else {
         None
     };
+    // Export has one caller, and its BAM writer may already use a second thread.
     let molecule = if meth.is_some() || policy == MoleculeGroupingPolicy::Coordinate {
         let mut grouping_sort = config.bam_sort.clone();
         grouping_sort.temp_root = config.temp_root.join("molecule-sort");
-        Some(MoleculeConsumer::new(
-            policy,
-            grouping_sort,
-            &plan.unit,
-            spill_tracker,
-        )?)
+        Some(
+            MoleculeConsumer::new(policy, grouping_sort, &plan.unit, spill_tracker)?
+                .in_background(config.output_threads > 2),
+        )
     } else {
         None
     };
@@ -418,11 +417,20 @@ fn finalize(
         read_qc,
         fragment_qc,
         contigs,
-        molecule,
+        mut molecule,
         mut bam,
         mut meth,
         strands,
     } = consumers;
+    // Join both writers before a merge counts open descriptors, even if
+    // one of the writes failed.
+    let bam_run = bam.as_mut().map(BamConsumer::collect_run).transpose();
+    let molecule_run = molecule
+        .as_mut()
+        .map(MoleculeConsumer::collect_run)
+        .transpose();
+    bam_run.map_err(|error| error.to_string())?;
+    molecule_run?;
     read_qc.finish(&mut mapping_summary)?;
     fragment_qc.finish(&mut mapping_summary)?;
     mapping_summary.bisulfite_strands = strands;

@@ -787,8 +787,7 @@ fn intermediate_merge_leaves_room_for_compression() {
             .unwrap();
         sorter.spill().unwrap();
     }
-    let merged = sorter
-        .runs
+    let merged = std::mem::take(&mut sorter.runs)
         .merge_pass(&sorter.workspace, 2, &budget, &mut sorter.next_run_index)
         .unwrap();
     assert_eq!(merged.len(), 4);
@@ -1616,4 +1615,220 @@ fn growth_counts_only_simultaneous_allocations() {
     assert_eq!(b.growth(27, 2 * row + 54, peak), Some((1, 27)));
     assert_eq!(b.growth(27, 2 * row + 54, peak - 1), None);
     assert_eq!(b.growth(27, 2 * row + 53, peak), None);
+}
+
+#[test]
+fn prefixes_order_keys_of_any_length_by_their_bytes() {
+    struct Bytes;
+    impl SortRecordCodec<Vec<u8>> for Bytes {
+        fn encode_sort_key(
+            &self,
+            key: &Vec<u8>,
+            out: &mut SortEncoder<'_>,
+        ) -> Result<(), EncodeError> {
+            out.extend(key)
+        }
+        fn encode_record(&self, _: &Vec<u8>, _: &mut SortEncoder<'_>) -> Result<(), EncodeError> {
+            unreachable!()
+        }
+        fn record_is_sort_key(&self) -> bool {
+            true
+        }
+        fn decode_record(&self, key: &[u8]) -> Result<Vec<u8>, String> {
+            Ok(key.to_vec())
+        }
+    }
+    // Zeros look like the padding, and differences fall on both sides of it.
+    let mut keys = Vec::new();
+    for shared in [0, 7, 14, 15, 16, 17, 30] {
+        for fill in [0, 1, 255] {
+            for end in [&[][..], &[0], &[0, 0], &[0, 1], &[1], &[1, 0], &[255]] {
+                keys.push([&vec![fill; shared], end].concat());
+            }
+        }
+    }
+    keys.reverse();
+    let root = tempfile::tempdir().unwrap();
+    let config = ExternalSortConfig::dedicated(root.path().to_owned());
+    let tracker = SpillDiskTracker::new();
+    let capacity = Capacity::new(1 << 20).unwrap();
+    let mut sorter = ExternalSorter::new(Bytes, &config, &capacity, &tracker).unwrap();
+    for key in &keys {
+        sorter.push(key.clone()).unwrap();
+    }
+    let mut sorted = Vec::new();
+    sorter
+        .finish(|key| {
+            sorted.push(key);
+            Ok(())
+        })
+        .unwrap();
+    keys.sort();
+    assert_eq!(sorted, keys);
+}
+
+#[test]
+fn background_runs_keep_the_order_and_share_the_capacity() {
+    let input: Vec<_> = (0..6000_u32)
+        .map(|i| TestRecord {
+            key: i.wrapping_mul(0x9e37_79b9) >> 20,
+            tie: i % 3,
+            payload: vec![i as u8; (i % 977) as usize * if i % 1999 == 7 { 2000 } else { 5 }],
+        })
+        .collect();
+    let mut expected = input.clone();
+    expected.sort_by_key(|r| (r.key, r.tie));
+    for bytes in [2 << 20, 8 << 20] {
+        let mut boundaries = Vec::new();
+        for background in [false, true, true] {
+            let root = tempfile::tempdir().unwrap();
+            let config = ExternalSortConfig::dedicated(root.path().to_owned());
+            let tracker = SpillDiskTracker::new();
+            let capacity = Capacity::new(bytes).unwrap();
+            let mut sorter = ExternalSorter::new(TestCodec, &config, &capacity, &tracker)
+                .unwrap()
+                .in_background(background);
+            let mut starts = Vec::new();
+            let mut overlapped = false;
+            for (i, row) in input.iter().enumerate() {
+                let runs = sorter.next_run_index;
+                sorter.push(row.clone()).unwrap();
+                if sorter.next_run_index != runs {
+                    starts.push(i);
+                }
+                if let Some(run) = &sorter.writing {
+                    let live = run.bytes + sorter.buffer.bytes();
+                    assert!(live <= bytes, "{live} > {bytes}");
+                    overlapped |= sorter.buffer.records.len() > 1;
+                }
+            }
+            assert!(starts.len() > 1);
+            assert_eq!(overlapped, background && bytes == 8 << 20);
+            assert!(!sorter.is_in_memory());
+            boundaries.push(starts);
+            let mut output = Vec::new();
+            sorter
+                .finish(|r| {
+                    output.push(r);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(output == expected);
+            assert!(tracker.high_water_bytes() > 0);
+            assert_eq!(tracker.live_bytes(), 0);
+            assert_eq!(root.path().read_dir().unwrap().count(), 0);
+        }
+        // The speed of the writer never decides where a run ends.
+        assert_eq!(boundaries[1], boundaries[2]);
+    }
+}
+
+// Limit a run to one test row without exhausting the writer budget.
+fn tiny_runs<'a>(
+    root: &Path,
+    tracker: &'a SpillDiskTracker,
+    background: bool,
+) -> ExternalSorter<'a, TestRecord, TestCodec> {
+    let config = ExternalSortConfig {
+        run_budget_divisor: 1 << 15,
+        ..ExternalSortConfig::dedicated(root.to_owned())
+    };
+    let capacity = Capacity::new(4 << 20).unwrap();
+    ExternalSorter::new(TestCodec, &config, &capacity, tracker)
+        .unwrap()
+        .in_background(background)
+}
+
+#[test]
+fn dropping_both_sorters_joins_writers_and_removes_scratch_files() {
+    let root = tempfile::tempdir().unwrap();
+    let tracker = SpillDiskTracker::new();
+    let sorters = [0, 1].map(|key| {
+        let mut sorter = tiny_runs(root.path(), &tracker, true);
+        sorter.push(record(key, 0)).unwrap();
+        sorter.push(record(key, 1)).unwrap();
+        assert!(sorter.writing.is_some());
+        sorter
+    });
+    let workspaces = sorters.each_ref().map(|s| Arc::downgrade(&s.workspace));
+    drop(sorters);
+    assert!(workspaces.iter().all(|w| w.strong_count() == 0));
+    assert_eq!(tracker.live_bytes(), 0);
+    assert!(root.path().read_dir().unwrap().next().is_none());
+}
+
+#[test]
+fn a_failed_run_never_delivers_partial_results() {
+    for background in [false, true] {
+        for failing in [0, 1] {
+            for continued in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let tracker = SpillDiskTracker::new();
+                let mut sorter = tiny_runs(root.path(), &tracker, background);
+                fs::write(sorter.workspace.run_path(0, failing), b"").unwrap();
+                let error = (0..4)
+                    .find_map(|i| sorter.push(record(i, 0)).err())
+                    .unwrap();
+                assert!(
+                    matches!(&error, ExternalSortError::Io { operation: "create spill", source, .. }
+                    if source.kind() == io::ErrorKind::AlreadyExists),
+                    "{error}"
+                );
+                assert_eq!(sorter.runs.len() as u64, failing);
+                if continued {
+                    sorter.push(record(5, 0)).unwrap();
+                }
+                let error = sorter.finish(|_| panic!("partial output")).unwrap_err();
+                assert!(error.to_string().contains("record count"), "{error}");
+                assert_eq!(tracker.live_bytes(), 0);
+                assert!(root.path().read_dir().unwrap().next().is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn finish_reports_a_late_write_error() {
+    let root = tempfile::tempdir().unwrap();
+    let tracker = SpillDiskTracker::new();
+    let mut sorter = tiny_runs(root.path(), &tracker, true);
+    fs::write(sorter.workspace.run_path(0, 0), b"").unwrap();
+    sorter.push(record(1, 0)).unwrap();
+    sorter.push(record(2, 0)).unwrap();
+    let error = sorter.finish(|_| panic!("partial output")).unwrap_err();
+    assert!(error.to_string().contains("create spill"), "{error}");
+}
+
+#[test]
+fn a_row_larger_than_a_run_waits_for_the_writer() {
+    let root = tempfile::tempdir().unwrap();
+    let tracker = SpillDiskTracker::new();
+    let mut sorter = tiny_runs(root.path(), &tracker, true);
+    sorter.push(record(2, 0)).unwrap();
+    sorter.push(record(1, 0)).unwrap();
+    assert!(sorter.writing.is_some());
+    let mut large = record(0, 0);
+    large.payload = vec![9; sorter.capacity.limit_bytes() - 1000];
+    sorter.push(large).unwrap();
+    let mut keys = Vec::new();
+    sorter
+        .finish(|row| {
+            keys.push(row.key);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(keys, [0, 1, 2]);
+}
+
+#[test]
+#[should_panic(expected = "writer panic")]
+fn finish_propagates_a_writer_panic() {
+    let root = tempfile::tempdir().unwrap();
+    let tracker = SpillDiskTracker::new();
+    let mut sorter = tiny_runs(root.path(), &tracker, true);
+    sorter.writing = Some(Writing {
+        run: thread::spawn(|| panic!("writer panic")),
+        bytes: 0,
+    });
+    let _ = sorter.finish(|_| Ok(()));
 }

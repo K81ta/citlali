@@ -1623,7 +1623,12 @@ mod tests {
         };
         let (on_wait, blocked) = super::channel::bounded(1);
         let mut input = super::open_captured_input(vec![source], config).unwrap();
-        std::sync::Arc::get_mut(&mut input.window).unwrap().on_wait = Some(on_wait);
+        // Exercise the parallel reader even on a single CPU. Production
+        // caps the worker count and disables the window on that host.
+        input.config.worker_count = WORKERS;
+        let mut window = super::ChunkWindow::for_workers(WORKERS).unwrap();
+        window.on_wait = Some(on_wait);
+        input.window = std::sync::Arc::new(window);
         let window = input.window.clone();
         let mut ordinals = Vec::new();
         let result = super::run_captured_input(
@@ -1658,6 +1663,7 @@ mod tests {
             assert_eq!(*window.delivered.lock().unwrap(), 0);
         } else {
             let stats = result.unwrap();
+            assert_eq!(stats.active_worker_count, WORKERS);
             assert_eq!(ordinals, (0..RECORDS).collect::<Vec<_>>());
             assert_eq!(*window.delivered.lock().unwrap(), RECORDS);
             assert_eq!(stats.memory.current_bytes, 0);

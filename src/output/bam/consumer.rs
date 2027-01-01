@@ -168,7 +168,8 @@ impl<'a> BamConsumer<'a> {
         let index_kind = choose_index_kind(reference)
             .map_err(|error| BamOutputError::Configuration(error.to_string()))?;
         let coordinate_sorter =
-            ExternalSorter::new(BamRecordCodec, &config.external_sort, memory, spill_tracker)?;
+            ExternalSorter::new(BamRecordCodec, &config.external_sort, memory, spill_tracker)?
+                .in_background(config.output_threads > 1);
         Ok(Self {
             reference,
             library,
@@ -203,6 +204,11 @@ impl<'a> BamConsumer<'a> {
             self.coordinate_sorter.push(record)?;
         }
         Ok(())
+    }
+
+    /// Wait for a sorted run that is still being written.
+    pub(crate) fn collect_run(&mut self) -> Result<(), BamOutputError> {
+        Ok(self.coordinate_sorter.collect_run()?)
     }
 
     /// A table for the states of all fragments that have arrived.

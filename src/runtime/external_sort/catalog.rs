@@ -9,17 +9,22 @@ const BODY: usize = ENTRY - 4;
 pub(super) struct Catalog {
     generation: u32,
     count: usize,
+    records: u64,
     cost: MergeCost,
     file: Option<File>,
 }
 
 impl Catalog {
-    fn path(&self, ws: &Workspace<'_>) -> PathBuf {
+    fn path(&self, ws: &Workspace) -> PathBuf {
         ws.path.join(format!("list-{}", self.generation))
     }
 
     pub(super) fn len(&self) -> usize {
         self.count
+    }
+    /// All records in the listed runs.
+    pub(super) fn records(&self) -> u64 {
+        self.records
     }
     pub(super) fn is_empty(&self) -> bool {
         self.count == 0
@@ -29,11 +34,7 @@ impl Catalog {
         self.count <= width && self.cost.sink() <= limit
     }
 
-    pub(super) fn push(
-        &mut self,
-        ws: &Workspace<'_>,
-        run: RunMeta,
-    ) -> Result<(), ExternalSortError> {
+    pub(super) fn push(&mut self, ws: &Workspace, run: RunMeta) -> Result<(), ExternalSortError> {
         let next = self
             .count
             .checked_add(1)
@@ -95,10 +96,11 @@ impl Catalog {
         }
         self.cost = self.cost.add(&run);
         self.count = next;
+        self.records += run.record_count;
         Ok(())
     }
 
-    fn reader(&mut self, ws: &Workspace<'_>) -> Result<File, ExternalSortError> {
+    fn reader(&mut self, ws: &Workspace) -> Result<File, ExternalSortError> {
         let path = self.path(ws);
         if let Some(mut file) = self.file.take() {
             file.flush()
@@ -117,7 +119,7 @@ impl Catalog {
         Ok(file)
     }
 
-    fn read(file: &mut File, ws: &Workspace<'_>) -> Result<RunMeta, ExternalSortError> {
+    fn read(file: &mut File, ws: &Workspace) -> Result<RunMeta, ExternalSortError> {
         let mut bytes = [0u8; ENTRY];
         file.read_exact(&mut bytes)
             .map_err(|e| io_error("read run list", &ws.path, e))?;
@@ -156,13 +158,13 @@ impl Catalog {
         })
     }
 
-    fn remove(self, file: File, ws: &Workspace<'_>) -> Result<(), ExternalSortError> {
+    fn remove(self, file: File, ws: &Workspace) -> Result<(), ExternalSortError> {
         discard(&file);
         drop(file);
         ws.remove(&self.path(ws), (self.count * ENTRY) as u64)
     }
 
-    pub(super) fn single(mut self, ws: &Workspace<'_>) -> Result<RunMeta, ExternalSortError> {
+    pub(super) fn single(mut self, ws: &Workspace) -> Result<RunMeta, ExternalSortError> {
         let mut file = self.reader(ws)?;
         let run = Self::read(&mut file, ws)?;
         self.remove(file, ws)?;
@@ -171,7 +173,7 @@ impl Catalog {
 
     pub(super) fn collect_group(
         mut self,
-        ws: &Workspace<'_>,
+        ws: &Workspace,
     ) -> Result<Vec<RunMeta>, ExternalSortError> {
         let mut file = self.reader(ws)?;
         let mut runs = reserved_vec(self.count)?;
@@ -183,7 +185,7 @@ impl Catalog {
     }
 
     #[cfg(test)]
-    pub(super) fn inspect(&self, ws: &Workspace<'_>) -> Vec<RunMeta> {
+    pub(super) fn inspect(&self, ws: &Workspace) -> Vec<RunMeta> {
         let mut file = File::open(self.path(ws)).unwrap();
         (0..self.count)
             .map(|_| Self::read(&mut file, ws).unwrap())
@@ -192,7 +194,7 @@ impl Catalog {
 
     pub(super) fn merge_pass(
         mut self,
-        ws: &Workspace<'_>,
+        ws: &Workspace,
         width: usize,
         capacity: &Capacity,
         index: &mut u64,

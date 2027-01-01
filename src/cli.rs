@@ -61,7 +61,7 @@ pub(super) const NO_DEDUP_HELP: &str =
 const THREADS_HELP: &str =
     "Maximum CPU threads. Low memory can reduce the number used (default: available CPUs)";
 const MAPPING_THREADS_HELP: &str =
-    "Mapping threads (default: available CPUs; may be reduced by memory). One extra thread orders output when more than one mapper is used";
+    "Mapping threads (default: available CPUs). Low memory can reduce the mapper count. Multiple mappers use one extra thread to order output. Sorting can use up to one additional writer at -t 2 or two at -t 3 and above";
 const MEMORY_HELP: &str = "Memory budget, e.g. 12GiB (default: most of the detected memory)";
 const TEMP_HELP: &str = "Existing directory for temporary files (default: beside --out)";
 

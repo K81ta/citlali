@@ -163,6 +163,20 @@ impl<'a> MoleculeConsumer<'a> {
         })
     }
 
+    /// Keep taking fragments while a full run is written.
+    pub(crate) fn in_background(mut self, enabled: bool) -> Self {
+        self.sorter = self.sorter.map(|sorter| sorter.in_background(enabled));
+        self
+    }
+
+    /// Wait for a sorted run that is still being written.
+    pub(crate) fn collect_run(&mut self) -> Result<(), String> {
+        let sorter = self.sorter.as_mut();
+        sorter.map_or(Ok(()), |sorter| {
+            sorter.collect_run().map_err(|error| error.to_string())
+        })
+    }
+
     pub(crate) fn grouping(&self) -> Grouping {
         Grouping {
             coordinate: self.sorter.is_some(),

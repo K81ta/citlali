@@ -13,7 +13,9 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::marker::PhantomData;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, OnceLock};
+use std::thread::{self, JoinHandle};
 
 use crc32fast::Hasher;
 use postcard::{ser_flavors::Flavor, Error as EncodeError};
@@ -35,37 +37,50 @@ const MERGE_OUTPUT_FILES: u64 = 3;
 
 /// Tracks live and peak bytes held by external-sort spill files, including partially written segments.
 #[derive(Debug, Default)]
-pub struct SpillDiskTracker {
-    current_bytes: AtomicU64,
-    high_water_bytes: AtomicU64,
+pub struct SpillDiskTracker(OnceLock<Arc<SpillBytes>>);
+
+#[derive(Debug, Default)]
+struct SpillBytes {
+    current: AtomicU64,
+    high_water: AtomicU64,
 }
 
 impl SpillDiskTracker {
     pub const fn new() -> Self {
-        Self {
-            current_bytes: AtomicU64::new(0),
-            high_water_bytes: AtomicU64::new(0),
-        }
+        Self(OnceLock::new())
+    }
+
+    fn counters(&self) -> &Arc<SpillBytes> {
+        self.0.get_or_init(Arc::default)
+    }
+
+    fn shared(&self) -> Self {
+        Self(OnceLock::from(self.counters().clone()))
     }
 
     pub(crate) fn add_bytes(&self, bytes: u64) {
-        let previous = self.current_bytes.fetch_add(bytes, AtomicOrdering::Relaxed);
-        self.high_water_bytes
+        let counters = self.counters();
+        let previous = counters.current.fetch_add(bytes, AtomicOrdering::Relaxed);
+        counters
+            .high_water
             .fetch_max(previous.saturating_add(bytes), AtomicOrdering::Relaxed);
     }
 
     pub(crate) fn remove_bytes(&self, bytes: u64) {
-        let previous = self.current_bytes.fetch_sub(bytes, AtomicOrdering::Relaxed);
+        let previous = self
+            .counters()
+            .current
+            .fetch_sub(bytes, AtomicOrdering::Relaxed);
         debug_assert!(previous >= bytes);
     }
 
     #[cfg(test)]
     pub(crate) fn live_bytes(&self) -> u64 {
-        self.current_bytes.load(AtomicOrdering::Relaxed)
+        self.counters().current.load(AtomicOrdering::Relaxed)
     }
 
     pub fn high_water_bytes(&self) -> u64 {
-        self.high_water_bytes.load(AtomicOrdering::Relaxed)
+        self.counters().high_water.load(AtomicOrdering::Relaxed)
     }
 }
 
@@ -191,25 +206,35 @@ impl From<MemoryError> for ExternalSortError {
 }
 
 struct BufferedRecord {
+    /// The first bytes of the key, padded with zeros. Most comparisons end
+    /// here, without loading two rows from distant parts of the buffer.
+    prefix: u128,
     ordinal: u64,
     start: usize,
-    key_end: usize,
-    tie_end: usize,
-    end: usize,
+    key: u32,
+    tie: u32,
+    payload: u32,
 }
 
 impl BufferedRecord {
     fn key<'a>(&self, buffer: &'a [u8]) -> &'a [u8] {
-        &buffer[self.start..self.key_end]
+        &buffer[self.start..][..self.key as usize]
     }
 
     fn tie<'a>(&self, buffer: &'a [u8]) -> &'a [u8] {
-        &buffer[self.key_end..self.tie_end]
+        &buffer[self.start + self.key as usize..][..self.tie as usize]
     }
 
     fn payload<'a>(&self, buffer: &'a [u8]) -> &'a [u8] {
-        &buffer[self.tie_end..self.end]
+        &buffer[self.start + self.key as usize + self.tie as usize..][..self.payload as usize]
     }
+}
+
+fn key_prefix(key: &[u8]) -> u128 {
+    let mut prefix = [0; size_of::<u128>()];
+    let len = key.len().min(prefix.len());
+    prefix[..len].copy_from_slice(&key[..len]);
+    u128::from_be_bytes(prefix)
 }
 
 #[derive(Default)]
@@ -226,14 +251,16 @@ impl RunBuffer {
     fn sort(&mut self) {
         let data = &self.data;
         self.records.sort_unstable_by(|a, b| {
-            compare_order(
-                a.key(data),
-                a.tie(data),
-                a.ordinal,
-                b.key(data),
-                b.tie(data),
-                b.ordinal,
-            )
+            a.prefix.cmp(&b.prefix).then_with(|| {
+                compare_order(
+                    a.key(data),
+                    a.tie(data),
+                    a.ordinal,
+                    b.key(data),
+                    b.tie(data),
+                    b.ordinal,
+                )
+            })
         });
     }
 
@@ -297,12 +324,14 @@ impl RunBuffer {
                 )));
             }
         }
+        // `push` has checked that each field fits.
         self.records.push(BufferedRecord {
+            prefix: key_prefix(&self.data[start..start + key]),
             ordinal,
             start,
-            key_end: start + key,
-            tie_end: start + tie,
-            end: start + len,
+            key: key as u32,
+            tie: (tie - key) as u32,
+            payload: (len - tie) as u32,
         });
         Ok(())
     }
@@ -384,15 +413,17 @@ struct RunMeta {
     max_compressed: usize,
 }
 
-struct Workspace<'a> {
+struct Workspace {
     dir: Option<TempDir>,
     path: PathBuf,
-    tracker: &'a SpillDiskTracker,
+    tracker: SpillDiskTracker,
     live_bytes: AtomicU64,
+    /// The sorter is gone, so a run in progress has no reader.
+    abandoned: AtomicBool,
 }
 
-impl<'a> Workspace<'a> {
-    fn create(root: &Path, tracker: &'a SpillDiskTracker) -> Result<Self, ExternalSortError> {
+impl Workspace {
+    fn create(root: &Path, tracker: &SpillDiskTracker) -> Result<Self, ExternalSortError> {
         fs::create_dir_all(root).map_err(|source| io_error("create temp root", root, source))?;
         let dir = Builder::new()
             .prefix("citlali-sort-")
@@ -402,8 +433,9 @@ impl<'a> Workspace<'a> {
         Ok(Self {
             dir: Some(dir),
             path,
-            tracker,
+            tracker: tracker.shared(),
             live_bytes: AtomicU64::new(0),
+            abandoned: AtomicBool::new(false),
         })
     }
 
@@ -435,7 +467,7 @@ impl<'a> Workspace<'a> {
     }
 }
 
-impl Drop for Workspace<'_> {
+impl Drop for Workspace {
     fn drop(&mut self) {
         let _ = self.close();
         let remaining = std::mem::take(self.live_bytes.get_mut());
@@ -477,7 +509,7 @@ impl RunMeta {
 // straddle a file boundary. Only the last file may be shorter.
 struct Segments<'a> {
     file: Option<File>,
-    workspace: &'a Workspace<'a>,
+    workspace: &'a Workspace,
 }
 
 /// Check the next write on the actual scratch volume. Availability is a
@@ -682,7 +714,7 @@ struct SpillWriter<'a> {
 
 impl<'a> SpillWriter<'a> {
     fn create(
-        workspace: &'a Workspace<'a>,
+        workspace: &'a Workspace,
         path: PathBuf,
         budget: &Capacity,
         max_row: usize,
@@ -949,7 +981,7 @@ struct SpillReader<'a> {
 impl<'a> SpillReader<'a> {
     fn open_all(
         runs: &'a [RunMeta],
-        workspace: &'a Workspace<'a>,
+        workspace: &'a Workspace,
     ) -> Result<Vec<Self>, ExternalSortError> {
         let mut readers = reserved_vec(runs.len())?;
         for run in runs {
@@ -960,7 +992,7 @@ impl<'a> SpillReader<'a> {
 
     fn open(
         meta: &'a RunMeta,
-        workspace: &'a Workspace<'a>,
+        workspace: &'a Workspace,
         capacity: usize,
     ) -> Result<Self, ExternalSortError> {
         Ok(Self {
@@ -1206,6 +1238,41 @@ impl<'a> SpillReader<'a> {
     }
 }
 
+/// Sorts one buffer and writes it as a run. Nothing here depends on the codec.
+fn write_run(
+    mut buffer: RunBuffer,
+    workspace: &Workspace,
+    path: PathBuf,
+    capacity: &Capacity,
+) -> Result<RunMeta, ExternalSortError> {
+    buffer.sort();
+    let mut writer =
+        SpillWriter::create(workspace, path, capacity, buffer.data.len(), buffer.bytes())?;
+    let data = &buffer.data;
+    for record in &buffer.records {
+        crate::runtime::cancel::check().map_err(|_| ExternalSortError::Cancelled)?;
+        if workspace.abandoned.load(AtomicOrdering::Relaxed) {
+            return Err(ExternalSortError::Cancelled);
+        }
+        writer.write_record(
+            record.key(data),
+            record.tie(data),
+            record.ordinal,
+            record.payload(data),
+        )?;
+    }
+    writer.finish()
+}
+
+/// The single run that a sorter writes while it takes further records.
+struct Writing {
+    run: JoinHandle<Result<RunMeta, ExternalSortError>>,
+    // Includes the worker stack and compressor until join.
+    bytes: usize,
+}
+
+const WRITER_STACK: usize = 512 << 10;
+
 struct HeapNode {
     run_index: usize,
     frame: Frame,
@@ -1252,13 +1319,29 @@ pub struct ExternalSorter<'a, R, C> {
     run_bytes: usize,
     merge_fan_in: usize,
     capacity: Capacity,
-    workspace: Workspace<'a>,
+    background: bool,
+    writing: Option<Writing>,
+    workspace: Arc<Workspace>,
     input_records: u64,
     next_run_index: u64,
     runs: Catalog,
     buffer: RunBuffer,
     codec: C,
+    // Keep the public borrowing contract while the worker owns a counter handle.
+    tracker: PhantomData<&'a SpillDiskTracker>,
     record: PhantomData<fn(R)>,
+}
+
+impl<R, C> Drop for ExternalSorter<'_, R, C> {
+    fn drop(&mut self) {
+        if let Some(writing) = self.writing.take() {
+            self.workspace
+                .abandoned
+                .store(true, AtomicOrdering::Relaxed);
+            // The owner is already exiting, possibly unwinding.
+            let _ = writing.run.join();
+        }
+    }
 }
 
 impl<'a, R, C> ExternalSorter<'a, R, C>
@@ -1272,7 +1355,7 @@ where
         spill_tracker: &'a SpillDiskTracker,
     ) -> Result<Self, ExternalSortError> {
         validate_config(config)?;
-        let workspace = Workspace::create(&config.temp_root, spill_tracker)?;
+        let workspace = Arc::new(Workspace::create(&config.temp_root, spill_tracker)?);
         // Runs and compression coexist when spilling. Merge readers are
         // admitted later against the remaining space including any tail.
         let limit = capacity.limit_bytes();
@@ -1288,14 +1371,24 @@ where
             run_bytes,
             merge_fan_in: config.merge_fan_in,
             capacity: *capacity,
+            background: false,
+            writing: None,
             workspace,
             input_records: 0,
             next_run_index: 0,
             runs: Catalog::default(),
             buffer: RunBuffer::default(),
             codec,
+            tracker: PhantomData,
             record: PhantomData,
         })
+    }
+
+    /// Write full runs on a thread of their own, so that the caller can go on.
+    /// Both buffers together stay within the capacity of the sorter.
+    pub(crate) fn in_background(mut self, enabled: bool) -> Self {
+        self.background = enabled;
+        self
     }
 
     pub fn push(&mut self, record: R) -> Result<(), ExternalSortError> {
@@ -1322,16 +1415,22 @@ where
             .input_records
             .checked_add(1)
             .ok_or(ExternalSortError::CounterOverflow("record count"))?;
-        let growth = match self
-            .buffer
-            .growth(len, self.run_bytes, self.capacity.limit_bytes())
-        {
-            Some(growth) => growth,
-            None => {
-                self.spill()?;
+        let growth = loop {
+            // The previous run keeps its share until the rest is used up.
+            // Runs therefore end at the same records at any writing speed.
+            let free =
+                self.capacity.limit_bytes() - self.writing.as_ref().map_or(0, |run| run.bytes);
+            if let Some(growth) = self.buffer.growth(len, self.run_bytes, free) {
+                break growth;
+            }
+            if self.writing.is_some() {
+                self.collect_run()?;
+            } else if self.buffer.records.is_empty() {
                 // A single row can fill the entire workspace. The writer
                 // streams raw bytes if its compression buffers do not fit.
-                (1, len)
+                break (1, len);
+            } else {
+                self.write_buffer(self.background, needed)?;
             }
         };
         self.buffer
@@ -1352,33 +1451,45 @@ where
         Ok(self.workspace.run_path(generation, index))
     }
 
+    /// Write all buffered records and wait for the completed run.
     pub(crate) fn spill(&mut self) -> Result<(), ExternalSortError> {
+        self.collect_run()?;
         if self.buffer.records.is_empty() {
-            self.buffer = RunBuffer::default();
             return Ok(());
         }
-        self.buffer.sort();
+        self.write_buffer(false, 0)
+    }
+
+    fn write_buffer(&mut self, background: bool, next_row: usize) -> Result<(), ExternalSortError> {
+        debug_assert!(self.writing.is_none());
         let path = self.next_run_path(0)?;
-        let mut writer = SpillWriter::create(
-            &self.workspace,
-            path,
-            &self.capacity,
-            self.buffer.data.len(),
-            self.buffer.bytes(),
-        )?;
-        let data = &self.buffer.data;
-        for record in &self.buffer.records {
-            crate::runtime::cancel::check().map_err(|_| ExternalSortError::Cancelled)?;
-            writer.write_record(
-                record.key(data),
-                record.tie(data),
-                record.ordinal,
-                record.payload(data),
-            )?;
+        let buffer = std::mem::take(&mut self.buffer);
+        let capacity = self.capacity;
+        // If even the next row would block, write inline. The same bound
+        // covers the smaller uncompressed writer on low-memory paths.
+        let bytes = buffer.bytes().saturating_add(writer_bytes() + WRITER_STACK);
+        if !background || bytes > capacity.limit_bytes() - next_row {
+            let run = write_run(buffer, &self.workspace, path, &capacity)?;
+            return self.runs.push(&self.workspace, run);
         }
-        let run = writer.finish()?;
-        self.buffer = RunBuffer::default();
-        self.runs.push(&self.workspace, run)?;
+        let workspace = self.workspace.clone();
+        let run = thread::Builder::new()
+            .name("sort-writer".into())
+            .stack_size(WRITER_STACK)
+            .spawn(move || write_run(buffer, &workspace, path, &capacity))
+            .map_err(|e| io_error("start writer", &self.workspace.path, e))?;
+        self.writing = Some(Writing { run, bytes });
+        Ok(())
+    }
+
+    pub(crate) fn collect_run(&mut self) -> Result<(), ExternalSortError> {
+        if let Some(writing) = self.writing.take() {
+            let run = writing
+                .run
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+            self.runs.push(&self.workspace, run)?;
+        }
         Ok(())
     }
 
@@ -1387,7 +1498,7 @@ where
     }
 
     pub(crate) fn is_in_memory(&self) -> bool {
-        self.runs.is_empty()
+        self.runs.is_empty() && self.writing.is_none()
     }
 
     #[cfg(test)]
@@ -1430,6 +1541,12 @@ where
         mode: ReadMode,
         mut consume: impl FnMut(&C, &[u8], &[u8], &[u8]) -> Result<(), ExternalSortError>,
     ) -> Result<(), ExternalSortError> {
+        self.collect_run()?;
+        // A run that could not be written took its rows with it. Its error
+        // has been returned already, but must not turn into a partial result.
+        if self.runs.records() + self.buffer.records.len() as u64 != self.input_records {
+            return Err(corrupt(&self.workspace.path, "sort record count mismatch"));
+        }
         if self.is_in_memory() {
             self.buffer.sort();
             let data = &self.buffer.data;
@@ -1437,7 +1554,7 @@ where
                 crate::runtime::cancel::check().map_err(|_| ExternalSortError::Cancelled)?;
                 consume(&self.codec, row.key(data), row.tie(data), row.payload(data))?;
             }
-            return self.workspace.close();
+            return self.close();
         }
 
         let fan_in = self.merge_width();
@@ -1480,7 +1597,13 @@ where
         if count != self.input_records {
             return Err(corrupt(&self.workspace.path, "sort record count mismatch"));
         }
-        self.workspace.close()
+        self.close()
+    }
+
+    fn close(&mut self) -> Result<(), ExternalSortError> {
+        Arc::get_mut(&mut self.workspace)
+            .expect("the writer has been joined")
+            .close()
     }
 }
 
@@ -1575,7 +1698,7 @@ impl MergeCost {
 fn merge_to_run(
     runs: &[RunMeta],
     memory_budget: &Capacity,
-    workspace: &Workspace<'_>,
+    workspace: &Workspace,
     next_run_index: &mut u64,
     generation: u32,
 ) -> Result<RunMeta, ExternalSortError> {
@@ -1616,7 +1739,7 @@ enum ReadMode {
 }
 
 fn merge_to_sink(
-    workspace: &Workspace<'_>,
+    workspace: &Workspace,
     tail: &RunBuffer,
     runs: &[RunMeta],
     mode: ReadMode,
@@ -1683,7 +1806,7 @@ fn merge_to_sink(
 }
 
 fn drain_one(
-    workspace: &Workspace<'_>,
+    workspace: &Workspace,
     run: &RunMeta,
     mode: ReadMode,
     emit: &mut impl FnMut(&[u8], &[u8], &[u8]) -> Result<(), ExternalSortError>,
