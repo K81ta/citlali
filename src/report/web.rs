@@ -1,7 +1,6 @@
 //! The shared offline report envelope. Only trusted, bundled source is executable.
 use super::escape_html;
 use crate::fragment_record::{AdapterKit, SelectionMode};
-use std::fmt::Write as _;
 
 pub(crate) fn count(value: u64) -> String {
     let digits = value.to_string();
@@ -42,28 +41,48 @@ pub(crate) fn adapter_label(kit: &str) -> String {
 }
 
 /// Rows of a label and a value, both HTML.
-pub(crate) fn table(html: &mut String, rows: &[(String, String)]) {
-    html.push_str("<div class=\"scroll\"><table><tbody>");
+pub(crate) fn table<L: std::fmt::Display, V: std::fmt::Display>(
+    html: &mut impl std::fmt::Write,
+    rows: impl IntoIterator<Item = (L, V)>,
+) -> std::fmt::Result {
+    html.write_str("<div class=\"scroll\"><table><tbody>")?;
     for (label, value) in rows {
         write!(
             html,
             "<tr><th scope=\"row\">{label}</th><td>{value}</td></tr>"
-        )
-        .unwrap();
+        )?;
     }
-    html.push_str("</tbody></table></div>");
+    html.write_str("</tbody></table></div>")
+}
+
+pub(crate) fn files<'a>(
+    html: &mut impl std::fmt::Write,
+    files: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+) -> std::fmt::Result {
+    struct Link<'a>(&'a str);
+    impl std::fmt::Display for Link<'_> {
+        fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let file = escape_html(self.0);
+            write!(out, r#"<a href="{file}"><code>{file}</code></a>"#)
+        }
+    }
+    table(
+        html,
+        files
+            .into_iter()
+            .filter_map(|(label, file)| Some((label, Link(file?)))),
+    )
 }
 
 /// Columns of numbers. The first column holds the row labels.
-pub(crate) fn number_table(html: &mut String, head: &[&str], rows: &[Vec<String>]) {
-    number_rows(html, head, rows.iter().map(|row| (&row[0], &row[1..]))).unwrap();
-}
-
-pub(crate) fn number_rows<L: std::fmt::Display, V: AsRef<[String]>>(
+pub(crate) fn number_rows<L: std::fmt::Display, V: IntoIterator>(
     html: &mut impl std::fmt::Write,
     head: &[&str],
     rows: impl IntoIterator<Item = (L, V)>,
-) -> std::fmt::Result {
+) -> std::fmt::Result
+where
+    V::Item: std::fmt::Display,
+{
     html.write_str(r#"<div class="scroll"><table class="num"><thead><tr>"#)?;
     for name in head {
         write!(html, r#"<th scope="col">{name}</th>"#)?;
@@ -71,7 +90,7 @@ pub(crate) fn number_rows<L: std::fmt::Display, V: AsRef<[String]>>(
     html.write_str("</tr></thead><tbody>")?;
     for (label, values) in rows {
         write!(html, r#"<tr><th scope="row">{label}</th>"#)?;
-        for value in values.as_ref() {
+        for value in values {
             write!(html, "<td>{value}</td>")?;
         }
         html.write_str("</tr>")?;

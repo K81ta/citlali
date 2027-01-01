@@ -1,5 +1,5 @@
 //! Placement, paired evidence, and confidence through the command line.
-use crate::support::{cli, cli_workflow as workflow, sequence};
+use crate::support::{bam, cli, cli_workflow as workflow, sequence};
 
 use citlali::reference::CanonicalReference;
 use cli::{binary, command as run, failure, prepare, prepare_output as prepare_command};
@@ -62,14 +62,27 @@ fn run_mate_gap_case(
         cli::assert_success(&run_read("dna", &index, reads, &out, &flags));
         let gap_report = read_report(&out, "run")["mapping_summary"]["max_mate_gap"].clone();
         assert_eq!(gap_report, limit.unwrap_or("1000").parse::<u64>().unwrap());
-        let mut bam = noodles_bam::io::reader::Builder
-            .build_from_path(out.join("alignments.bam"))
-            .unwrap();
-        bam.read_header().unwrap();
-        let records = bam.records().collect::<Result<Vec<_>, _>>().unwrap();
-        assert_eq!(records.len(), 2);
+        let records = bam::pair(&out.join("alignments.bam"));
+        // The unsequenced gap contributes to TLEN on one contig, never to a
+        // deletion in either mate, even when the configured gap is exceeded.
+        let span = if separate_contigs {
+            0
+        } else {
+            i32::try_from(left.len() + gap + right.len()).unwrap()
+        };
         for (i, r) in records.iter().enumerate() {
             assert!(!r.flags().is_unmapped());
+            assert_eq!(r.flags().is_first_segment(), i == 0);
+            assert_eq!(r.template_length(), [span, -span][i]);
+            let cigar = r.cigar();
+            let mut ops = cigar.iter();
+            let op = ops.next().unwrap().unwrap();
+            assert_eq!(
+                op.kind(),
+                noodles_sam::alignment::record::cigar::op::Kind::Match
+            );
+            assert_eq!(op.len(), [left.len(), right.len()][i]);
+            assert!(ops.next().is_none());
             assert_eq!(
                 r.reference_sequence_id().unwrap().unwrap(),
                 usize::from(i == 1 && separate_contigs)
@@ -403,11 +416,7 @@ fn ambiguous_reads_keep_the_same_candidate_on_both_strands() {
             .unwrap(),
     );
 
-    let mut bam = noodles_bam::io::reader::Builder
-        .build_from_path(output.join("alignments.bam"))
-        .unwrap();
-    bam.read_header().unwrap();
-    let records: Vec<_> = bam.records().map(Result::unwrap).collect();
+    let records = bam::records(&output.join("alignments.bam"));
     assert_eq!(records.len(), 2);
     assert_eq!(records[0].mapping_quality(), records[1].mapping_quality());
     for record in records {
@@ -538,14 +547,8 @@ fn genomic_tails_distinguish_copies_with_a_perfect_bisulfite_overlap() {
         &output,
         &["--direction", "directional"],
     ));
-    let mut bam = noodles_bam::io::reader::Builder
-        .build_from_path(output.join("alignments.bam"))
-        .unwrap();
-    bam.read_header().unwrap();
-    let starts: Vec<_> = bam
-        .records()
-        .map(|record| usize::from(record.unwrap().alignment_start().unwrap().unwrap()))
-        .collect();
+    let starts = bam::pair(&output.join("alignments.bam"))
+        .map(|record| record.alignment_start().unwrap().unwrap().get());
     assert_eq!(starts, [1, start + 1]);
     let report = read_report(&output, "run");
     assert_eq!(
@@ -599,11 +602,7 @@ fn repetitive_seeds_retain_their_raw_offsets_after_reference_supported_read_thro
     assert_eq!(counts["physical"]["short_insert"], 1);
     assert_eq!(counts["equal_best_distinct_identity"], 0);
     assert_eq!(report["mapping_summary"]["mapped"], 0);
-    let mut bam = noodles_bam::io::reader::Builder
-        .build_from_path(output.join("alignments.bam"))
-        .unwrap();
-    bam.read_header().unwrap();
-    assert_unplaced_pair(&bam.records().map(Result::unwrap).collect::<Vec<_>>());
+    assert_unplaced_pair(&bam::pair(&output.join("alignments.bam")));
 }
 
 #[test]
@@ -646,12 +645,7 @@ fn copied_primers_cannot_establish_a_genomic_insert() {
                 "AGATCGGAAGAGC",
             ],
         ));
-        let mut bam = noodles_bam::io::reader::Builder
-            .build_from_path(output.join("alignments.bam"))
-            .unwrap();
-        bam.read_header().unwrap();
-        let records: Vec<_> = bam.records().map(Result::unwrap).collect();
-        assert_eq!(records.len(), 2);
+        let records = bam::pair(&output.join("alignments.bam"));
         for record in records {
             assert_eq!(!record.flags().is_unmapped(), expected_mapped, "{name}");
         }
@@ -1832,33 +1826,39 @@ fn run_winner_case(
     let header = bam.read_header().unwrap();
     let records: Vec<_> = bam.record_bufs(&header).map(Result::unwrap).collect();
     assert_eq!(records.len(), 2);
-    let placed = [0, 1].map(|mate| {
-        saved
-            .sources
-            .iter()
-            .any(|s| s.intervals.iter().any(|i| i.read_start[mate].is_some()))
+    assert!(reader.next_record().unwrap().is_none());
+    let sources = [0, 1].map(|mate| {
+        saved.sources.iter().find(|source| {
+            source
+                .intervals
+                .iter()
+                .any(|i| i.read_start[mate].is_some())
+        })
     });
-    let paired = placed == [true, true] && saved.sources.len() == 1;
+    let paired = sources.iter().all(Option::is_some) && saved.sources.len() == 1;
+    let mut seen = [false; 2];
     let mut spans = [0..0, 0..0];
     for read in records {
         let reverse = read.flags().is_reverse_complemented();
         let mate = usize::from(read.flags().is_last_segment());
-        assert_eq!(read.flags().is_unmapped(), !placed[mate]);
-        assert_eq!(read.flags().is_mate_unmapped(), !placed[1 - mate]);
+        assert!(read.flags().is_segmented());
+        assert_eq!(read.flags().is_first_segment(), mate == 0);
+        assert!(!seen[mate], "duplicate mate in {name}");
+        seen[mate] = true;
+        assert_eq!(read.flags().is_unmapped(), sources[mate].is_none());
+        assert_eq!(read.flags().is_mate_unmapped(), sources[1 - mate].is_none());
         assert_eq!(read.flags().is_properly_segmented(), paired);
-        if !placed[mate] {
+        let Some(source) = sources[mate] else {
             assert!(read.cigar().as_ref().is_empty());
             assert_eq!(read.mapping_quality().unwrap().get(), 0);
-            assert_eq!(read.alignment_start().is_some(), placed[1 - mate]);
+            assert_eq!(
+                read.alignment_start().is_some(),
+                sources[1 - mate].is_some()
+            );
             assert_eq!(read.alignment_start(), read.mate_alignment_start());
             continue;
-        }
+        };
         assert_eq!(reverse, mate == 1);
-        let source = saved
-            .sources
-            .iter()
-            .find(|s| s.intervals.iter().any(|i| i.read_start[mate].is_some()))
-            .unwrap();
         let mut intervals = source
             .intervals
             .iter()

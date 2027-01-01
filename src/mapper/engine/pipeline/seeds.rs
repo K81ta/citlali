@@ -374,7 +374,7 @@ impl Pipeline {
             #[cfg(feature = "diagnostics")]
             if let Some(truth) = crate::diagnostics::TrueFragment::find(job.raw.r1().identity()) {
                 for q in &mut job.parts {
-                    q.inject(&truth, ctx);
+                    q.inject(truth, ctx);
                 }
             }
         }

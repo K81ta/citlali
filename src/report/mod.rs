@@ -527,6 +527,17 @@ mod tests {
     }
 
     #[test]
+    fn html_propagates_a_short_write_inside_the_static_summary() {
+        let report = test_report();
+        let expected = html::render(&report);
+        let limit = expected.find("Mapped without tie").unwrap() + 1;
+        let mut prefix = vec![0; limit];
+        let error = html::write(&mut prefix.as_mut_slice(), &report).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WriteZero);
+        assert_eq!(prefix, &expected.as_bytes()[..limit]);
+    }
+
+    #[test]
     fn html_renders_typed_values_and_escapes_untrusted_metadata() {
         let report = test_report();
         let html = html::render(&report);

@@ -133,9 +133,6 @@ impl<'a> CxReportWriter<'a> {
             CytosineContext::Chh => "CHH",
             CytosineContext::Unresolved => return Ok(()),
         };
-        if methylated + unmethylated == 0 {
-            return Ok(());
-        }
         let contig = self.contigs.get(key.contig_id)?;
         let Some(cytosine) = self.bases.at(contig, key.reference_coordinate)? else {
             return Ok(());

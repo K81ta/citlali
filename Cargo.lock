@@ -105,6 +105,7 @@ dependencies = [
  "crc32fast",
  "crossbeam-channel",
  "flate2",
+ "itoa",
  "md5",
  "memmap2",
  "mimalloc",

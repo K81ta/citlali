@@ -1,5 +1,5 @@
 //! Conversion alone must not decide which molecules contribute methylation calls.
-use crate::support::{cli, cli_workflow as workflow, sequence};
+use crate::support::{bam, cli, cli_workflow as workflow, sequence};
 use std::{fs, io::Read, path::Path, process::Command};
 
 fn run(root: &Path, args: &[&str]) {
@@ -234,11 +234,7 @@ fn paired_non_cpg_retention_does_not_resolve_a_converted_tie() {
             &out,
             &["-d", "directional", "-e", "bam,cx-report"],
         ));
-        let mut bam = noodles_bam::io::reader::Builder
-            .build_from_path(out.join("alignments.bam"))
-            .unwrap();
-        bam.read_header().unwrap();
-        let records: Vec<_> = bam.records().map(Result::unwrap).collect();
+        let records = bam::pair(&out.join("alignments.bam"));
         let qualities: Vec<_> = records
             .iter()
             .map(|r| r.mapping_quality().unwrap().get())
@@ -308,11 +304,7 @@ fn single_end_directional_retention_does_not_move_a_tied_bam_record() {
                 "bam,cx-report",
             ],
         );
-        let mut bam = noodles_bam::io::reader::Builder
-            .build_from_path(out.join("alignments.bam"))
-            .unwrap();
-        bam.read_header().unwrap();
-        let records: Vec<_> = bam.records().map(Result::unwrap).collect();
+        let records = bam::records(&out.join("alignments.bam"));
         assert_eq!(records.len(), 1, "{name}");
         assert_eq!(records[0].mapping_quality().unwrap().get(), 0, "{name}");
         placements.push((
@@ -503,13 +495,7 @@ fn a_conversion_rival_beyond_four_decoys_withholds_methylation_calls() {
             &root.join("out"),
             &["-d", "directional", "-e", "bam,coverage,cx-report"],
         ));
-        let mut bam = noodles_bam::io::reader::Builder
-            .build_from_path(root.join("out/alignments.bam"))
-            .unwrap();
-        bam.read_header().unwrap();
-        let mut records = bam.records();
-        for _ in 0..2 {
-            let record = records.next().unwrap().unwrap();
+        for record in bam::pair(&root.join("out/alignments.bam")) {
             assert_eq!(record.flags().is_unmapped(), with_rival);
             assert_eq!(record.flags().is_mate_unmapped(), with_rival);
             assert_eq!(
@@ -526,7 +512,6 @@ fn a_conversion_rival_beyond_four_decoys_withholds_methylation_calls() {
                 assert!(mapq >= 20);
             }
         }
-        assert!(records.next().is_none());
         for file in ["methylation.cov.gz", "methylation.CX_report.txt.gz"] {
             let mut report = String::new();
             flate2::read::MultiGzDecoder::new(fs::File::open(root.join("out").join(file)).unwrap())
@@ -890,20 +875,12 @@ fn rescued_r2(
         reference[start..start + copy.len()].copy_from_slice(copy);
     }
     run_pair(root, &reference, &left, read);
-    let mut bam = noodles_bam::io::reader::Builder
-        .build_from_path(root.join("out/alignments.bam"))
-        .unwrap();
-    bam.read_header().unwrap();
-    let records: Vec<_> = bam.records().map(Result::unwrap).collect();
-    assert_eq!(records.len(), 2);
-    let r1 = records
-        .iter()
-        .find(|r| r.flags().is_first_segment())
-        .unwrap();
-    let r2 = records
-        .iter()
-        .find(|r| r.flags().is_last_segment())
-        .unwrap();
+    let records = bam::pair(&root.join("out/alignments.bam"));
+    let [r1, r2] = if records[0].flags().is_first_segment() {
+        [&records[0], &records[1]]
+    } else {
+        [&records[1], &records[0]]
+    };
     assert!(!r1.flags().is_unmapped() && !r2.flags().is_mate_unmapped());
     assert_eq!(r1.alignment_start().unwrap().unwrap().get(), 1);
     assert_eq!(r1.flags().is_mate_unmapped(), expected.is_none());

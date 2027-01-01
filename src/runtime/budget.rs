@@ -159,15 +159,16 @@ where
     let (v2_path, v1_memory_path) = parse_cgroup_membership(membership);
     let mut limit = None;
     for line in mountinfo.lines() {
-        let fields = line.split_whitespace().collect::<Vec<_>>();
-        let Some(separator) = fields.iter().position(|field| *field == "-") else {
+        let mut fields = line.split_whitespace();
+        let (Some(root), Some(mount_point)) = (fields.nth(3), fields.next()) else {
             continue;
         };
-        if separator < 5 || fields.len() <= separator + 3 {
+        if !fields.any(|field| field == "-") {
             continue;
         }
-        let fs_type = fields[separator + 1];
-        let super_options = fields[separator + 3];
+        let (Some(fs_type), Some(super_options)) = (fields.next(), fields.nth(1)) else {
+            continue;
+        };
         let membership_path = if fs_type == "cgroup2" {
             v2_path
         } else if fs_type == "cgroup"
@@ -182,8 +183,8 @@ where
         let Some(membership_path) = membership_path else {
             continue;
         };
-        let root = decode_mountinfo_path(fields[3]);
-        let mount_point = decode_mountinfo_path(fields[4]);
+        let root = decode_mountinfo_path(root);
+        let mount_point = decode_mountinfo_path(mount_point);
         let Some(current_dir) = cgroup_mount_path(&root, &mount_point, membership_path) else {
             continue;
         };
@@ -206,14 +207,10 @@ fn parse_cgroup_membership(text: &str) -> (Option<&str>, Option<&str>) {
     let mut v2 = None;
     let mut v1_memory = None;
     for line in text.lines() {
-        let mut parts = line.splitn(3, ':');
-        let Some(_hierarchy) = parts.next() else {
+        let Some((_, rest)) = line.split_once(':') else {
             continue;
         };
-        let Some(controllers) = parts.next() else {
-            continue;
-        };
-        let Some(path) = parts.next() else {
+        let Some((controllers, path)) = rest.split_once(':') else {
             continue;
         };
         if !path.starts_with('/') {
@@ -242,7 +239,7 @@ fn decode_mountinfo_path(field: &str) -> PathBuf {
     while index < bytes.len() {
         if bytes[index] == b'\\' && index + 3 < bytes.len() {
             let digits = &bytes[index + 1..index + 4];
-            if digits.iter().all(|byte| matches!(*byte, b'0'..=b'7')) {
+            if matches!(digits, [b'0'..=b'3', b'0'..=b'7', b'0'..=b'7']) {
                 let value = (digits[0] - b'0') * 64 + (digits[1] - b'0') * 8 + (digits[2] - b'0');
                 decoded.push(value);
                 index += 4;
@@ -272,7 +269,7 @@ fn cgroup_mount_path(
 #[cfg(target_os = "linux")]
 fn hierarchy_cgroup_limit<F>(
     mount_point: &std::path::Path,
-    mut current_dir: PathBuf,
+    current_dir: PathBuf,
     file_name: &str,
     read_file: &mut F,
 ) -> Option<u64>
@@ -292,40 +289,37 @@ where
     } else {
         "memory.usage_in_bytes"
     };
-    let leaf = current_dir.clone();
-    let leaf_usage = read_file(&leaf.join(usage))
-        .as_deref()
-        .and_then(parse_cgroup_limit);
-    let leaf_cache = read_file(&leaf.join("memory.stat"))
-        .as_deref()
-        .and_then(clean_inactive_file);
-    loop {
-        if let Some(value) = read_file(&current_dir.join(file_name))
+    let mut leaf = None;
+    for dir in current_dir.ancestors() {
+        if let Some(value) = read_file(&dir.join(file_name))
             .as_deref()
             .and_then(parse_cgroup_limit)
         {
-            let siblings = if current_dir == leaf {
+            let siblings = if dir == current_dir {
                 0
             } else {
-                let charged = read_file(&current_dir.join(usage))
-                    .as_deref()
-                    .and_then(parse_cgroup_limit)
-                    .zip(leaf_usage)
-                    .map_or(0, |(parent, own)| parent.saturating_sub(own));
-                let cache = read_file(&current_dir.join("memory.stat"))
-                    .as_deref()
-                    .and_then(clean_inactive_file)
-                    .zip(leaf_cache)
-                    .map_or(0, |(parent, own)| parent.saturating_sub(own));
-                charged.saturating_sub(cache)
+                // A finite ancestor charges the whole subtree. Subtract
+                // our own usage once and discount only clean sibling cache.
+                let mut sample = |path: &std::path::Path| {
+                    let used = read_file(&path.join(usage))
+                        .as_deref()
+                        .and_then(parse_cgroup_limit);
+                    let clean = read_file(&path.join("memory.stat"))
+                        .as_deref()
+                        .and_then(clean_inactive_file);
+                    (used, clean)
+                };
+                let own = *leaf.get_or_insert_with(|| sample(&current_dir));
+                let (used, clean) = sample(dir);
+                let delta = |parent: Option<u64>, local| {
+                    parent.zip(local).map_or(0, |(p, l)| p.saturating_sub(l))
+                };
+                delta(used, own.0).saturating_sub(delta(clean, own.1))
             };
             let available = value.saturating_sub(siblings);
             limit = Some(limit.map_or(available, |current: u64| current.min(available)));
         }
-        if current_dir == mount_point {
-            break;
-        }
-        if !current_dir.pop() {
+        if dir == mount_point {
             break;
         }
     }
@@ -334,11 +328,8 @@ where
 
 #[cfg(target_os = "linux")]
 fn parse_cgroup_limit(value: &str) -> Option<u64> {
-    let value = value.trim();
-    if value == "max" {
-        return None;
-    }
     value
+        .trim()
         .parse::<u64>()
         .ok()
         .filter(|&bytes| bytes < (1_u64 << 60))
@@ -471,6 +462,25 @@ mod tests {
         assert_eq!(plan.budget_bytes, 12_000_000_000);
         assert_eq!(plan.source, MemoryBudgetSource::Cgroup);
         assert_eq!(plan_budget(Some(1000), limit).unwrap().budget_bytes, 1000);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn leaf_only_limit_needs_no_usage_snapshot() {
+        let limit = linux_cgroup_memory_limit_from(
+            "0::/job",
+            "1 2 0:1 / /cg rw - cgroup2 cgroup rw",
+            |path| match path.to_str().unwrap() {
+                "/cg/job/memory.max" => Some("4096".into()),
+                "/cg/memory.max" => Some("max".into()),
+                _ => panic!("unexpected usage read: {}", path.display()),
+            },
+        );
+        assert_eq!(limit, Some(4096));
+        assert_eq!(
+            decode_mountinfo_path(r"/cg/a\040b\777"),
+            PathBuf::from(r"/cg/a b\777")
+        );
     }
 
     #[cfg(target_os = "linux")]

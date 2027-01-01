@@ -1,5 +1,6 @@
 use super::molecule::{EvidenceDirection, RawCycleEvidence};
 use crate::fragment_record::RawObservationKey;
+#[cfg(test)]
 use crate::input::ReadRole;
 use crate::methylation::{context::Conversion, CytosineContext};
 use crate::report::qc::{Counters, Rows};
@@ -65,13 +66,13 @@ impl<'a> MbiasAccumulator<'a> {
     ) -> Result<Self, String> {
         Ok(Self(Counters::new(config, memory, tracker)?))
     }
-    fn record(
+    pub(super) fn observe(
         &mut self,
-        series: usize,
         raw: RawObservationKey,
         context: CytosineContext,
         chemistry: Conversion,
         direction: EvidenceDirection,
+        reached_length: Option<u64>,
     ) -> Result<(), String> {
         let context = match context {
             CytosineContext::Cg => 0,
@@ -79,41 +80,25 @@ impl<'a> MbiasAccumulator<'a> {
             CytosineContext::Chh => 2,
             CytosineContext::Unresolved => return Ok(()),
         };
-        let mate = match raw.role {
-            ReadRole::R1 => 0,
-            ReadRole::R2 => 1,
-        };
         let offset = match (chemistry, direction) {
             (Conversion::C2T, EvidenceDirection::Methylated) => 0,
             (Conversion::C2T, EvidenceDirection::Unmethylated) => 1,
             (Conversion::G2A, EvidenceDirection::Methylated) => 2,
             (Conversion::G2A, EvidenceDirection::Unmethylated) => 3,
         };
-        self.0.increment(
-            series,
-            raw.raw_offset
-                .checked_add(1)
-                .ok_or("M-bias cycle overflow")?,
-            (mate * 3 + context) * 4 + offset,
-        )
-    }
-    pub(super) fn observe(
-        &mut self,
-        raw: RawObservationKey,
-        context: CytosineContext,
-        chemistry: Conversion,
-        direction: EvidenceDirection,
-    ) -> Result<(), String> {
-        self.record(0, raw, context, chemistry, direction)
-    }
-    pub(super) fn observe_far_end(
-        &mut self,
-        position: RawObservationKey,
-        context: CytosineContext,
-        chemistry: Conversion,
-        direction: EvidenceDirection,
-    ) -> Result<(), String> {
-        self.record(1, position, context, chemistry, direction)
+        let column = (raw.role.index() * 3 + context) * 4 + offset;
+        let cycle = raw
+            .raw_offset
+            .checked_add(1)
+            .ok_or("M-bias cycle overflow")?;
+        self.0.increment(0, cycle, column)?;
+        // Both series are one-based. Bases beyond the fragment have no far cycle.
+        if let Some(length) = reached_length
+            && raw.raw_offset < length
+        {
+            self.0.increment(1, length - raw.raw_offset, column)?;
+        }
+        Ok(())
     }
     pub(super) fn into_data(self) -> Result<MbiasData, String> {
         let [pre, far] = self.0.finish()?;
@@ -147,7 +132,10 @@ mod tests {
                             EvidenceDirection::Methylated,
                             EvidenceDirection::Unmethylated,
                         ] {
-                            total.observe(raw, context, chem, direction).unwrap();
+                            let length = (role == ReadRole::R2).then_some(512);
+                            total
+                                .observe(raw, context, chem, direction, length)
+                                .unwrap();
                             super::super::molecule::add_cycle_evidence(
                                 &mut expected,
                                 raw,
@@ -155,10 +143,11 @@ mod tests {
                                 chem,
                                 direction,
                             );
-                            if raw_offset % 2 == 0 && role == ReadRole::R2 {
-                                total
-                                    .observe_far_end(raw, context, chem, direction)
-                                    .unwrap();
+                            if role == ReadRole::R2 && raw_offset < 512 {
+                                let raw = RawObservationKey {
+                                    role,
+                                    raw_offset: 511 - raw_offset,
+                                };
                                 super::super::molecule::add_cycle_evidence(
                                     &mut far, raw, context, chem, direction,
                                 );
@@ -192,7 +181,8 @@ mod tests {
                 raw,
                 CytosineContext::Cg,
                 Conversion::C2T,
-                EvidenceDirection::Methylated
+                EvidenceDirection::Methylated,
+                None
             )
             .is_err());
         assert_eq!(

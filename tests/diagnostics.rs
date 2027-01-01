@@ -1,5 +1,7 @@
 //! The benchmark trace must describe the production result, not a second one.
 #![cfg(feature = "diagnostics")]
+#[path = "support/bam.rs"]
+mod bam;
 #[path = "support/cli.rs"]
 mod cli;
 #[path = "support/sequence.rs"]
@@ -144,7 +146,12 @@ fn call_totals(run: &Path) -> Sites {
     {
         let f: Vec<_> = line.split('\t').collect();
         let site = (f[3].to_owned(), f[4].parse().unwrap());
-        sites.entry(site).or_default()[usize::from(f[6] == "U")] += 1;
+        let state = match f[6] {
+            "M" => 0,
+            "U" => 1,
+            other => panic!("unexpected methylation state {other}"),
+        };
+        sites.entry(site).or_default()[state] += 1;
     }
     sites
 }
@@ -219,9 +226,19 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
     diagnose(root, "many", &["-t", "4"]);
 
     let [production, one, many] = ["production", "one", "many"].map(|name| root.join(name));
+    // Each invocation contributes its own @PG command line to the BAM.
+    let expected_bam = bam::content(&production.join("alignments.bam"));
+    for run in [&one, &many] {
+        assert_eq!(expected_bam, bam::content(&run.join("alignments.bam")));
+    }
     for name in ["mapping.citlali-fragments", "methylation.cov.gz"] {
         let expected = fs::read(production.join(name)).unwrap();
-        assert!(expected == fs::read(one.join(name)).unwrap(), "{name}");
+        for run in [&one, &many] {
+            assert!(
+                expected == fs::read(run.join(name)).unwrap(),
+                "{run:?}/{name}"
+            );
+        }
     }
     for name in [
         "stage_trace.jsonl.gz",
@@ -254,8 +271,15 @@ fn trace_reproduces_the_production_run_and_its_coverage() {
     assert!(calls.values().flatten().sum::<u64>() > 100);
     assert_eq!(calls, coverage(&one));
     let summary = summary(&one);
-    assert_eq!(summary["cov_gz_parity"]["identical"], true);
-    assert_eq!(summary["cov_gz_parity"]["mismatched_sites"], 0);
+    let mu = [0, 1].map(|state| calls.values().map(|counts| counts[state]).sum::<u64>());
+    assert_eq!(summary["cpg_calls"]["calls"], mu.iter().sum::<u64>());
+    assert_eq!(
+        summary["cov_gz_parity"],
+        serde_json::json!({
+            "identical": true, "mismatched_sites": 0, "sites": calls.len(),
+            "coverage_mu": mu, "molecule_calls_mu": mu,
+        })
+    );
     assert_eq!(summary["fragment_counts"]["injected_anchors"], 0);
 
     let trace = trace(&one);
@@ -529,8 +553,13 @@ fn repeated_mate_placements_reach_the_anchor_budget() {
     };
     assert!(witnesses(&observed[0]) > 1);
     assert!(witnesses(&enlarged[0]) > witnesses(&observed[0]));
-    for record in [&observed[0], &enlarged[0]] {
-        assert_unplaced_tie(record);
+    for (dir, records) in [("trace", observed), ("enlarged", enlarged)] {
+        assert_eq!(records.len(), 1);
+        assert_unplaced_tie(&records[0]);
+        for read in bam::pair(&root.join(dir).join("alignments.bam")) {
+            assert!(read.flags().is_unmapped());
+            assert!(read.cigar().is_empty());
+        }
     }
 }
 
@@ -541,14 +570,18 @@ fn injected_diagonal_is_scored_for_a_read_shorter_than_an_index_key() {
     fs::write(root.join("ref.fa"), ">chrA\nAAAAAGTACGTTACCGTTAAGGGGG\n").unwrap();
     fs::write(
         root.join("read.fq"),
-        "@short\nGTACGTTACCGTTAAG\n+\nIIIIIIIIIIIIIIII\n",
+        concat!(
+            "@short\nGTACGTTACCGTTAAG\n+\nIIIIIIIIIIIIIIII\n",
+            "@unknown-tail\nGTACGTTACCGTTAAG\n+\nIIIIIIIIIIIIIIII\n",
+        ),
     )
     .unwrap();
     let file = fs::File::create(root.join("truth.tsv.gz")).unwrap();
     let mut table = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
     writeln!(
         table,
-        "read_name\ttrue_fragment_len\tsegments\nshort\t16\tchrA:5-21:+:C2T:16="
+        "read_name\ttrue_fragment_len\tsegments\nshort\t16\tchrA:5-21:+:C2T:16=\n\
+         unknown-tail\t17\tchrA:5-21:+:C2T:16=;missing:0-1:+:C2T:1="
     )
     .unwrap();
     table.finish().unwrap();
@@ -572,6 +605,10 @@ fn injected_diagonal_is_scored_for_a_read_shorter_than_an_index_key() {
         }
         run(env!("CARGO_BIN_EXE_citlali-bench-diag"), root, &args);
         let trace = trace(&root.join(out));
+        assert_eq!(trace.len(), 2);
+        // A missing contig invalidates even the known, observable prefix.
+        assert_eq!(trace[1]["name"], "unknown-tail");
+        assert_eq!(trace[1]["report"]["mapped"], false);
         let report = &trace[0]["report"];
         assert_eq!(report["mapped"], injected);
         if injected {

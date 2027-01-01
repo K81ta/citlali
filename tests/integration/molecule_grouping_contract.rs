@@ -15,7 +15,7 @@ use std::io::Read;
 use std::path::Path;
 
 use crate::fragment_record;
-use crate::support::cli;
+use crate::support::{bam, cli, sequence::reverse_complement};
 use fragment_record::{columns, other, record, set_columns, set_mapq, source, Column};
 
 fn unavailable_keys(summary: &WorkflowSummary) -> u64 {
@@ -178,6 +178,7 @@ fn coordinate_groups_split_chemistry_and_preserve_calls_across_spill_settings() 
         )
         .read_to_string(&mut coverage)
         .unwrap();
+        assert_eq!(coverage.lines().count(), 12);
         for row in coverage.lines() {
             let fields: Vec<_> = row.split('\t').collect();
             assert_eq!(fields[4], "1");
@@ -744,6 +745,7 @@ fn coordinate_uses_ranked_representative_while_none_keeps_individual_fragments()
         }
         let (none, membership, summary) =
             export_fixture(&records, MoleculeGroupingPolicy::None, false);
+        assert_eq!(none.lines().count(), 5);
         assert!(!none.lines().any(|row| row.starts_with("chr1\t1\t")));
         assert!(none
             .lines()
@@ -1528,20 +1530,16 @@ fn dna_copies_of_both_strands_are_duplicates_and_bisulfite_strands_are_not() {
     fs::write(&fasta, [b">chr1\n", &genome[..], b"\n"].concat()).unwrap();
     let prepared = root.join("ref");
     citlali::reference::prepare_reference(&fasta, &prepared).unwrap();
-    let reverse = |bases: &[u8]| -> Vec<u8> {
-        let complement = |base| match base {
-            b'A' => b'T',
-            b'C' => b'G',
-            b'G' => b'C',
-            _ => b'A',
-        };
-        bases.iter().rev().map(|&base| complement(base)).collect()
-    };
     let convert = |bases: &[u8], from, to| -> Vec<u8> {
         let replace = |&base: &u8| if base == from { to } else { base };
         bases.iter().map(replace).collect()
     };
-    let mates = |template: &[u8]| [template[..80].to_vec(), reverse(template)[..80].to_vec()];
+    let mates = |template: &[u8]| {
+        [
+            template[..80].to_vec(),
+            reverse_complement(&template[template.len() - 80..]),
+        ]
+    };
     let (template, other) = (&genome[100..300], &genome[100..310]);
     let swapped = |[first, second]: [Vec<u8>; 2]| [second, first];
     let unplaced = vec![b'A'; 80];
@@ -1598,22 +1596,26 @@ fn dna_copies_of_both_strands_are_duplicates_and_bisulfite_strands_are_not() {
         ];
         arguments.extend(options);
         cli::assert_success(&cli::command(&arguments));
-        let mut bam = noodles_bam::io::reader::Builder
-            .build_from_path(output.join("alignments.bam"))
-            .unwrap();
-        bam.read_header().unwrap();
-        let flags: BTreeMap<String, bool> = bam
-            .records()
-            .map(|record| {
-                let record = record.unwrap();
-                (
-                    record.name().unwrap().to_string(),
-                    record.flags().is_duplicate(),
-                )
-            })
-            .collect();
-        assert_eq!(flags.len(), pairs.len());
-        assert_eq!(duplicates(&flags), copies, "{mode}");
+        // A map keyed only by name can hide a missing mate or a duplicate
+        // flag set on just one end. Compare the complete set of observations.
+        let mut expected = BTreeMap::new();
+        for &(name, _) in pairs {
+            for last in [false, true] {
+                expected.insert((name.to_owned(), last), copies.contains(&name));
+            }
+        }
+        for record in bam::records(&output.join("alignments.bam")) {
+            let flags = record.flags();
+            assert!(flags.is_segmented() && !flags.is_supplementary() && !flags.is_secondary());
+            assert_ne!(flags.is_first_segment(), flags.is_last_segment());
+            let key = (record.name().unwrap().to_string(), flags.is_last_segment());
+            assert_eq!(
+                expected.remove(&key),
+                Some(flags.is_duplicate()),
+                "{mode} {key:?}"
+            );
+        }
+        assert!(expected.is_empty(), "{mode}: missing {expected:?}");
     }
 }
 

@@ -1,13 +1,12 @@
 //! Decode one verified block at a time and consume its records in order.
-use super::{ArtifactReader, DownstreamConsumers, ProjectionScratch};
+use super::{ArtifactReader, DownstreamConsumers};
 
 pub(super) fn blocks(
     reader: &mut ArtifactReader,
     downstream: &mut DownstreamConsumers<'_>,
 ) -> Result<(), String> {
-    let mut scratch = ProjectionScratch::default();
     while let Some(record) = reader.next_record()? {
-        downstream.consume(&record, &mut scratch)?;
+        downstream.consume(&record)?;
     }
     Ok(())
 }

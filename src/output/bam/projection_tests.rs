@@ -176,7 +176,7 @@ fn terminal_insertions_contribute_to_the_read_span_in_both_directions() {
         assert_eq!(pieces.len(), 1);
         let piece = &pieces[0];
         assert_eq!(cigar_string(&piece.cigar), "3S2I4M1D3M1I10S");
-        assert_eq!((piece.pos, piece.end, piece.nm), (1, 9, Some(4)));
+        assert_eq!((piece.pos, piece.end, piece.nm), (1, 9, 4));
         assert_eq!(piece.md, "4^A3");
     }
 }
@@ -206,7 +206,15 @@ fn split_bam_clips_unassigned_bases_and_keeps_source_insertions() {
         ordinal: 0,
         qname: b"junction".to_vec(),
         r1: read(sequence.clone(), b'I'),
-        r2: Some(read(oriented_sequence(&sequence, true).unwrap(), b'J')),
+        r2: Some(read(
+            sequence
+                .iter()
+                .rev()
+                .copied()
+                .map(complement_base)
+                .collect(),
+            b'J',
+        )),
         physical: Default::default(),
         equal_best_distinct_identity: false,
         search_limited: false,
@@ -238,43 +246,44 @@ fn split_bam_clips_unassigned_bases_and_keeps_source_insertions() {
     };
     record.validate().unwrap();
 
-    let standard = project_fragment(&record, &reference).unwrap();
+    use noodles_sam::alignment::record::cigar::{op::Kind, Op};
+    use noodles_sam::alignment::record_buf::data::field::Value;
+    use Kind::{Deletion as D, Insertion as I, Match as M, SoftClip as S};
+    let left_cigar =
+        [(S, 7), (M, 2), (I, 1), (D, 3), (M, 2), (S, 11)].map(|(kind, len)| Op::new(kind, len));
+    let right_cigar = [(S, 14), (M, 8), (S, 1)].map(|(kind, len)| Op::new(kind, len));
+    let standard = project_fragment(&record, &reference);
     assert_eq!(standard.len(), 4);
     for (mate, [left, right]) in standard.as_chunks::<2>().0.iter().enumerate() {
         let strand = if mate == 0 { '+' } else { '-' };
-        assert_eq!((left.pos, right.pos), (4, 1));
-        assert_eq!(cigar_string(&left.cigar), "7S2M1I3D2M11S");
-        assert_eq!(cigar_string(&right.cigar), "14S8M1S");
-        assert_eq!((left.nm, right.nm), (Some(4), Some(1)));
+        assert_eq!(left.alignment_start().map(usize::from), Some(5));
+        assert_eq!(right.alignment_start().map(usize::from), Some(2));
+        assert_eq!(left.cigar().as_ref(), left_cigar);
+        assert_eq!(right.cigar().as_ref(), right_cigar);
+        assert_eq!(left.data().get(b"NM"), Some(&Value::Int32(4)));
+        assert_eq!(right.data().get(b"NM"), Some(&Value::Int32(1)));
+        assert_eq!(left.data().get(b"MD"), Some(&Value::from("2^AAA2")));
+        assert_eq!(right.data().get(b"MD"), Some(&Value::from("4A3")));
+        assert!(left.flags().is_supplementary());
+        assert!(!right.flags().is_supplementary());
+        for (component, row) in [left, right].into_iter().enumerate() {
+            assert_eq!(row.reference_sequence_id(), Some(component));
+            assert_eq!(row.mapping_quality().unwrap().get(), [21, 33][component]);
+            assert_eq!(row.flags().is_reverse_complemented(), mate == 1);
+            assert_eq!(row.sequence().as_ref(), sequence);
+            assert_eq!(
+                row.data().get(b"ZK"),
+                Some(&Value::from(format!("component={component}")))
+            );
+        }
         assert_eq!(
-            (left.md.as_deref(), right.md.as_deref()),
-            (Some("2^AAA2"), Some("4A3"))
-        );
-        assert_ne!(left.flag & Flags::SUPPLEMENTARY.bits(), 0);
-        assert_eq!(right.flag & Flags::SUPPLEMENTARY.bits(), 0);
-        assert_eq!(
-            left.flag & Flags::REVERSE_COMPLEMENTED.bits() != 0,
-            mate == 1
+            left.data().get(b"SA"),
+            Some(&Value::from(format!("right,2,{strand},14S8M1S,33,1;")))
         );
         assert_eq!(
-            right.flag & Flags::REVERSE_COMPLEMENTED.bits() != 0,
-            mate == 1
+            right.data().get(b"SA"),
+            Some(&Value::from(format!("left,5,{strand},7S2M1I3D2M11S,21,4;")))
         );
-        assert_eq!(left.seq, sequence);
-        assert_eq!(right.seq, sequence);
-        assert_eq!(left.sa, Some(format!("right,2,{strand},14S8M1S,33,1;")));
-        assert_eq!(
-            right.sa,
-            Some(format!("left,5,{strand},7S2M1I3D2M11S,21,4;"))
-        );
-    }
-
-    // Every record has the MAPQ of its own source, and SA that of the other.
-    for row in project_fragment(&record, &reference).unwrap() {
-        let source = usize::try_from(row.ref_id).unwrap();
-        assert_eq!(row.mapq, [21, 33][source]);
-        let linked = format!(",{},", [33, 21][source]);
-        assert!(row.sa.unwrap().contains(&linked));
     }
 
     // An ambiguous raw base in an aligned column still consumes query and
@@ -282,16 +291,16 @@ fn split_bam_clips_unassigned_bases_and_keeps_source_insertions() {
     let mut ambiguous = record.clone();
     ambiguous.r1.sequence[8] = b'N';
     ambiguous.r2.as_mut().unwrap().sequence[READ_LEN as usize - 1 - 8] = b'N';
-    let rows = project_fragment(&ambiguous, &reference).unwrap();
+    let rows = project_fragment(&ambiguous, &reference);
     let left = rows
         .iter()
-        .filter(|row| row.ref_id == 0)
+        .filter(|row| row.reference_sequence_id() == Some(0))
         .collect::<Vec<_>>();
     assert_eq!(left.len(), 2);
     for row in left {
-        assert_eq!(cigar_string(&row.cigar), "7S2M1I3D2M11S");
-        assert_eq!(row.nm, Some(5));
-        assert_eq!(row.md.as_deref(), Some("1A0^AAA2"));
+        assert_eq!(row.cigar().as_ref(), left_cigar);
+        assert_eq!(row.data().get(b"NM"), Some(&Value::Int32(5)));
+        assert_eq!(row.data().get(b"MD"), Some(&Value::from("1A0^AAA2")));
     }
 
     // Separate the mates' insertion observations. R1 still has consecutive
@@ -306,12 +315,12 @@ fn split_bam_clips_unassigned_bases_and_keeps_source_insertions() {
     columns.insert(insert + 1, ([None, r2], None));
     interrupted.sources[0].set_columns(&columns);
     interrupted.validate().unwrap();
-    let standard = project_fragment(&interrupted, &reference).unwrap();
+    let standard = project_fragment(&interrupted, &reference);
     let has_left_deletion = |mate: Flags| {
         standard.iter().any(|alignment| {
-            alignment.ref_id == 0
-                && alignment.flag & mate.bits() != 0
-                && alignment.cigar.iter().any(|op| op.code == CigarCode::D)
+            alignment.reference_sequence_id() == Some(0)
+                && alignment.flags().contains(mate)
+                && alignment.cigar().as_ref().iter().any(|op| op.kind() == D)
         })
     };
     assert!(!has_left_deletion(Flags::FIRST_SEGMENT));

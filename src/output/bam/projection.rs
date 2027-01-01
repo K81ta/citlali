@@ -1,6 +1,6 @@
 //! Project fragment-native coordinates and owned read observations into BAM pieces.
 
-use std::mem::take;
+use std::ops::Range;
 
 use noodles_sam::alignment::record::Flags;
 
@@ -13,7 +13,7 @@ use crate::output::complement_base;
 use crate::reference::CanonicalReference;
 use crate::runtime::memory::{vec_bytes, Capacity};
 
-use super::encode::{encode, BamProjectedRecord, CigarCode, CigarOp, ProjectedRecord};
+use super::encode::{encode, CigarCode, CigarOp, ProjectedRecord};
 use super::{BamOutputError, BamRecord};
 
 #[derive(Clone, Copy)]
@@ -31,10 +31,9 @@ struct DraftRecord {
     end: i32,
     reverse: bool,
     cigar: Vec<CigarOp>,
-    nm: Option<u32>,
+    nm: u32,
     md: String,
-    sa: String,
-    primary: bool,
+    sa_entry: Range<usize>,
     mapq: u8,
 }
 
@@ -51,7 +50,8 @@ pub(crate) struct BamProjectionScratch {
 struct BamEncodeScratch {
     seq: Vec<u8>,
     qual: Vec<u8>,
-    mc: [String; 2],
+    mc: String,
+    sa: [String; 2],
 }
 
 impl BamProjectionScratch {
@@ -69,25 +69,20 @@ impl BamProjectionScratch {
         let mut needed = 0usize;
         let mut copies = [0usize; 2];
         let mut mate_cigar = [0usize; 2];
-        for (role, read) in [
-            (ReadRole::R1, Some(&record.r1)),
-            (ReadRole::R2, record.r2.as_ref()),
-        ] {
-            let Some(read) = read else { continue };
+        for role in ReadRole::ALL {
+            let Some(read) = record.raw_read(role) else {
+                continue;
+            };
             let i = role.index();
             let mut links = 0usize;
             for source in &record.sources {
-                let contig = reference
-                    .contig_by_internal_id(source.contig_id)
-                    .map_err(|e| BamOutputError::Projection(e.to_string()))?;
+                let contig = &reference.contigs()[source.contig_id as usize];
                 for alignment in source.mate_alignments(role) {
                     copies[i] += 1;
-                    let span = alignment
-                        .last()
-                        .unwrap()
-                        .reference_end()
-                        .saturating_sub(alignment[0].reference_start);
-                    let span = usize::try_from(span).unwrap_or(usize::MAX);
+                    // Each mate alignment is nonempty and contiguous on the reference.
+                    let span = alignment[alignment.len() - 1].reference_end()
+                        - alignment[0].reference_start;
+                    let span = span as usize;
                     let ops = alignment.len().saturating_add(2); // terminal clips
                     let cigar = ops.saturating_mul(11); // decimal u32 and operation
                     mate_cigar[i] = mate_cigar[i].max(cigar);
@@ -127,7 +122,8 @@ impl BamProjectionScratch {
         self.reference_bases.capacity()
             + self.encode.seq.capacity()
             + self.encode.qual.capacity()
-            + self.encode.mc.iter().map(String::capacity).sum::<usize>()
+            + self.encode.mc.capacity()
+            + self.encode.sa.iter().map(String::capacity).sum::<usize>()
             + self
                 .drafts
                 .iter()
@@ -135,9 +131,7 @@ impl BamProjectionScratch {
                     vec_bytes(drafts)
                         + drafts
                             .iter()
-                            .map(|draft| {
-                                vec_bytes(&draft.cigar) + draft.md.capacity() + draft.sa.capacity()
-                            })
+                            .map(|draft| vec_bytes(&draft.cigar) + draft.md.capacity())
                             .sum::<usize>()
                 })
                 .sum::<usize>()
@@ -152,67 +146,14 @@ pub(crate) fn project_and_encode_with_scratch(
     read_group: &str,
     scratch: &mut BamProjectionScratch,
 ) -> Result<Vec<BamRecord>, BamOutputError> {
-    let mut output = Vec::with_capacity(1 + usize::from(record.r2.is_some()));
-    project_into(record, reference, scratch, |projected| {
-        output.push(encode(projected, read_group)?);
-        Ok(())
-    })?;
-    Ok(output)
-}
-
-#[cfg(test)]
-pub(super) fn project_record_fragment<'a>(
-    record: &'a FragmentRecord,
-    reference: &CanonicalReference,
-) -> Result<Vec<BamProjectedRecord<&'a [u8]>>, String> {
-    let mut output = Vec::with_capacity(1 + usize::from(record.r2.is_some()));
-    project_into(
-        record,
-        reference,
-        &mut BamProjectionScratch::default(),
-        |projected| {
-            output.push(take(projected));
-            Ok(())
-        },
-    )
-    .map_err(|error| match error {
-        BamOutputError::Projection(message) => message,
-        error => error.to_string(),
-    })?;
-    Ok(output)
-}
-
-#[cfg(test)]
-fn project_fragment<'a>(
-    record: &'a FragmentRecord,
-    reference: &CanonicalReference,
-) -> Result<Vec<ProjectedRecord<&'a [u8]>>, String> {
-    Ok(project_record_fragment(record, reference)?
-        .into_iter()
-        .map(|p| p.record)
-        .collect())
-}
-
-fn project_into<'a>(
-    record: &'a FragmentRecord<impl std::ops::Deref<Target = [u8]>>,
-    reference: &CanonicalReference,
-    scratch: &mut BamProjectionScratch,
-    mut emit: impl FnMut(&mut BamProjectedRecord<&'a [u8]>) -> Result<(), BamOutputError>,
-) -> Result<(), BamOutputError> {
-    let reads = [
-        Some(BamRead {
-            role: ReadRole::R1,
-            sequence: &record.r1.sequence,
-            quality: &record.r1.quality,
-        }),
-        record.r2.as_ref().map(|read| BamRead {
-            role: ReadRole::R2,
+    let reads = ReadRole::ALL.map(|role| {
+        record.raw_read(role).map(|read| BamRead {
+            role,
             sequence: &read.sequence,
             quality: &read.quality,
-        }),
-    ];
+        })
+    });
     let mut geometry = [MateGeometry::default(); 2];
-    let mut counts = [0; 2];
     for read in reads.into_iter().flatten() {
         let i = read.role.index();
         let drafts = &mut scratch.drafts[i];
@@ -228,7 +169,6 @@ fn project_into<'a>(
             )
             .map_err(BamOutputError::Projection)?;
         }
-        counts[i] = geometry[i].pieces.max(1);
         if geometry[i].pieces == 0 {
             let draft = draft_at(drafts, 0);
             draft.segment_index = None;
@@ -236,45 +176,66 @@ fn project_into<'a>(
             draft.pos = -1;
             draft.end = -1;
             draft.reverse = false;
-            draft.nm = None;
-            draft.primary = true;
+            draft.nm = 0;
             draft.mapq = 0;
+            geometry[i].pieces = 1;
         }
-        let records = &mut drafts[..counts[i]];
-        assign_primary(records, geometry[i].primary);
-        sa_strings(records, reference).map_err(BamOutputError::Projection)?;
+        // One primary-first SA list per mate. Encoding skips the row’s own entry.
+        if geometry[i].pieces > 1 {
+            let primary = geometry[i].primary;
+            let sa = &mut scratch.encode.sa[i];
+            sa.clear();
+            for j in
+                std::iter::once(primary).chain((0..geometry[i].pieces).filter(|&j| j != primary))
+            {
+                let piece = &mut drafts[j];
+                let start = sa.len();
+                sa.push_str(&reference.contigs()[piece.ref_id as usize].name);
+                sa.push(',');
+                sa.push_str(itoa::Buffer::new().format(piece.pos + 1));
+                sa.push_str(if piece.reverse { ",-," } else { ",+," });
+                write_cigar(sa, &piece.cigar);
+                sa.push(',');
+                sa.push_str(itoa::Buffer::new().format(piece.mapq));
+                sa.push(',');
+                sa.push_str(itoa::Buffer::new().format(piece.nm));
+                sa.push(';');
+                piece.sa_entry = start..sa.len();
+            }
+        }
     }
-    let [r1, r2] = &mut scratch.drafts;
-    let [r1, r2] = [&mut r1[..counts[0]], &mut r2[..counts[1]]];
-    let proper = proper_pair(&record.sources, r1, r2, &geometry);
-    let [mc1, mc2] = &mut scratch.encode.mc;
-    let first = primary_summary(r1, mc1, record.r2.is_some());
-    let second = primary_summary(r2, mc2, true);
-    let (t1, t2) =
-        template_lengths(first.as_ref(), second.as_ref()).map_err(BamOutputError::Projection)?;
+    let [r1, r2] = &scratch.drafts;
+    let [r1, r2] = [&r1[..geometry[0].pieces], &r2[..geometry[1].pieces]];
+    let mut output = Vec::with_capacity(r1.len() + r2.len());
+    let first = (!r2.is_empty())
+        .then(|| &r1[geometry[0].primary])
+        .filter(|r| r.segment_index.is_some());
+    let second = r2
+        .get(geometry[1].primary)
+        .filter(|r| r.segment_index.is_some());
+    let proper = proper_pair(&record.sources, r1, r2);
+    let (t1, t2) = template_lengths(first, second);
     // An unmapped mate takes the position of its mapped mate, including
     // RNEXT and PNEXT on both mates, so sorting keeps them together.
-    let shared = if record.r2.is_some() {
-        first.xor(second)
-    } else {
-        None
-    };
+    let shared = first.xor(second);
     for (read, records, mate, tlen) in [(reads[0], r1, second, t1), (reads[1], r2, first, t2)] {
         if let Some(read) = read {
             finalize_mate_records(
                 record,
                 records,
+                geometry[read.role.index()].primary,
                 read,
                 mate,
                 shared,
                 proper,
                 tlen,
                 &mut scratch.encode,
-                &mut emit,
+                read_group,
+                &mut output,
             )?;
         }
     }
-    Ok(())
+    Ok(output)
 }
 
 fn draft_at(records: &mut Vec<DraftRecord>, index: usize) -> &mut DraftRecord {
@@ -284,246 +245,145 @@ fn draft_at(records: &mut Vec<DraftRecord>, index: usize) -> &mut DraftRecord {
     let draft = &mut records[index];
     draft.cigar.clear();
     draft.md.clear();
-    draft.sa.clear();
     draft
 }
 
-fn assign_primary(records: &mut [DraftRecord], raw: Option<RawPrimary>) {
-    let Some(raw) = raw else { return };
-    // The geometry describes a piece that was projected unchanged.
-    let record = records
-        .iter_mut()
-        .find(|r| {
-            r.segment_index == Some(raw.segment)
-                && i64::from(if r.reverse { r.end - 1 } else { r.pos }) == raw.five_prime as i64
-        })
-        .expect("the primary geometry comes from a projected piece");
-    record.primary = true;
-}
-
-#[derive(Clone, Copy)]
-struct PrimarySummary {
-    ref_id: i32,
-    pos: i32,
-    end: i32,
-    reverse: bool,
-}
-
-fn primary_summary(
-    records: &[DraftRecord],
-    mc: &mut String,
-    paired: bool,
-) -> Option<PrimarySummary> {
-    mc.clear();
-    let record = records
-        .iter()
-        .find(|record| record.primary && record.segment_index.is_some())?;
-    if paired {
-        write_cigar(mc, &record.cigar);
-    }
-    Some(PrimarySummary {
-        ref_id: record.ref_id,
-        pos: record.pos,
-        end: record.end,
-        reverse: record.reverse,
-    })
-}
-
-fn proper_pair(
-    sources: &[AlignedSource],
-    r1: &[DraftRecord],
-    r2: &[DraftRecord],
-    geometry: &[MateGeometry; 2],
-) -> bool {
+fn proper_pair(sources: &[AlignedSource], r1: &[DraftRecord], r2: &[DraftRecord]) -> bool {
     let [source] = sources else { return false };
-    let [first, second] = geometry;
-    if first.pieces != 1 || second.pieces != 1 {
-        return false;
-    }
     let ([r1], [r2]) = (r1, r2) else { return false };
     if r1.segment_index.is_none() || r2.segment_index.is_none() {
         return false;
     }
     match source.orientation {
-        GenomicOrientation::Forward => first.start <= second.start,
-        GenomicOrientation::Reverse => second.start <= first.start,
+        GenomicOrientation::Forward => r1.pos <= r2.pos,
+        GenomicOrientation::Reverse => r2.pos <= r1.pos,
     }
 }
 
-fn template_lengths(
-    r1: Option<&PrimarySummary>,
-    r2: Option<&PrimarySummary>,
-) -> Result<(i32, i32), String> {
+fn template_lengths(r1: Option<&DraftRecord>, r2: Option<&DraftRecord>) -> (i32, i32) {
     let (Some(r1), Some(r2)) = (r1, r2) else {
-        return Ok((0, 0));
+        return (0, 0);
     };
     if r1.ref_id != r2.ref_id {
-        return Ok((0, 0));
+        return (0, 0);
     }
-    let left = r1.pos.min(r2.pos);
-    let right = r1.end.max(r2.end);
-    let span = right
-        .checked_sub(left)
-        .ok_or_else(|| "template span underflow".to_owned())?;
+    // Mapped endpoints come from nonnegative coordinates checked to fit i32.
+    let span = r1.end.max(r2.end) - r1.pos.min(r2.pos);
     if r1.pos <= r2.pos {
-        Ok((span, -span))
+        (span, -span)
     } else {
-        Ok((-span, span))
+        (-span, span)
     }
-}
-
-fn sa_strings(records: &mut [DraftRecord], reference: &CanonicalReference) -> Result<(), String> {
-    use std::fmt::Write as _;
-    if records.len() < 2 {
-        return Ok(());
-    }
-    let primary = records.iter().position(|record| record.primary);
-    for index in 0..records.len() {
-        let mut sa = take(&mut records[index].sa);
-        // Supplementary SA tags point to the primary first. A primary
-        // skips itself, leaving the supplementary entries in order.
-        let ordered = primary
-            .into_iter()
-            .chain((0..records.len()).filter(|&i| Some(i) != primary));
-        for i in ordered {
-            let other = &records[i];
-            if i == index || other.segment_index.is_none() {
-                continue;
-            }
-            let contig = reference
-                .contig_by_internal_id(other.ref_id as u64)
-                .map_err(|error| error.to_string())?;
-            let strand = if other.reverse { '-' } else { '+' };
-            write!(sa, "{},{},{strand},", contig.name, i64::from(other.pos) + 1)
-                .expect("writing to a String");
-            write_cigar(&mut sa, &other.cigar);
-            write!(sa, ",{},{};", other.mapq, other.nm.unwrap_or(0)).expect("writing to a String");
-        }
-        records[index].sa = sa;
-    }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finalize_mate_records<'a>(
-    fragment: &'a FragmentRecord<impl std::ops::Deref<Target = [u8]>>,
-    records: &mut [DraftRecord],
+fn finalize_mate_records(
+    fragment: &FragmentRecord<impl std::ops::Deref<Target = [u8]>>,
+    records: &[DraftRecord],
+    primary: usize,
     read: BamRead<'_>,
-    mate_primary: Option<PrimarySummary>,
-    shared: Option<PrimarySummary>,
+    mate_primary: Option<&DraftRecord>,
+    shared: Option<&DraftRecord>,
     proper: bool,
     tlen: i32,
     scratch: &mut BamEncodeScratch,
-    emit: &mut impl FnMut(&mut BamProjectedRecord<&'a [u8]>) -> Result<(), BamOutputError>,
+    read_group: &str,
+    output: &mut Vec<BamRecord>,
 ) -> Result<(), BamOutputError> {
     let role = read.role;
     let paired = fragment.r2.is_some();
-    let mc = &mut scratch.mc[1 - role.index()];
-    let count = records.len();
-    for (index, record) in records.iter_mut().enumerate() {
-        let mapped_record = record.segment_index.is_some();
-        let mut flags = Flags::empty();
-        if paired {
-            flags |= Flags::SEGMENTED;
-            flags |= match role {
-                ReadRole::R1 => Flags::FIRST_SEGMENT,
-                ReadRole::R2 => Flags::LAST_SEGMENT,
-            };
+    let sa = &scratch.sa[role.index()];
+    let mate_cigar = if let Some(mate) = mate_primary {
+        scratch.mc.clear();
+        write_cigar(&mut scratch.mc, &mate.cigar);
+        Some(scratch.mc.as_str())
+    } else {
+        None
+    };
+    let mut mate_flags = Flags::empty();
+    if paired {
+        mate_flags |= Flags::SEGMENTED;
+        mate_flags |= match role {
+            ReadRole::R1 => Flags::FIRST_SEGMENT,
+            ReadRole::R2 => Flags::LAST_SEGMENT,
+        };
+        match mate_primary {
+            Some(mate) if mate.reverse => mate_flags |= Flags::MATE_REVERSE_COMPLEMENTED,
+            None => mate_flags |= Flags::MATE_UNMAPPED,
+            _ => {}
         }
+    }
+    if proper {
+        mate_flags |= Flags::PROPERLY_SEGMENTED;
+    }
+    let (next_ref_id, next_pos) = shared
+        .or(mate_primary)
+        .map_or((-1, -1), |mate| (mate.ref_id, mate.pos));
+    let mut orientation = None;
+    for (index, record) in records.iter().enumerate() {
+        let mapped_record = record.segment_index.is_some();
+        let mut flags = mate_flags;
         if !mapped_record {
             flags |= Flags::UNMAPPED;
         } else if record.reverse {
             flags |= Flags::REVERSE_COMPLEMENTED;
         }
-        if paired {
-            if let Some(mate_primary) = mate_primary {
-                if mate_primary.reverse {
-                    flags |= Flags::MATE_REVERSE_COMPLEMENTED;
-                }
-            } else {
-                flags |= Flags::MATE_UNMAPPED;
-            }
-        }
-        if mapped_record && !record.primary {
+        if index != primary {
             flags |= Flags::SUPPLEMENTARY;
         }
-        if proper && record.primary && mapped_record {
-            flags |= Flags::PROPERLY_SEGMENTED;
-        }
-
-        let (next_ref_id, next_pos) = shared
-            .or(mate_primary)
-            .map(|mate| (mate.ref_id, mate.pos))
-            .unwrap_or((-1, -1));
         let (ref_id, pos) = if !mapped_record && shared.is_some() {
             (next_ref_id, next_pos)
         } else {
             (record.ref_id, record.pos)
         };
-        orient_sequence(read.sequence, record.reverse, &mut scratch.seq)
-            .map_err(BamOutputError::Projection)?;
-        orient_quality(read.quality, record.reverse, &mut scratch.qual)
-            .map_err(BamOutputError::Projection)?;
-        let segment_rank = match record.segment_index {
-            Some(value) => u32::try_from(value).map_err(|_| {
-                BamOutputError::Projection("BAM segment rank exceeds u32".to_owned())
-            })?,
-            None => u32::MAX,
-        };
+        if orientation != Some(record.reverse) {
+            if record.reverse {
+                scratch.seq.clear();
+                scratch
+                    .seq
+                    .extend(read.sequence.iter().rev().copied().map(complement_base));
+            }
+            scratch.qual.clear();
+            let scores = read.quality.iter().map(|&q| q - b'!');
+            if record.reverse {
+                scratch.qual.extend(scores.rev());
+            } else {
+                scratch.qual.extend(scores);
+            }
+            orientation = Some(record.reverse);
+        }
         let conversion = record
             .segment_index
             .map(|i| fragment.sources[i].chemistry)
             .filter(|chemistry| *chemistry != ChemistryComparison::Dna);
-        let mut projected = BamProjectedRecord {
+        let projected = ProjectedRecord {
             conversion,
-            multi_source: mapped_record && fragment.sources.len() > 1,
+            component: record.segment_index.filter(|_| fragment.sources.len() > 1),
             equal_best: fragment.equal_best_distinct_identity,
-            record: ProjectedRecord {
-                qname: &fragment.qname[..],
-                flag: flags.bits(),
-                ref_id,
-                pos,
-                mapq: record.mapq,
-                cigar: take(&mut record.cigar),
-                next_ref_id,
-                next_pos,
-                tlen: if record.primary { tlen } else { 0 },
-                seq: take(&mut scratch.seq),
-                qual: take(&mut scratch.qual),
-                nm: record.nm,
-                md: mapped_record.then(|| take(&mut record.md)),
-                sa: (!record.sa.is_empty()).then(|| take(&mut record.sa)),
-                mate_cigar: mate_primary.map(|_| {
-                    if index + 1 == count {
-                        take(mc)
-                    } else {
-                        mc.clone()
-                    }
-                }),
-                ordinal: fragment.ordinal,
-                segment_rank,
+            qname: &fragment.qname[..],
+            flag: flags.bits(),
+            ref_id,
+            pos,
+            end: record.end,
+            mapq: record.mapq,
+            cigar: &record.cigar,
+            next_ref_id,
+            next_pos,
+            tlen: if index == primary { tlen } else { 0 },
+            seq: if record.reverse {
+                &scratch.seq
+            } else {
+                read.sequence
             },
+            qual: &scratch.qual,
+            nm: mapped_record.then_some(record.nm),
+            md: mapped_record.then_some(record.md.as_str()),
+            sa: (records.len() > 1)
+                .then(|| (&sa[..record.sa_entry.start], &sa[record.sa_entry.end..])),
+            mate_cigar,
+            ordinal: fragment.ordinal,
         };
-        // An owning collector takes the fields. Immediate encoding leaves the
-        // buffers here so the next piece or fragment can reuse them.
-        debug_assert_eq!(projected.record.mapped(), mapped_record);
-        let result = emit(&mut projected);
-        let fields = projected.record;
-        record.cigar = fields.cigar;
-        if let Some(md) = fields.md {
-            record.md = md;
-        }
-        if let Some(sa) = fields.sa {
-            record.sa = sa;
-        }
-        scratch.seq = fields.seq;
-        scratch.qual = fields.qual;
-        if let Some(cigar) = fields.mate_cigar
-            && index + 1 == count
-        {
-            *mc = cigar;
-        }
-        result?;
+        output.push(encode(&projected, read_group)?);
     }
     Ok(())
 }
@@ -531,30 +391,9 @@ fn finalize_mate_records<'a>(
 #[derive(Clone, Copy, Default)]
 struct MateGeometry {
     pieces: usize,
-    start: u64,
-    primary: Option<RawPrimary>,
-}
-
-#[derive(Clone, Copy)]
-struct RawPrimary {
-    segment: usize,
+    // Slot zero also represents a sole unmapped placeholder.
+    primary: usize,
     aligned: usize,
-    five_prime: u64,
-}
-
-impl MateGeometry {
-    fn add_piece(&mut self, segment: usize, start: u64, last: u64, reverse: bool, aligned: usize) {
-        self.pieces += 1;
-        self.start = start;
-        // Pieces arrive in segment and piece order, the tie-break for raw primary placement.
-        if self.primary.is_none_or(|p| aligned > p.aligned) {
-            self.primary = Some(RawPrimary {
-                segment,
-                aligned,
-                five_prime: if reverse { last } else { start },
-            });
-        }
-    }
 }
 
 #[cfg(test)]
@@ -599,19 +438,16 @@ fn append_source(
             draft,
             reference_bases,
         )?;
-        geometry.add_piece(
-            segment_index,
-            draft.pos as u64,
-            draft.end as u64 - 1,
-            reverse,
-            aligned,
-        );
+        // Strict improvement preserves segment and piece order on ties.
+        if aligned > geometry.aligned {
+            geometry.primary = geometry.pieces;
+            geometry.aligned = aligned;
+        }
         draft.segment_index = Some(segment_index);
-        draft.ref_id = i32::try_from(source.contig_id)
-            .map_err(|_| "BAM reference id exceeds i32".to_owned())?;
+        draft.ref_id = source.contig_id as i32;
         draft.reverse = reverse;
-        draft.primary = false;
         draft.mapq = source.mapq;
+        geometry.pieces += 1;
     }
     Ok(())
 }
@@ -625,7 +461,6 @@ fn build_aligned_piece(
     draft: &mut DraftRecord,
     reference_bases: &mut Vec<u8>,
 ) -> Result<usize, String> {
-    use std::fmt::Write as _;
     // mate_alignments gives a contiguous run with no terminal deletions.
     // Its two ends delimit the raw read span, including terminal insertions.
     let first = &alignment[0];
@@ -655,48 +490,42 @@ fn build_aligned_piece(
         )
         .map_err(|error| error.to_string())?;
 
-    let clips = (min_raw, read.sequence.len().saturating_sub(end_raw));
+    // append_sequence checked the interval against a BAM-sized contig.
+    draft.pos = pos as i32;
+    draft.end = end as i32;
+    let clips = (min_raw, read.sequence[end_raw..].len());
     let (left_clip, right_clip) = if reverse { (clips.1, clips.0) } else { clips };
     let cigar = &mut draft.cigar;
-    push_cigar(cigar, CigarCode::S, left_clip)?;
-    let mut read_consumed = left_clip + right_clip;
+    push_cigar(cigar, CigarCode::S, left_clip);
+    // At most one contig span plus one read (bounded by FASTQ/archive input).
     let mut nm = 0_u32;
     let md = &mut draft.md;
     let mut match_count = 0_u32;
-    let format_error = |_| "MD formatting failed".to_owned();
     for interval in alignment {
-        let mut add_edits = |edits: u32| {
-            nm = nm.checked_add(edits).ok_or("NM overflow")?;
-            Ok::<_, String>(())
-        };
         let len = interval.length as usize;
         match interval.op {
             // Runs that differ only in their certainty join in the CIGAR.
             AlignedOp::Match { .. } => {
-                push_cigar(cigar, CigarCode::M, len)?;
-                read_consumed += len;
+                push_cigar(cigar, CigarCode::M, len);
             }
             AlignedOp::Insertion => {
-                push_cigar(cigar, CigarCode::I, len)?;
-                read_consumed += len;
-                add_edits(interval.length)?;
+                push_cigar(cigar, CigarCode::I, len);
+                nm += interval.length;
                 continue;
             }
-            AlignedOp::Deletion => push_cigar(cigar, CigarCode::D, len)?,
+            AlignedOp::Deletion => push_cigar(cigar, CigarCode::D, len),
         }
         let bases = &reference_bases[(interval.reference_start - pos) as usize..]
             [..interval.length as usize];
         let Some(raw) = interval.read_range(read.role, reverse) else {
-            write!(md, "{match_count}^").map_err(format_error)?;
+            md.push_str(itoa::Buffer::new().format(match_count));
+            md.push('^');
             match_count = 0;
             md.extend(bases.iter().map(|base| base.to_ascii_uppercase() as char));
-            add_edits(interval.length)?;
+            nm += interval.length;
             continue;
         };
-        let raw_bases = read
-            .sequence
-            .get(raw.start as usize..raw.end as usize)
-            .ok_or("projected interval exceeds raw read length")?;
+        let raw_bases = &read.sequence[raw.start as usize..raw.end as usize];
         for (index, &reference_base) in bases.iter().enumerate() {
             let read_base = if reverse {
                 complement_base(raw_bases[raw_bases.len() - 1 - index])
@@ -710,53 +539,49 @@ fn build_aligned_piece(
             {
                 match_count += 1;
             } else {
-                write!(md, "{match_count}").map_err(format_error)?;
+                md.push_str(itoa::Buffer::new().format(match_count));
                 md.push(reference_base.to_ascii_uppercase() as char);
                 match_count = 0;
-                add_edits(1)?;
+                nm += 1;
             }
         }
     }
-    push_cigar(cigar, CigarCode::S, right_clip)?;
-    if read_consumed != read.sequence.len() {
-        return Err(format!(
-            "projected CIGAR consumes {read_consumed} read bases but raw read has {}",
-            read.sequence.len()
-        ));
-    }
-
-    write!(md, "{match_count}").map_err(format_error)?;
-    draft.pos =
-        i32::try_from(pos).map_err(|_| "BAM alignment coordinate exceeds i32".to_owned())?;
-    draft.end = i32::try_from(end).map_err(|_| "BAM alignment end exceeds i32".to_owned())?;
-    draft.nm = Some(nm);
+    push_cigar(cigar, CigarCode::S, right_clip);
+    md.push_str(itoa::Buffer::new().format(match_count));
+    draft.nm = nm;
     Ok((min_raw..end_raw).len())
 }
 
-fn push_cigar(cigar: &mut Vec<CigarOp>, code: CigarCode, len: usize) -> Result<(), String> {
+fn push_cigar(cigar: &mut Vec<CigarOp>, code: CigarCode, mut len: usize) {
+    const MAX: usize = (1 << 28) - 1;
+    // Full chunks cannot merge with a preceding nonempty operation.
+    while len > MAX {
+        cigar.push(CigarOp {
+            len: MAX as u32,
+            code,
+        });
+        len -= MAX;
+    }
     if len == 0 {
-        return Ok(());
+        return;
     }
-    let mut remaining = u64::try_from(len).map_err(|_| "CIGAR length overflow".to_owned())?;
-    while remaining != 0 {
-        let take = remaining.min((1_u64 << 28) - 1) as u32;
-        if let Some(last) = cigar.last_mut() {
-            if last.code == code && u64::from(last.len) + u64::from(take) < (1_u64 << 28) {
-                last.len += take;
-                remaining -= u64::from(take);
-                continue;
-            }
-        }
-        cigar.push(CigarOp { len: take, code });
-        remaining -= u64::from(take);
+    if let Some(last) = cigar.last_mut()
+        && last.code == code
+        && last.len as usize + len <= MAX
+    {
+        last.len += len as u32;
+    } else {
+        cigar.push(CigarOp {
+            len: len as u32,
+            code,
+        });
     }
-    Ok(())
 }
 
 fn write_cigar(output: &mut String, cigar: &[CigarOp]) {
-    use std::fmt::Write as _;
     for op in cigar {
-        write!(output, "{}{}", op.len, op.code.as_char()).expect("writing to a String");
+        output.push_str(itoa::Buffer::new().format(op.len));
+        output.push(op.code.as_char());
     }
 }
 
@@ -767,54 +592,44 @@ fn cigar_string(cigar: &[CigarOp]) -> String {
     output
 }
 
-fn orient_sequence(sequence: &[u8], reverse: bool, output: &mut Vec<u8>) -> Result<(), String> {
-    output.clear();
-    if reverse {
-        output.reserve(sequence.len());
-        for &base in sequence.iter().rev() {
-            output.push(complement_base_checked(base)?);
-        }
-    } else {
-        output.extend_from_slice(sequence);
-    }
-    Ok(())
+#[cfg(test)]
+fn decode_row(row: &BamRecord) -> noodles_sam::alignment::RecordBuf {
+    let mut bytes = (row.bytes.len() as u32).to_le_bytes().to_vec();
+    bytes.extend_from_slice(&row.bytes);
+    let mut reader = noodles_bam::io::Reader::from(bytes.as_slice());
+    let mut decoded = noodles_sam::alignment::RecordBuf::default();
+    reader
+        .read_record_buf(&noodles_sam::Header::default(), &mut decoded)
+        .unwrap();
+    assert_eq!(
+        decoded.alignment_end().map_or(0, usize::from),
+        row.end as usize
+    );
+    decoded
 }
 
 #[cfg(test)]
-fn oriented_sequence(sequence: &[u8], reverse: bool) -> Result<Vec<u8>, String> {
-    let mut output = Vec::new();
-    orient_sequence(sequence, reverse, &mut output)?;
-    Ok(output)
-}
-
-fn orient_quality(quality: &[u8], reverse: bool, output: &mut Vec<u8>) -> Result<(), String> {
-    output.clear();
-    output.reserve(quality.len());
-    for &value in quality {
-        output.push(
-            value
-                .checked_sub(b'!')
-                .ok_or_else(|| "FASTQ quality is below Phred+33 range".to_owned())?,
-        );
-    }
-    if reverse {
-        output.reverse();
-    }
-    Ok(())
-}
-
-fn complement_base_checked(base: u8) -> Result<u8, String> {
-    let complemented = complement_base(base);
-    if complemented == 0 {
-        Err(format!("invalid IUPAC base 0x{base:02x}"))
-    } else {
-        Ok(complemented)
-    }
+fn project_fragment(
+    record: &FragmentRecord,
+    reference: &CanonicalReference,
+) -> Vec<noodles_sam::alignment::RecordBuf> {
+    project_and_encode_with_scratch(
+        record,
+        reference,
+        "rg",
+        &mut BamProjectionScratch::default(),
+    )
+    .unwrap()
+    .iter()
+    .map(decode_row)
+    .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use noodles_core::Position;
+    use noodles_sam::alignment::record_buf::data::field::Value;
 
     #[test]
     fn worker_reuses_buffers_across_split_unmapped_and_single_end_reads() {
@@ -857,6 +672,17 @@ mod tests {
             mapq: 42,
             sources: vec![source(0), source(4)],
         };
+        let mut split_partial = split.clone();
+        for source in &mut split_partial.sources {
+            source.intervals[0].read_start[1] = None;
+        }
+        let split_rows = project_fragment(&split_partial, &reference);
+        assert_eq!(split_rows.len(), 3);
+        assert!(!split_rows[0].flags().is_supplementary());
+        assert!(split_rows[1].flags().is_supplementary());
+        assert!(split_rows[2].flags().is_unmapped());
+        assert!(split_rows[2].data().get(b"ZK").is_none());
+        assert_eq!(split_rows[2].data().get(b"MC"), Some(&Value::from("4M4S")));
         let mut pair = split.clone();
         pair.sources.truncate(1);
         let mut partial = pair.clone();
@@ -865,8 +691,84 @@ mod tests {
         single.r2 = None;
         let mut unmapped = pair.clone();
         unmapped.sources.clear();
+        unmapped.equal_best_distinct_identity = false;
+        let mut three = pair.clone();
+        three.sources[0].intervals = [(0, 0, 2), (2, 6, 3), (5, 13, 3)]
+            .map(|(raw, pos, length)| AlignedInterval {
+                op: AlignedOp::Match { certain: true },
+                length,
+                read_start: [Some(raw), Some(7 - raw)],
+                reference_start: pos,
+            })
+            .into();
+        // An archive can revisit the same 5′ coordinate. The first longest
+        // piece wins even when the earlier, shorter one starts there too.
+        for (pos, edits) in [(6, 0), (0, 3)] {
+            three.sources[0].intervals[1].reference_start = pos;
+            three.validate().unwrap();
+            three.validate_bases().unwrap();
+            let rows = project_fragment(&three, &reference);
+            assert_eq!(rows.len(), 6);
+            for (mate, pieces) in rows.as_chunks::<3>().0.iter().enumerate() {
+                let strand = if mate == 0 { '+' } else { '-' };
+                let a = format!("chr1,1,{strand},2M6S,42,0;");
+                let b = format!("chr1,{},{strand},2S3M3S,42,{edits};", pos + 1);
+                let c = format!("chr1,14,{strand},5S3M,42,0;");
+                for (i, expected) in [format!("{b}{c}"), format!("{a}{c}"), format!("{b}{a}")]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let piece = &pieces[i];
+                    assert_eq!(piece.data().get(b"SA"), Some(&Value::from(expected)));
+                    assert_eq!(piece.data().get(b"MC"), Some(&Value::from("2S3M3S")));
+                    assert_eq!(
+                        piece.mate_alignment_start(),
+                        Position::new(pos as usize + 1)
+                    );
+                    assert!(!piece.flags().is_properly_segmented());
+                    assert_eq!(piece.flags().is_supplementary(), i != 1);
+                    assert_eq!(
+                        piece.template_length(),
+                        if i != 1 {
+                            0
+                        } else if mate == 0 {
+                            3
+                        } else {
+                            -3
+                        }
+                    );
+                    assert!(piece.data().get(b"ZK").is_none());
+                }
+            }
+        }
+
+        let partial_rows = project_fragment(&partial, &reference);
+        assert_eq!(partial_rows[1].alignment_end(), Position::new(1));
+        assert_eq!(
+            partial_rows[1].alignment_start(),
+            partial_rows[0].alignment_start()
+        );
+        assert_eq!(
+            partial_rows[1].data().get(b"MC"),
+            Some(&Value::from("4M4S"))
+        );
+        assert!(partial_rows[0].data().get(b"MC").is_none());
+        assert!(partial_rows.iter().all(
+            |row| row.template_length() == 0 && row.mate_alignment_start() == Position::new(1)
+        ));
+
         let mut scratch = BamProjectionScratch::default();
-        for record in [&split, &pair, &partial, &unmapped, &single, &pair, &split] {
+        for (record, proper) in [
+            (&split, false),
+            (&three, false),
+            (&split_partial, false),
+            (&pair, true),
+            (&partial, false),
+            (&unmapped, false),
+            (&single, false),
+            (&pair, true),
+            (&split, false),
+        ] {
             let before = scratch.heap_bytes();
             assert!(matches!(
                 scratch.admit(record, &reference, "rg", Capacity::new(1).unwrap()),
@@ -876,59 +778,66 @@ mod tests {
             scratch
                 .admit(record, &reference, "rg", Capacity::new(1 << 20).unwrap())
                 .unwrap();
-            let projected = project_record_fragment(record, &reference).unwrap();
-            assert!(projected
-                .iter()
-                .all(|p| std::ptr::eq(p.record.qname, record.qname.as_slice())));
-            let expected: Vec<_> = projected.iter().map(|p| encode(p, "rg").unwrap()).collect();
+            let expected = project_and_encode_with_scratch(
+                record,
+                &reference,
+                "rg",
+                &mut BamProjectionScratch::default(),
+            )
+            .unwrap();
             let actual =
                 project_and_encode_with_scratch(record, &reference, "rg", &mut scratch).unwrap();
             assert_eq!(actual, expected);
+            for row in actual.iter().map(decode_row) {
+                assert_eq!(row.flags().is_properly_segmented(), proper);
+                let mut quality: Vec<_> = (32..40).collect();
+                if row.flags().is_reverse_complemented() {
+                    quality.reverse();
+                }
+                assert_eq!(row.quality_scores().as_ref(), quality);
+            }
             assert!(scratch.heap_bytes() > 0);
         }
     }
 
     #[test]
-    fn reverse_sequence_preserves_case_and_checks_iupac_bytes() {
-        assert_eq!(oriented_sequence(b"uURy", true).unwrap(), b"rYAa");
-        assert_eq!(
-            oriented_sequence(b"?", true).unwrap_err(),
-            "invalid IUPAC base 0x3f"
-        );
+    fn cigar_runs_preserve_chunk_boundaries_and_merge_only_when_they_fit() {
+        let mut cigar = Vec::new();
+        let max = (1 << 28) - 1;
+        for len in [0, 1, max - 1, 2, max + 3, 0] {
+            push_cigar(&mut cigar, CigarCode::M, len);
+        }
+        assert_eq!(cigar_string(&cigar), "268435455M2M268435455M3M");
+    }
+
+    #[test]
+    fn reverse_complement_preserves_iupac_case() {
+        let bases: Vec<_> = b"uURy".iter().rev().copied().map(complement_base).collect();
+        assert_eq!(bases, b"rYAa");
     }
 
     #[test]
     fn primary_template_span_requires_two_mates_on_the_same_contig() {
-        let r1 = PrimarySummary {
-            ref_id: 0,
-            pos: 10,
-            end: 26,
-            reverse: false,
+        let draft = |ref_id, pos, end| DraftRecord {
+            ref_id,
+            pos,
+            end,
+            ..Default::default()
         };
-        let r2 = PrimarySummary {
-            reverse: true,
-            ..r1
-        };
-        assert_eq!(template_lengths(Some(&r1), Some(&r2)).unwrap(), (16, -16));
-        assert_eq!(template_lengths(Some(&r1), None).unwrap(), (0, 0));
-        assert_eq!(template_lengths(None, Some(&r2)).unwrap(), (0, 0));
+        let r1 = draft(0, 10, 26);
+        let r2 = draft(0, 10, 26);
+        let entire = draft(0, 0, i32::MAX);
         assert_eq!(
-            template_lengths(Some(&r1), Some(&PrimarySummary { ref_id: 1, ..r2 })).unwrap(),
-            (0, 0)
+            template_lengths(Some(&entire), Some(&r2)),
+            (i32::MAX, -i32::MAX)
         );
-        let split_primary = PrimarySummary {
-            pos: 30,
-            end: 46,
-            ..r2
-        };
-        assert_eq!(
-            template_lengths(Some(&r1), Some(&split_primary)).unwrap(),
-            (36, -36)
-        );
-        assert_eq!(
-            template_lengths(Some(&split_primary), Some(&r1)).unwrap(),
-            (-36, 36)
-        );
+        assert_eq!(template_lengths(Some(&r1), Some(&r2)), (16, -16));
+        assert_eq!(template_lengths(Some(&r1), None), (0, 0));
+        assert_eq!(template_lengths(None, Some(&r2)), (0, 0));
+        assert_eq!(template_lengths(Some(&r1), Some(&draft(1, 10, 26))), (0, 0));
+        let split_primary = draft(0, 30, 46);
+        assert_eq!(template_lengths(Some(&r1), Some(&split_primary)), (36, -36));
+        assert_eq!(template_lengths(Some(&split_primary), Some(&r1)), (-36, 36));
     }
 }
 

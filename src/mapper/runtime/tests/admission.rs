@@ -185,7 +185,7 @@ fn worker_workspace_covers_live_and_peak_capacity() {
             assert_eq!((h.peak, scratch.peak), (0, 0));
             scratch = WorkerScratch::default();
         }
-        let mut work = super::super::ProjectionScratch::default();
+        let mut work = crate::output::bam::BamProjectionScratch::default();
         MEASURE.set(Some(Heap::default()));
         for batch in &batches {
             let mut count = 0;
@@ -194,7 +194,7 @@ fn worker_workspace_covers_live_and_peak_capacity() {
                     record.as_record(),
                     &fixture.reference,
                     "worker",
-                    work.bam(),
+                    &mut work,
                 )
                 .unwrap();
                 count += 1;
@@ -287,6 +287,7 @@ fn split_sa_workspace_survives_projection_and_emission_errors() {
             &worker,
             &batch,
             &mut WorkerScratch::default(),
+            worker.workspace(&batch, &WorkerScratch::default()),
             capacity,
             &peak,
         )
@@ -304,11 +305,11 @@ fn split_sa_workspace_survives_projection_and_emission_errors() {
         Err(RuntimeError::Capacity(_))
     ));
     let mut plain = WorkerScratch::default();
-    let mut work = super::super::ProjectionScratch::default();
+    let mut work = crate::output::bam::BamProjectionScratch::default();
     worker
         .map_batch(&batch, &mut plain, |record| {
             assert_eq!(record.as_record().sources.len(), 2);
-            assert_eq!(work.capacity(), 0);
+            assert_eq!(work.heap_bytes(), 0);
             Ok(())
         })
         .unwrap();
@@ -316,7 +317,7 @@ fn split_sa_workspace_survives_projection_and_emission_errors() {
     drop(plain);
     for fail in [false, true] {
         let mut scratch = WorkerScratch::default();
-        work = super::super::ProjectionScratch::default();
+        work = crate::output::bam::BamProjectionScratch::default();
         let sa = 2 * 2 * 2 * (name.len() + 1 + 32);
         let mut during = 0;
         MEASURE.set(Some(Heap::default()));
@@ -329,10 +330,10 @@ fn split_sa_workspace_survives_projection_and_emission_errors() {
                 record.as_record(),
                 &fixture.reference,
                 "worker",
-                work.bam(),
+                &mut work,
             )
             .unwrap();
-            assert!(work.capacity() > 32 * 1024);
+            assert!(work.heap_bytes() > 32 * 1024);
             if fail {
                 Err(RuntimeError::Sink(String::new()))
             } else {
@@ -347,7 +348,7 @@ fn split_sa_workspace_survives_projection_and_emission_errors() {
         assert_eq!(MEASURE.get().unwrap().initial_workspace, base);
         assert_eq!(scratch.peak, base);
         assert_eq!(during, base + sa);
-        assert!(work.capacity() < sa);
+        assert!(work.heap_bytes() < sa);
         drop((work, scratch));
         let h = MEASURE.take().unwrap();
         assert!(!h.underflow && h.excess == 0 && h.live == 0, "{h:?}");

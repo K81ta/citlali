@@ -73,6 +73,17 @@ pub enum ChemistryComparison {
     G2A,
 }
 
+impl ChemistryComparison {
+    /// Shared by the fragment file and the molecule sort key.
+    fn code(self) -> u8 {
+        match self {
+            Self::Dna => 0,
+            Self::C2T => 1,
+            Self::G2A => 2,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawObservation {
     pub role: ReadRole,
@@ -242,10 +253,10 @@ impl<B: std::ops::Deref<Target = [u8]>> CapturedFragmentRecord<B> {
         #[cfg(any(test, feature = "diagnostics"))]
         evidence: crate::mapper::record::PlacementEvidence,
     ) -> Self {
-        debug_assert!(
-            record.validate().and(record.validate_bases()).is_ok(),
-            "mapper produced invalid FragmentRecord: {:?}",
-            record.validate().and(record.validate_bases())
+        debug_assert_eq!(
+            record.validate().and_then(|()| record.validate_bases()),
+            Ok(()),
+            "mapper produced invalid FragmentRecord"
         );
         Self {
             record,

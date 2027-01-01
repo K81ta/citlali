@@ -19,19 +19,19 @@ use crate::fragment_record::{
     AnalysisMode, FragmentRecord, MappingSummary, MoleculeGroupingPolicy, ReadGroupOverrides,
     RunSemanticCatalog,
 };
-use crate::mapper::runtime::{ProjectionScratch, RuntimeStats};
+use crate::mapper::runtime::RuntimeStats;
 use crate::methylation::aggregation::{BismarkCoverageConfig, MolecularMethylationConsumer};
 pub use crate::methylation::non_conversion::{
     NonConversionContext, NonConversionFilter, NonConversionRate,
 };
 use crate::molecule::MoleculeConsumer;
 pub use crate::molecule::MoleculeSummary;
-use crate::output::bam::BamInput;
+use crate::output::bam::{BamInput, BamProjectionScratch};
 use crate::output::{BamConsumer, BamOutputConfig, DuplicateStates};
 use crate::reference::CanonicalReference;
 pub use crate::runtime::budget::MemoryPlan;
 use crate::runtime::external_sort::{ExternalSortConfig, SpillDiskTracker};
-use crate::runtime::memory::Capacity;
+use crate::runtime::memory::{vec_bytes, Capacity};
 
 #[derive(Debug, Clone)]
 pub struct WorkflowOutputConfig {
@@ -113,6 +113,7 @@ struct DownstreamConsumers<'a> {
     read_qc: read_qc::Counts<'a>,
     fragment_qc: fragment_qc::Counts<'a>,
     projection: Capacity,
+    scratch: BamProjectionScratch,
     fixed: usize,
     peak: usize,
     contigs: ContigTally<'a>,
@@ -124,62 +125,44 @@ struct DownstreamConsumers<'a> {
 
 impl DownstreamConsumers<'_> {
     /// Run and export enter here exactly once per record, in ordinal order.
-    fn consume(
-        &mut self,
-        record: &FragmentRecord,
-        scratch: &mut ProjectionScratch,
-    ) -> Result<(), String> {
+    fn consume(&mut self, record: &FragmentRecord) -> Result<(), String> {
         crate::runtime::cancel::check()?;
         self.read_qc.observe(record)?;
-        self.fragment_qc.add(fragment_qc::Bins::prepare(record)?)?;
-        self.contigs.add(contigs::contig_of(record));
+        self.fragment_qc.observe(record)?;
+        self.contigs.observe(record);
         if let Some(strands) = &mut self.strands
             && let Some(vote) = strands::BisulfiteStrand::vote(record)
         {
             strands.observe(vote);
         }
-        let projection_bytes = self
-            .projection
-            .limit_bytes()
-            .saturating_sub(scratch.capacity());
-        let mut rows = self
-            .molecule
-            .as_ref()
-            .map(MoleculeConsumer::grouping)
-            .unwrap_or_default()
-            .prepare(
-                record,
-                self.meth
-                    .as_mut()
-                    .map(|m| || m.builder().prepare(record, projection_bytes)),
-            )
-            .map_err(String::from)?;
-        if let Some(bam) = &self.bam {
-            rows.bam = bam
-                .projector()
-                .project_with_scratch(
-                    record,
-                    scratch.bam(),
-                    self.projection.after(rows.heap_bytes())?,
-                )
-                .map_err(|e| format!("project fragment {}: {e}", record.ordinal))?;
+        // Evidence goes straight into the molecule sort (or the count table).
+        // It does not have to coexist with any encoded BAM rows.
+        let mut live = 0;
+        if let Some(molecule) = &mut self.molecule {
+            live = self.scratch.heap_bytes() + molecule.push(record, self.meth.as_mut())?;
         }
-        let live = rows.heap_bytes().saturating_add(scratch.capacity());
-        self.projection
-            .check(live)
-            .map_err(|e| format!("project fragment {}: {e}", record.ordinal))?;
+        if let Some(bam) = &mut self.bam {
+            let rows = bam
+                .projector()
+                .project_with_scratch(record, &mut self.scratch, self.projection)
+                .map_err(|e| format!("project fragment {}: {e}", record.ordinal))?;
+            let encoded = vec_bytes(&rows)
+                + rows
+                    .iter()
+                    .map(crate::output::BamRecord::heap_bytes)
+                    .sum::<usize>();
+            let projection = self.scratch.heap_bytes() + encoded;
+            self.projection
+                .check(projection)
+                .map_err(|e| format!("project fragment {}: {e}", record.ordinal))?;
+            live = live.max(projection);
+            bam.push(rows).map_err(|e| e.to_string())?;
+        }
         let retained = self
             .meth
             .as_ref()
             .map_or(0, MolecularMethylationConsumer::retained_bytes);
         self.peak = self.peak.max(self.fixed + live + retained);
-        if let Some(bam) = &mut self.bam {
-            bam.push(std::mem::take(&mut rows.bam))
-                .map_err(|e| e.to_string())?;
-        }
-        if let Some(molecule) = &mut self.molecule {
-            molecule.push(rows, self.meth.as_mut())?;
-        }
         Ok(())
     }
 }
@@ -217,9 +200,8 @@ impl OutputPlan {
         let unit = stream.share(parts)?;
         let methylation =
             Capacity::new(unit.limit_bytes() * meth_parts.max(1)).map_err(|e| e.to_string())?;
-        let after_input = Capacity::new(final_bytes)
-            .map_err(|e| e.to_string())?
-            .after(stream.limit_bytes().saturating_sub(unit.limit_bytes()))?;
+        let final_capacity = Capacity::new(final_bytes).map_err(|e| e.to_string())?;
+        let after_input = final_capacity.after(stream.limit_bytes() - unit.limit_bytes())?;
         let duplicates = after_input.share(16)?;
         // Grouping and read QC have completed before table output. Their
         // retained prefixes occupy at most a quarter of each workspace.
@@ -230,9 +212,7 @@ impl OutputPlan {
         } else {
             0
         };
-        let writers = Capacity::new(final_bytes)
-            .map_err(|e| e.to_string())?
-            .after(retained_streams.saturating_add(states))?;
+        let writers = final_capacity.after(retained_streams.saturating_add(states))?;
         // At BAM open, only the coordinate sort, states, contig tallies,
         // and the dense prefixes of completed QC columns can still be live.
         // Each prefix is at most a quarter of its column budget. Count
@@ -252,17 +232,14 @@ impl OutputPlan {
         // have already been deducted from final_bytes.
         let summaries =
             (unit.limit_bytes() + dense * (unit.limit_bytes() / 4)).saturating_add(calls);
-        Capacity::new(final_bytes)
-            .map_err(|e| e.to_string())?
+        final_capacity
             .check(summaries.saturating_add(ContigTally::report_bytes(reference)?))
             .map_err(|e| format!("contig report: {e}"))?;
         let retained = summaries
             .saturating_add(unit.limit_bytes())
             .saturating_add(states);
         let bam_writer = if bam {
-            Capacity::new(final_bytes)
-                .map_err(|e| e.to_string())?
-                .after(retained)?
+            final_capacity.after(retained)?
         } else {
             writers
         };
@@ -369,6 +346,7 @@ fn make_consumers<'a>(
             spill_tracker,
         )?,
         projection: plan.unit,
+        scratch: BamProjectionScratch::default(),
         fixed,
         peak: fixed,
         contigs,
@@ -412,6 +390,7 @@ fn finalize(
     let streaming_wall_time_ms = elapsed_ms();
     let DownstreamConsumers {
         projection: _,
+        scratch,
         fixed,
         mut peak,
         read_qc,
@@ -422,6 +401,7 @@ fn finalize(
         mut meth,
         strands,
     } = consumers;
+    drop(scratch);
     // Join both writers before a merge counts open descriptors, even if
     // one of the writes failed.
     let bam_run = bam.as_mut().map(BamConsumer::collect_run).transpose();
@@ -621,7 +601,7 @@ fn run(
         downstream,
         archive,
         tally: MappingSummary::default(),
-        catalog,
+        paired: catalog.library().paired,
     };
     let stats = map(&mut run)?;
     let mapping = if let Some(writer) = run.archive {

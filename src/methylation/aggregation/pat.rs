@@ -56,6 +56,40 @@ pub(crate) struct PatStats {
     pub(crate) skipped_long: u64,
 }
 
+/// Build one pattern as calls arrive in canonical forward order. The
+/// array reducer already has the global ordinal of every CpG it counts.
+#[derive(Default)]
+pub(super) struct Pattern {
+    start: u64,
+    previous: u64,
+    bases: Vec<u8>,
+    skipped: bool,
+}
+
+impl Pattern {
+    pub(super) fn add(&mut self, coordinate: u64, ordinal: u64, base: u8) -> Result<(), String> {
+        if self.skipped {
+            return Ok(());
+        }
+        if self.bases.is_empty() {
+            self.start = ordinal;
+        } else if coordinate <= self.previous {
+            return Err("PAT calls are not strictly coordinate-sorted".into());
+        }
+        // CpgRank checks that each ordinal lies in its own block's
+        // range. Those ranges are ordered, as are positions within a block.
+        let offset = ordinal - self.start;
+        if offset >= MAX_PATTERN_CPGS as u64 {
+            self.skipped = true;
+            return Ok(());
+        }
+        self.bases.resize(offset as usize, b'.');
+        self.bases.push(base);
+        self.previous = coordinate;
+        Ok(())
+    }
+}
+
 impl<'a> PatOutput<'a> {
     pub(super) fn new(
         reference: &'a CanonicalReference,
@@ -90,32 +124,30 @@ impl<'a> PatOutput<'a> {
         contig: u64,
         calls: impl IntoIterator<Item = (u64, u8)>,
     ) -> Result<(), String> {
-        let mut calls = calls.into_iter();
-        let Some((first, base)) = calls.next() else {
-            return Ok(());
-        };
-        let start = self.rank.ordinal(contig, first)?;
-        let mut pattern = vec![base];
-        let mut previous = first;
+        let mut pattern = Pattern::default();
         for (coordinate, base) in calls {
-            if coordinate <= previous {
-                return Err("PAT calls are not strictly coordinate-sorted".into());
+            pattern.add(coordinate, self.rank.ordinal(contig, coordinate)?, base)?;
+            if pattern.skipped {
+                break;
             }
-            let offset = self.rank.ordinal(contig, coordinate)? - start;
-            if offset >= MAX_PATTERN_CPGS as u64 {
-                self.skipped_long += 1;
-                return Ok(());
-            }
-            pattern.resize(offset as usize, b'.');
-            pattern.push(base);
-            previous = coordinate;
+        }
+        self.push_pattern(contig, pattern)
+    }
+
+    pub(super) fn push_pattern(&mut self, contig: u64, pattern: Pattern) -> Result<(), String> {
+        if pattern.skipped {
+            self.skipped_long += 1;
+            return Ok(());
+        }
+        if pattern.bases.is_empty() {
+            return Ok(());
         }
         self.sorter
             .push(PatternRow {
                 contig,
                 // PAT counts CpGs from one.
-                start: start + 1,
-                pattern,
+                start: pattern.start + 1,
+                pattern: pattern.bases,
             })
             .map_err(|e| e.to_string())?;
         self.molecules += 1;
@@ -175,16 +207,22 @@ impl<'a> PatOutput<'a> {
                 .map_err(|e| format!("reserve PAT index queue: {e}"))?;
             let mut names = ReferenceSequenceNames::new();
             let mut current_contig = None;
-            let mut pending: Option<(PatternRow, u64)> = None;
-            let mut row_buf = Vec::with_capacity(256);
+            // The full sort key identifies one PAT row. Only a distinct
+            // pattern needs to survive the merge callback.
+            let mut pending = Vec::new();
+            pending
+                .try_reserve_exact(16 + MAX_PATTERN_CPGS)
+                .map_err(|e| e.to_string())?;
+            let mut count = 0_u64;
             let mut patterns = 0;
             {
-                let mut emit = |row: PatternRow, count: u64| -> Result<(), String> {
+                let mut emit = |key: &[u8], count: u64| -> Result<(), String> {
+                    let (contig_id, rank, pattern) = decode_pattern(key)?;
                     let (reference_sequence_id, name) = match current_contig {
-                        Some((contig, id, name)) if contig == row.contig => (id, name),
+                        Some((contig, id, name)) if contig == contig_id => (id, name),
                         _ => {
                             let name = reference
-                                .contig_by_internal_id(row.contig)
+                                .contig_by_internal_id(contig_id)
                                 .map_err(|e| e.to_string())?
                                 .name
                                 .as_str();
@@ -195,19 +233,17 @@ impl<'a> PatOutput<'a> {
                             }
                             let id = names.len();
                             names.insert(name.into());
-                            current_contig = Some((row.contig, id, name));
+                            current_contig = Some((contig_id, id, name));
                             (id, name)
                         }
                     };
-                    let pattern = std::str::from_utf8(&row.pattern).map_err(|e| e.to_string())?;
-                    row_buf.clear();
-                    writeln!(&mut row_buf, "{name}\t{}\t{pattern}\t{count}", row.start)
-                        .map_err(|e| format!("format PAT: {e}"))?;
                     let start = pat.position();
-                    pat.write_all(&row_buf)
+                    write!(pat, "{name}\t{rank}\t")
+                        .and_then(|()| pat.write_all(pattern))
+                        .and_then(|()| writeln!(pat, "\t{count}"))
                         .map_err(|e| format!("write PAT: {e}"))?;
                     let end = pat.position();
-                    let site = usize::try_from(row.start)
+                    let site = usize::try_from(rank)
                         .ok()
                         .and_then(Position::new)
                         .ok_or("PAT CpG rank exceeds platform position range")?;
@@ -227,21 +263,25 @@ impl<'a> PatOutput<'a> {
                     Ok(())
                 };
                 sorter
-                    .finish(|row| {
-                        if let Some((previous, count)) = &mut pending {
-                            if *previous == row {
-                                *count = count.checked_add(1).ok_or("PAT count overflow")?;
-                                return Ok(());
-                            }
+                    .finish_borrowed(|key, _, _| {
+                        if key.len() > 16 + MAX_PATTERN_CPGS {
+                            return Err("invalid PAT spill row length".into());
                         }
-                        if let Some((previous, count)) = pending.replace((row, 1)) {
-                            emit(previous, count)?;
+                        if count != 0 && pending == key {
+                            count = count.checked_add(1).ok_or("PAT count overflow")?;
+                            return Ok(());
                         }
+                        if count != 0 {
+                            emit(&pending, count)?;
+                        }
+                        pending.clear();
+                        pending.extend_from_slice(key);
+                        count = 1;
                         Ok(())
                     })
                     .map_err(|e| e.to_string())?;
-                if let Some((row, count)) = pending {
-                    emit(row, count)?;
+                if count != 0 {
+                    emit(&pending, count)?;
                 }
             }
             pat.try_finish()
@@ -375,7 +415,6 @@ fn finish_file(output: BufWriter<File>) -> Result<(), String> {
         .map_err(|e| format!("sync PAT output: {e}"))
 }
 
-#[derive(PartialEq, Eq)]
 struct PatternRow {
     contig: u64,
     start: u64,
@@ -405,24 +444,27 @@ impl SortRecordCodec<PatternRow> for PatternCodec {
     fn record_is_sort_key(&self) -> bool {
         true
     }
+}
 
-    fn decode_record(&self, bytes: &[u8]) -> Result<PatternRow, String> {
-        if bytes.len() <= 16 || bytes.len() > 16 + MAX_PATTERN_CPGS {
-            return Err("invalid PAT spill row length".into());
-        }
-        let pattern = &bytes[16..];
-        if !matches!(pattern.first(), Some(b'C' | b'T'))
-            || !matches!(pattern.last(), Some(b'C' | b'T'))
-            || !pattern.iter().all(|b| matches!(b, b'C' | b'T' | b'.'))
-        {
-            return Err("invalid PAT spill pattern".into());
-        }
-        Ok(PatternRow {
-            contig: u64::from_be_bytes(bytes[..8].try_into().unwrap()),
-            start: u64::from_be_bytes(bytes[8..16].try_into().unwrap()),
-            pattern: pattern.to_vec(),
-        })
+/// Decode each distinct key once, borrowing the pattern until it is written.
+fn decode_pattern(bytes: &[u8]) -> Result<(u64, u64, &[u8]), String> {
+    let Some((contig, rest)) = bytes.split_first_chunk::<8>() else {
+        return Err("invalid PAT spill row length".into());
+    };
+    let Some((start, pattern)) = rest.split_first_chunk::<8>() else {
+        return Err("invalid PAT spill row length".into());
+    };
+    if !matches!(pattern.first(), Some(b'C' | b'T'))
+        || !matches!(pattern.last(), Some(b'C' | b'T'))
+        || !pattern.iter().all(|b| matches!(b, b'C' | b'T' | b'.'))
+    {
+        return Err("invalid PAT spill pattern".into());
     }
+    Ok((
+        u64::from_be_bytes(*contig),
+        u64::from_be_bytes(*start),
+        pattern,
+    ))
 }
 
 #[cfg(test)]
@@ -433,6 +475,18 @@ mod tests {
 
     use super::*;
     use crate::reference::RANK_BLOCK;
+
+    #[test]
+    fn invalid_patterns_are_rejected_before_writing() {
+        for pattern in [&b""[..], b".C", b"T.", b"CNT", b"C\xffT"] {
+            let mut key = vec![0; 16];
+            key.extend_from_slice(pattern);
+            assert!(decode_pattern(&key).is_err());
+        }
+        let mut pattern = Pattern::default();
+        pattern.add(50, 3, b'C').unwrap();
+        assert!(pattern.add(50, 3, b'T').is_err());
+    }
 
     #[test]
     fn ranks_patterns_and_index_are_stable_across_spill() {

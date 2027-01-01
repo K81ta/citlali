@@ -310,24 +310,15 @@ impl<'a> CoverageWriter<'a> {
         memory: &Capacity,
         after_reduction: &Capacity,
     ) -> Result<Self, SiteAggregationError> {
-        let [cx_threads, cpg_threads, cov_threads, merged_threads] = partition_table_threads(
-            output_threads,
-            [
-                config.cx_report_path.is_some(),
-                config.cpg_report_path.is_some(),
-                config.coverage_path.is_some(),
-                config.merged_coverage_path.is_some(),
-            ],
-        );
-        let tables = [
-            &config.coverage_path,
-            &config.cx_report_path,
-            &config.cpg_report_path,
-            &config.merged_coverage_path,
-        ]
-        .into_iter()
-        .flatten()
-        .count();
+        let enabled = [
+            config.cx_report_path.is_some(),
+            config.cpg_report_path.is_some(),
+            config.coverage_path.is_some(),
+            config.merged_coverage_path.is_some(),
+        ];
+        let [cx_threads, cpg_threads, cov_threads, merged_threads] =
+            partition_table_threads(output_threads, enabled);
+        let tables = enabled.into_iter().filter(|&active| active).count();
         let memory = &memory
             .share(tables.max(1))
             .map_err(|e| io_error("plan table writers", Path::new("."), io::Error::other(e)))?;
@@ -347,7 +338,7 @@ impl<'a> CoverageWriter<'a> {
                     )
                 })?;
         }
-        let level = config.compression_level.min(9);
+        let level = config.compression_level;
         let cx_report = config
             .cx_report_path
             .as_deref()
@@ -408,6 +399,7 @@ impl<'a> CoverageWriter<'a> {
         key: MethylationSiteKey,
         methylated: u64,
         unmethylated: u64,
+        depth: NonZeroU64,
     ) -> Result<(), String> {
         if let Some(report) = &mut self.cx_report {
             report.write_site(key, methylated, unmethylated)?;
@@ -424,9 +416,7 @@ impl<'a> CoverageWriter<'a> {
         let Some(coverage) = &mut self.coverage else {
             return Ok(());
         };
-        let Some(percent) = CoveragePercent::new(methylated, unmethylated) else {
-            return Ok(());
-        };
+        let percent = CoveragePercent { methylated, depth };
         let contig = self.contigs.get(key.contig_id)?;
         // Evidence construction bounds the coordinate to this contig.
         let coordinate = key.reference_coordinate + 1;

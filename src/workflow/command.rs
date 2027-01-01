@@ -158,6 +158,24 @@ pub enum MethDirectionality {
     NonDirectional,
 }
 
+impl MethDirectionality {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Directional => "directional",
+            Self::Pbat => "pbat",
+            Self::NonDirectional => "non-directional",
+        }
+    }
+
+    pub(crate) fn mode(self) -> AnalysisMode {
+        match self {
+            Self::Directional => AnalysisMode::MethDirectional,
+            Self::NonDirectional => AnalysisMode::Meth,
+            Self::Pbat => AnalysisMode::MethPbat,
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum AdapterPreset {
     #[default]
@@ -175,23 +193,24 @@ enum Override {
     Sequence(Vec<u8>),
 }
 
-fn normalize_adapter(option: &str, value: Option<&str>) -> Result<Override, String> {
-    let Some(value) = value else {
+fn normalize_adapter(option: &str, value: Option<String>) -> Result<Override, String> {
+    let Some(mut value) = value else {
         return Ok(Override::Inherit);
     };
     if value.eq_ignore_ascii_case("none") {
         return Ok(Override::Disable);
     }
+    value.make_ascii_uppercase();
     if value.len() < ADAPTER_MIN_ALIGNED_BASES
         || !value
             .bytes()
-            .all(|b| crate::fragment::adapters::is_adapter_base(b.to_ascii_uppercase()))
+            .all(crate::fragment::adapters::is_adapter_base)
     {
         return Err(format!(
             "{option}: expected an A/C/G/T sequence of at least {ADAPTER_MIN_ALIGNED_BASES} bases or none"
         ));
     }
-    Ok(Override::Sequence(value.to_ascii_uppercase().into_bytes()))
+    Ok(Override::Sequence(value.into_bytes()))
 }
 
 pub(super) struct AdapterPlan {
@@ -205,7 +224,7 @@ impl AdapterPlan {
     pub(super) fn new(
         preset: AdapterPreset,
         paired: bool,
-        [r1, r2]: [Option<&str>; 2],
+        [r1, r2]: [Option<String>; 2],
     ) -> Result<Self, String> {
         let overrides = [
             normalize_adapter("--adapter1", r1)?,
@@ -241,6 +260,12 @@ impl AdapterPlan {
             preset,
             paired,
         })
+    }
+
+    pub(super) fn inherits_kit(&self) -> bool {
+        self.overrides
+            .iter()
+            .any(|v| matches!(v, Override::Inherit))
     }
 
     pub(super) fn detector(&self, mode: AnalysisMode) -> Option<Detector> {
@@ -287,11 +312,18 @@ impl AdapterPlan {
 pub(super) struct OpenedMapping {
     pub reference: CanonicalReference,
     pub indexes: Vec<SearchIndex>,
-    pub runtime: crate::mapper::runtime::RuntimeConfig,
     pub threads: usize,
-    pub streaming_bytes: usize,
     pub with_indexes: usize,
     pub without_indexes: usize,
+}
+
+fn resolve_threads(threads: Option<usize>) -> Result<usize, String> {
+    let available = std::thread::available_parallelism().map_or(1, usize::from);
+    let threads = threads.unwrap_or(available).min(available);
+    if threads == 0 {
+        return Err("threads must be greater than zero".to_owned());
+    }
+    Ok(threads)
 }
 
 pub(super) fn open_mapping(
@@ -299,13 +331,8 @@ pub(super) fn open_mapping(
     mode: AnalysisMode,
     threads: Option<usize>,
     budget: u64,
-    max_mate_gap: u64,
 ) -> Result<OpenedMapping, String> {
-    let available = std::thread::available_parallelism().map_or(1, usize::from);
-    let threads = threads.unwrap_or(available).min(available);
-    if threads == 0 {
-        return Err("threads must be greater than zero".to_owned());
-    }
+    let threads = resolve_threads(threads)?;
     let selected: &[SearchSpace] = if mode == AnalysisMode::Dna {
         &[SearchSpace::Dna]
     } else {
@@ -345,13 +372,10 @@ pub(super) fn open_mapping(
         ),
         error => error.to_string(),
     })?;
-    let (runtime, streaming_bytes) = runtime_config(max_mate_gap, threads, working.with_indexes)?;
     Ok(OpenedMapping {
         reference,
         indexes,
-        runtime,
         threads,
-        streaming_bytes,
         with_indexes: working.with_indexes,
         without_indexes: working.without_indexes,
     })
@@ -407,26 +431,24 @@ fn execute_run_inner(
     let plan = AdapterPlan::new(
         request.adapter,
         paired,
-        [request.adapter_r1.as_deref(), request.adapter_r2.as_deref()],
+        [request.adapter_r1, request.adapter_r2],
     )?;
     let memory = resolve_memory_budget(request.memory_bytes)?;
     let OpenedMapping {
         reference,
         indexes,
-        runtime,
         threads,
-        streaming_bytes,
         without_indexes,
-        ..
+        with_indexes,
     } = open_mapping(
         &request.reference,
         request.mode,
         request.threads,
         memory.budget_bytes,
-        request.max_mate_gap,
     )?;
+    let (runtime, streaming_bytes) = runtime_config(request.max_mate_gap, threads, with_indexes)?;
     #[cfg(feature = "diagnostics")]
-    crate::diagnostics::set_contigs(&reference);
+    crate::diagnostics::set_contigs(&reference)?;
     let end_intervals = request.end_intervals;
     publish(
         &request.output,
@@ -517,7 +539,7 @@ fn publish(
         root: staged.path().to_owned(),
         temp_root,
         compression_level: DEFAULT_COMPRESSION_LEVEL,
-        output_threads: output_threads.max(1),
+        output_threads,
         memory_bytes,
         outputs,
         save_fragments,
@@ -615,11 +637,7 @@ pub fn execute_export(
     read_group: ReadGroupOverrides,
 ) -> Result<crate::workflow::WorkflowSummary, AnalysisRunError> {
     read_group.validate().map_err(AnalysisRunError::new)?;
-    let available = std::thread::available_parallelism().map_or(1, usize::from);
-    let output_threads = threads.unwrap_or(available).min(available);
-    if output_threads == 0 {
-        return Err(AnalysisRunError::new("threads must be greater than zero"));
-    }
+    let output_threads = resolve_threads(threads).map_err(AnalysisRunError::new)?;
     let memory = resolve_memory_budget(memory).map_err(AnalysisRunError::new)?;
     let (reference, working) =
         CanonicalReference::open_budgeted(reference_path, &[], memory.budget_bytes)
@@ -660,8 +678,7 @@ mod tests {
         let root = dir.path().join("ref");
         std::fs::write(&fasta, ">chr1\nACGTTGCAACGTACGTTGCAACGT\n").unwrap();
         crate::reference::prepare_reference(&fasta, &root).unwrap();
-        let open =
-            |threads| open_mapping(&root, AnalysisMode::Meth, Some(threads), 256 << 20, 1000);
+        let open = |threads| open_mapping(&root, AnalysisMode::Meth, Some(threads), 256 << 20);
         for threads in [1, 2] {
             let mapping = open(threads).unwrap();
             assert_eq!(mapping.indexes[0].space(), SearchSpace::C2t);
@@ -695,7 +712,9 @@ mod tests {
         crate::reference::prepare_reference(&at("ref.fa"), &at("ref")).unwrap();
         let budget = resolve_memory_budget(Some(256 << 20)).unwrap();
         let mode = AnalysisMode::Dna;
-        let mapping = open_mapping(&at("ref"), mode, Some(2), budget.budget_bytes, 1000).unwrap();
+        let mapping = open_mapping(&at("ref"), mode, Some(2), budget.budget_bytes).unwrap();
+        let (runtime, streaming_bytes) =
+            runtime_config(1000, mapping.threads, mapping.with_indexes).unwrap();
         // Exercise the real preparation failure before any frame can be published.
         // A normal CLI request derives these two layouts from the same input.
         let catalog = RunSemanticCatalog::new(
@@ -721,13 +740,13 @@ mod tests {
                         kinds: Outputs::default(),
                     },
                     tracker,
-                    mapping.streaming_bytes,
+                    streaming_bytes,
                     complete,
                     |sink| {
                         sink.map(
                             crate::workflow::prepared_run::mapping_input(
                                 vec![FastqInput::single(at("input.fq"))],
-                                mapping.runtime,
+                                runtime,
                             )?,
                             MapperRunContext {
                                 interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),

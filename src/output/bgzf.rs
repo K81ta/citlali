@@ -326,40 +326,25 @@ pub(crate) fn workers_for_capacity(
 /// caller only. An assignment of `b >= 2` spawns `b - 1` workers and one writer.
 pub(crate) fn partition_table_threads(total_budget: usize, active: [bool; 4]) -> [usize; 4] {
     let background_threads = total_budget.saturating_sub(1);
-    let mut budgets = [0_usize; 4];
-    let mut active_indices = Vec::with_capacity(4);
-    for (i, is_active) in active.into_iter().enumerate() {
-        if is_active {
-            budgets[i] = 1;
-            active_indices.push(i);
-        }
-    }
-    if active_indices.is_empty() || background_threads < 2 {
+    let mut budgets = active.map(usize::from);
+    if background_threads < 2 {
         return budgets;
     }
     let max_per_table = MAX_BGZF_WORKERS + 1;
-    if active_indices.len() == 1 {
-        budgets[active_indices[0]] = background_threads.min(max_per_table);
-        return budgets;
-    }
-
     let mut remaining = background_threads;
 
     // Prioritize cx_report (index 0): give it up to 4 threads before funding
     // secondary tables so the largest table does not become the bottleneck.
-    if active[0] && remaining >= 2 {
+    if active[0] {
         let grant = remaining.min(4);
         budgets[0] = grant;
         remaining -= grant;
     }
 
     // Grant 2 threads (1 worker + 1 writer) to remaining active tables in priority order.
-    for &idx in &active_indices {
-        if budgets[idx] >= 2 {
-            continue;
-        }
-        if remaining >= 2 {
-            budgets[idx] = 2;
+    for budget in &mut budgets {
+        if *budget == 1 && remaining >= 2 {
+            *budget = 2;
             remaining -= 2;
         }
     }
@@ -367,12 +352,12 @@ pub(crate) fn partition_table_threads(total_budget: usize, active: [bool; 4]) ->
     // Distribute any leftover threads to already-multithreaded tables in priority order.
     while remaining > 0 {
         let mut progressed = false;
-        for &idx in &active_indices {
+        for budget in &mut budgets {
             if remaining == 0 {
                 break;
             }
-            if budgets[idx] >= 2 && budgets[idx] < max_per_table {
-                budgets[idx] += 1;
+            if (2..max_per_table).contains(budget) {
+                *budget += 1;
                 remaining -= 1;
                 progressed = true;
             }

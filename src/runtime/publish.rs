@@ -77,19 +77,19 @@ impl StagedDir {
         // Plain rename also works on filesystems without RENAME_NOREPLACE.
         // A racing nonempty directory (including a published result) cannot
         // be replaced. An empty directory created after this check can be.
-        let existing = require_absent_or_empty_dir(&self.target)?;
-        let existed_empty = existing.is_some();
-        let staged = DirAttributes::new(&fs::symlink_metadata(self.temp.path())?);
-        let applied = match existing {
-            Some(attributes) => attributes.apply(self.temp.path(), &self.target),
-            None => Ok(()),
-        };
-        if let Err(error) =
-            applied.and_then(|()| publish_rename(self.temp.path(), &self.target, existed_empty))
-        {
-            // Recovery and cleanup still need access to the stage.
-            staged.restore(self.temp.path());
-            return Err(error);
+        let stage = self.temp.path();
+        if let Some(attributes) = require_absent_or_empty_dir(&self.target)? {
+            let original = DirAttributes::new(&fs::symlink_metadata(stage)?);
+            if let Err(error) = attributes
+                .apply(stage, &self.target)
+                .and_then(|()| publish_rename(stage, &self.target, true))
+            {
+                // Recovery and cleanup still need access to the stage.
+                original.restore(stage);
+                return Err(error);
+            }
+        } else {
+            publish_rename(stage, &self.target, false)?;
         }
         self.temp.disable_cleanup(true);
         // Atomic rename already made the published directory visible.

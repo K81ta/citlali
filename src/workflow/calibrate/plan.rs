@@ -83,27 +83,6 @@ impl Condition {
             end_3p,
         }
     }
-    pub(super) fn native_args(self, paired: bool) -> Vec<String> {
-        let e = self.intervals(End3p::default());
-        [
-            ("--trim", e.trim),
-            ("--ignore", e.ignore),
-            ("--trim-3p", e.trim_3p),
-            ("--ignore-3p", e.ignore_3p),
-        ]
-        .into_iter()
-        .flat_map(|(flag, v)| {
-            [
-                flag.to_owned(),
-                if paired {
-                    v.to_string()
-                } else {
-                    v.0[0].to_string()
-                },
-            ]
-        })
-        .collect()
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -123,6 +102,7 @@ pub(super) struct Plan {
     pub conditions: Vec<Condition>,
     pub names: Vec<Vec<String>>,
     pub groups: Vec<([u32; 4], Vec<usize>)>,
+    pub placement: Vec<usize>,
     pub sweep: Vec<TrimPoint>,
     pub edges: Vec<Edge>,
 }
@@ -136,7 +116,11 @@ impl Plan {
         paired: bool,
         memory: u64,
     ) -> Result<Self, String> {
-        if ends.iter().collect::<BTreeSet<_>>().len() != ends.len() {
+        if ends
+            .iter()
+            .enumerate()
+            .any(|(i, axis)| ends[..i].contains(axis))
+        {
             return Err("--ends repeats an end".into());
         }
         let points = trim
@@ -200,15 +184,19 @@ impl Plan {
                 if points.saturating_add(line as u64) >= max_points {
                     return Err("calibration settings exceed memory budget".into());
                 }
-                let cols: Vec<_> = row.splitn(6, '\t').collect();
                 let bad = |why: &str| format!("{}:{}: {why}", path.display(), line + 2);
-                if cols.len() != 5 || cols[0].trim().is_empty() {
-                    return Err(bad(
-                        "expected one case name and four tab-separated settings",
-                    ));
+                let invalid = || bad("expected one case name and four tab-separated settings");
+                let mut fields = row.split('\t');
+                let [Some(name), Some(t5), Some(i5), Some(t3), Some(i3)] =
+                    std::array::from_fn::<_, 5, _>(|_| fields.next())
+                else {
+                    return Err(invalid());
+                };
+                if name.trim().is_empty() || fields.next().is_some() {
+                    return Err(invalid());
                 }
                 let mut c = base;
-                for (j, v) in cols[1..].iter().enumerate() {
+                for (j, v) in [t5, i5, t3, i3].into_iter().enumerate() {
                     if v.is_empty() {
                         continue;
                     }
@@ -225,7 +213,7 @@ impl Plan {
                 }
                 // Keep the line's allocation for the name. No copy of a
                 // potentially large field is needed when the plan is built.
-                row.truncate(cols[0].len());
+                row.truncate(name.len());
                 aliases.push((add(c), row));
             }
             if input.limit() == 0 {
@@ -284,6 +272,7 @@ impl Plan {
         // trim reuse the same placement.
         let mut groups: Vec<([u32; 4], Vec<usize>)> = Vec::new();
         let mut by_trim = BTreeMap::new();
+        let mut placement = Vec::with_capacity(conditions.len());
         for (id, c) in conditions.iter().enumerate() {
             let g = *by_trim.entry(c.trim).or_insert_with(|| {
                 let g = groups.len();
@@ -291,11 +280,13 @@ impl Plan {
                 g
             });
             groups[g].1.push(id);
+            placement.push(g);
         }
         Ok(Self {
             conditions,
             names,
             groups,
+            placement,
             sweep,
             edges,
         })
@@ -328,6 +319,10 @@ mod tests {
         let names = plan(body).unwrap().names;
         assert_eq!(names[0], ["z", "a"]);
         assert_eq!(names[1], ["α"]);
+        for malformed in ["case\t\t\t", "case\t\t\t\t\t", " \t\t\t\t"] {
+            let error = plan(malformed).err().unwrap();
+            assert!(error.ends_with(":2: expected one case name and four tab-separated settings"));
+        }
         let error = plan(&format!("{body}α\t\t\t\t\n")).err().unwrap();
         assert!(error.ends_with(":5: duplicate case name"));
     }

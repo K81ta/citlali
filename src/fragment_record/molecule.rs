@@ -55,6 +55,20 @@ pub enum MoleculeKeyDerivability {
     Unavailable(KeyUnavailableReason),
 }
 
+impl AlignedInterval {
+    /// Base-between coordinate at raw cycle zero. On reverse alignments the
+    /// first reference base corresponds to the highest raw cycle of this run.
+    pub(crate) fn unclipped_5p(&self, role: ReadRole, reverse: bool) -> Option<i64> {
+        let offset = i64::from(self.read_start[role.index()]?);
+        let pos = self.reference_start as i64;
+        Some(if reverse {
+            pos + offset + 1
+        } else {
+            pos - offset
+        })
+    }
+}
+
 impl AlignedSource {
     /// Contiguous runs on both the raw read and the reference, shared by BAM
     /// projection and fragment QC. Only internal deletions belong to a run.
@@ -71,6 +85,7 @@ impl AlignedSource {
             rest = &rest[first..];
             let mut raw = rest[0].read_range(role, reverse)?;
             let mut end = rest[0].reference_end();
+            let mut matched = rest[0].is_match();
             let mut len = 1;
             for (index, interval) in rest.iter().enumerate().skip(1) {
                 if interval.reference_start != end {
@@ -91,12 +106,13 @@ impl AlignedSource {
                 if !contiguous {
                     break;
                 }
+                matched |= interval.is_match();
                 raw = next;
                 len = index + 1;
             }
             let piece = &rest[..len];
             rest = &rest[len..];
-            if piece.iter().any(AlignedInterval::is_match) {
+            if matched {
                 return Some(piece);
             }
         })
@@ -139,46 +155,37 @@ impl<B: std::ops::Deref<Target = [u8]>> FragmentRecord<B> {
     /// A tied source supplies the end only if the mate has no other: molecules
     /// that share a repeat would otherwise share the end.
     pub(crate) fn molecule_endpoint(&self, role: ReadRole) -> Option<MoleculeEndpoint> {
-        let first_aligned = |(index, source): (usize, &AlignedSource)| {
-            let reversed = source.orientation.reverses(role);
-            source
-                .read_ranges(role)
-                .filter(|(interval, _)| interval.is_match())
-                .map(|(interval, raw)| {
-                    let coordinate = if reversed {
-                        interval.reference_end() - 1
-                    } else {
-                        interval.reference_start
-                    };
-                    (source.tied, raw.start, coordinate, index)
-                })
-                .min()
-        };
-        let sources = self.sources.iter().enumerate();
-        let (_, raw_offset, coordinate, index) = sources.filter_map(first_aligned).min()?;
-        let AlignedSource {
-            contig_id,
-            orientation,
-            chemistry,
-            ..
-        } = self.sources[index];
-        let (strand, unclipped_5p) = if orientation.reverses(role) {
-            let end = coordinate as i64 + 1 + raw_offset as i64;
-            (GenomicOrientation::Reverse, end)
-        } else {
-            let end = coordinate as i64 - raw_offset as i64;
-            (GenomicOrientation::Forward, end)
-        };
-        let (role, orientation) = match chemistry {
-            ChemistryComparison::Dna => (None, strand),
-            ChemistryComparison::C2T | ChemistryComparison::G2A => (Some(role), orientation),
+        let (_, source, first) = self
+            .sources
+            .iter()
+            .flat_map(|source| {
+                let reverse = source.orientation.reverses(role);
+                source
+                    .read_ranges(role)
+                    .filter(|(i, _)| i.is_match())
+                    .map(move |(i, raw)| {
+                        let at = if reverse {
+                            i.reference_end() - 1
+                        } else {
+                            i.reference_start
+                        };
+                        ((source.tied, raw.start, at), source, i)
+                    })
+            })
+            .min_by_key(|&(key, ..)| key)?;
+        let reverse = source.orientation.reverses(role);
+        let unclipped_5p = first.unclipped_5p(role, reverse)?;
+        let (role, orientation) = match source.chemistry {
+            ChemistryComparison::Dna if reverse => (None, GenomicOrientation::Reverse),
+            ChemistryComparison::Dna => (None, GenomicOrientation::Forward),
+            _ => (Some(role), source.orientation),
         };
         Some(MoleculeEndpoint {
             role,
-            contig_id,
+            contig_id: source.contig_id,
             orientation,
             unclipped_5p,
-            chemistry,
+            chemistry: source.chemistry,
         })
     }
 }
@@ -260,19 +267,11 @@ impl MoleculeEndpoint {
 
     fn encode_end(self, bytes: &mut [u8]) {
         bytes[0] = self.role.map_or(0, |role| role as u8);
-        bytes[1] = chemistry_byte(self.chemistry);
+        bytes[1] = self.chemistry.code();
         bytes[2..10].copy_from_slice(&self.contig_id.to_be_bytes());
         bytes[10] = u8::from(self.orientation == GenomicOrientation::Reverse);
         // Flipping the sign bit makes the byte order the numeric order.
         bytes[11..].copy_from_slice(&(self.unclipped_5p ^ i64::MIN).to_be_bytes());
-    }
-}
-
-fn chemistry_byte(chemistry: ChemistryComparison) -> u8 {
-    match chemistry {
-        ChemistryComparison::Dna => 0,
-        ChemistryComparison::C2T => 1,
-        ChemistryComparison::G2A => 2,
     }
 }
 

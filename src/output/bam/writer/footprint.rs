@@ -105,7 +105,6 @@ impl Footprint {
         &self,
         kind: BamIndexKind,
         contigs: usize,
-        longest: u64,
         available: usize,
         read_bytes: usize,
     ) -> Result<(), BamOutputError> {
@@ -120,7 +119,7 @@ impl Footprint {
                 low
             };
             return Err(BamOutputError::Configuration(format!(
-                "BAM index for longest contig {longest} bases, {} positioned rows, final chunk capacity {low}..={high} slots needs {required} bytes, {} additional bytes required",self.rows,required-available
+                "BAM index for {} positioned rows, final chunk capacity {low}..={high} slots needs {required} bytes, {} additional bytes required",self.rows,required-available
             )));
         }
         Ok(())
@@ -159,9 +158,9 @@ mod tests {
             }
             assert_eq!((live.bins, live.chunks), (65536, 65536));
             let required = live.bytes(kind, 2, true);
-            live.check(kind, 2, 1 << 29, required, 0).unwrap();
-            assert!(live.check(kind, 2, 1 << 29, required - 1, 0).is_err());
-            assert!(live.check(kind, usize::MAX, 1, required, 0).is_err());
+            live.check(kind, 2, required, 0).unwrap();
+            assert!(live.check(kind, 2, required - 1, 0).is_err());
+            assert!(live.check(kind, usize::MAX, required, 0).is_err());
         }
     }
 }

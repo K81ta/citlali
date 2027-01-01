@@ -252,14 +252,17 @@ impl RunBuffer {
         let data = &self.data;
         self.records.sort_unstable_by(|a, b| {
             a.prefix.cmp(&b.prefix).then_with(|| {
-                compare_order(
-                    a.key(data),
-                    a.tie(data),
-                    a.ordinal,
-                    b.key(data),
-                    b.tie(data),
-                    b.ordinal,
-                )
+                // Equal padded prefixes leave only length to decide if a
+                // key ends within the prefix, including trailing zero bytes.
+                let prefix = size_of::<u128>();
+                let order = if (a.key.min(b.key) as usize) <= prefix {
+                    a.key.cmp(&b.key)
+                } else {
+                    a.key(data)[prefix..].cmp(&b.key(data)[prefix..])
+                };
+                order
+                    .then_with(|| a.tie(data).cmp(b.tie(data)))
+                    .then_with(|| a.ordinal.cmp(&b.ordinal))
             })
         });
     }
@@ -486,9 +489,8 @@ fn discard(_file: &File) {
     let _ = rustix::fs::fadvise(_file, 0, None, rustix::fs::Advice::DontNeed);
 }
 
-fn sync_segment(mut file: File, path: &Path) -> Result<(), ExternalSortError> {
-    file.flush()
-        .and_then(|_| file.sync_data())
+fn sync_segment(file: File, path: &Path) -> Result<(), ExternalSortError> {
+    file.sync_data()
         .map_err(|e| io_error("sync spill", path, e))?;
     discard(&file);
     Ok(())
@@ -906,18 +908,19 @@ struct Frame {
     payload_len: usize,
 }
 
-#[derive(Default)]
+// Most rows borrow the decoded block. Allocate the admitted maximum only
+// on the first split or streamed row, then reuse it across row lengths.
 struct RowBytes {
-    data: Box<[u8]>,
+    data: Vec<u8>,
+    limit: usize,
 }
 
 impl RowBytes {
-    fn resize(&mut self, len: usize) -> Result<(), ExternalSortError> {
-        if self.data.len() != len {
-            self.data = Box::default();
-            self.data = zeroed_bytes(len)?.into_boxed_slice();
+    fn new(limit: usize) -> Self {
+        Self {
+            data: Vec::new(),
+            limit,
         }
-        Ok(())
     }
 }
 
@@ -938,10 +941,6 @@ struct Decoder {
 }
 
 impl Decoder {
-    fn new(runs: &[RunMeta], budget: &Capacity) -> Result<Self, ExternalSortError> {
-        Self::allocate(MergeCost::for_runs(runs), budget)
-    }
-
     fn allocate(plan: MergeCost, budget: &Capacity) -> Result<Self, ExternalSortError> {
         budget.check(plan.buffers())?;
         let context =
@@ -1106,6 +1105,29 @@ impl<'a> SpillReader<'a> {
         Ok(())
     }
 
+    // Buffered blocks have already passed their checksum. Borrow contiguous
+    // bytes until the sink returns. Only a split row or a streaming raw run
+    // needs a second allocation, bounded by the admitted row size.
+    fn row_bytes<'b>(
+        &'b mut self,
+        decoder: &mut Decoder,
+        scratch: &'b mut RowBytes,
+        len: usize,
+    ) -> Result<&'b [u8], ExternalSortError> {
+        if decoder.stream.is_none() && len <= self.block.len() - self.position {
+            let start = self.position;
+            self.position += len;
+            return Ok(&self.block[start..self.position]);
+        }
+        if scratch.data.is_empty() && len != 0 {
+            scratch.data = zeroed_bytes(scratch.limit)?;
+        }
+        let bytes = &mut scratch.data[..len];
+        self.read_exact_raw(decoder, bytes)?;
+        self.verify_row(decoder)?;
+        Ok(bytes)
+    }
+
     // Direct writes end a block at every record boundary. If the budget
     // shrank after a buffered raw spill, a block may instead span rows.
     // Check its unread suffix once before exposing the first such row,
@@ -1231,8 +1253,7 @@ impl<'a> SpillReader<'a> {
         let Some(frame) = self.next_frame(decoder)? else {
             return Ok(false);
         };
-        node.bytes.resize(frame.head_len)?;
-        self.read_exact_raw(decoder, &mut node.bytes.data)?;
+        self.read_exact_raw(decoder, &mut node.bytes[..frame.head_len])?;
         node.frame = frame;
         Ok(true)
     }
@@ -1276,15 +1297,15 @@ const WRITER_STACK: usize = 512 << 10;
 struct HeapNode {
     run_index: usize,
     frame: Frame,
-    bytes: RowBytes,
+    bytes: Box<[u8]>,
 }
 
 impl HeapNode {
     fn key(&self) -> &[u8] {
-        &self.bytes.data[..self.frame.key_len]
+        &self.bytes[..self.frame.key_len]
     }
     fn tie(&self) -> &[u8] {
-        &self.bytes.data[self.frame.key_len..]
+        &self.bytes[self.frame.key_len..self.frame.head_len]
     }
 }
 
@@ -1497,26 +1518,18 @@ where
         merge_width(self.merge_fan_in, open_file_limit())
     }
 
+    #[cfg(test)]
     pub(crate) fn is_in_memory(&self) -> bool {
         self.runs.is_empty() && self.writing.is_none()
-    }
-
-    #[cfg(test)]
-    fn spill_buffer(&mut self) -> Result<(), ExternalSortError> {
-        self.spill()
     }
 
     pub fn finish(
         mut self,
         mut on_record: impl FnMut(R) -> Result<(), String>,
     ) -> Result<(), ExternalSortError> {
-        let mode = if self.codec.record_is_sort_key() {
-            ReadMode::Key
-        } else {
-            ReadMode::Payload
-        };
-        self.finish_with(mode, |codec, key, _, payload| {
-            let bytes = if mode == ReadMode::Key { key } else { payload };
+        let key_only = self.codec.record_is_sort_key();
+        self.finish_with(|codec, key, _, payload| {
+            let bytes = if key_only { key } else { payload };
             let record = codec
                 .decode_record(bytes)
                 .map_err(ExternalSortError::Codec)?;
@@ -1531,14 +1544,13 @@ where
         mut self,
         mut on_record: impl FnMut(&[u8], &[u8], &[u8]) -> Result<(), String>,
     ) -> Result<(), ExternalSortError> {
-        self.finish_with(ReadMode::Parts, |_, key, tie, payload| {
+        self.finish_with(|_, key, tie, payload| {
             on_record(key, tie, payload).map_err(ExternalSortError::Sink)
         })
     }
 
     fn finish_with(
         &mut self,
-        mode: ReadMode,
         mut consume: impl FnMut(&C, &[u8], &[u8], &[u8]) -> Result<(), ExternalSortError>,
     ) -> Result<(), ExternalSortError> {
         self.collect_run()?;
@@ -1547,7 +1559,7 @@ where
         if self.runs.records() + self.buffer.records.len() as u64 != self.input_records {
             return Err(corrupt(&self.workspace.path, "sort record count mismatch"));
         }
-        if self.is_in_memory() {
+        if self.runs.is_empty() {
             self.buffer.sort();
             let data = &self.buffer.data;
             for row in &self.buffer.records {
@@ -1558,15 +1570,12 @@ where
         }
 
         let fan_in = self.merge_width();
-        if !self.buffer.records.is_empty() {
-            if self
+        if !self.buffer.records.is_empty()
+            && !self
                 .runs
                 .fits_sink(fan_in, self.capacity.limit_bytes() - self.buffer.bytes())
-            {
-                self.buffer.sort();
-            } else {
-                self.spill()?;
-            }
+        {
+            self.write_buffer(false, 0)?;
         }
         let mut runs = std::mem::take(&mut self.runs);
         let mut emit =
@@ -1574,15 +1583,15 @@ where
         let count = loop {
             if runs.len() == 1 && self.buffer.records.is_empty() {
                 let run = runs.single(&self.workspace)?;
-                break drain_one(&self.workspace, &run, mode, &mut emit, &self.capacity)?;
+                break drain_one(&self.workspace, &run, &mut emit, &self.capacity)?;
             }
             if runs.fits_sink(fan_in, self.capacity.limit_bytes() - self.buffer.bytes()) {
+                self.buffer.sort();
                 let group = runs.collect_group(&self.workspace)?;
                 break merge_to_sink(
                     &self.workspace,
                     &self.buffer,
                     &group,
-                    mode,
                     &mut emit,
                     &self.capacity,
                 )?;
@@ -1653,6 +1662,7 @@ struct MergeCost {
     compressed: usize,
     heads: usize,
     payload: usize,
+    max_body: usize,
 }
 
 impl MergeCost {
@@ -1673,6 +1683,7 @@ impl MergeCost {
             compressed: self.compressed.max(run.max_compressed),
             heads: self.heads.saturating_add(run.max_head_bytes),
             payload: self.payload.max(run.max_payload_bytes),
+            max_body: self.max_body.max(run.max_body_bytes),
         }
     }
 
@@ -1697,12 +1708,13 @@ impl MergeCost {
 
 fn merge_to_run(
     runs: &[RunMeta],
+    plan: MergeCost,
     memory_budget: &Capacity,
     workspace: &Workspace,
     next_run_index: &mut u64,
     generation: u32,
 ) -> Result<RunMeta, ExternalSortError> {
-    let mut decoder = Decoder::new(runs, memory_budget)?;
+    let mut decoder = Decoder::allocate(plan, memory_budget)?;
     let index = *next_run_index;
     *next_run_index = index
         .checked_add(1)
@@ -1710,13 +1722,12 @@ fn merge_to_run(
     let path = workspace.run_path(generation, index);
     // An intermediate run must remain readable even if its largest row
     // fills the final drain. In that case force streamable raw blocks.
-    let max_row = runs.iter().map(|run| run.max_body_bytes).max().unwrap_or(0);
     let mut writer = SpillWriter::create(
         workspace,
         path,
         memory_budget,
-        max_row,
-        MergeCost::for_runs(runs).intermediate(),
+        plan.max_body,
+        plan.intermediate(),
     )?;
     let mut readers = SpillReader::open_all(runs, workspace)?;
     merge_heads(&mut readers, &mut decoder, |node, reader, decoder| {
@@ -1731,34 +1742,19 @@ fn merge_to_run(
     Ok(output)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ReadMode {
-    Key,
-    Payload,
-    Parts,
-}
-
 fn merge_to_sink(
     workspace: &Workspace,
     tail: &RunBuffer,
     runs: &[RunMeta],
-    mode: ReadMode,
     emit: &mut impl FnMut(&[u8], &[u8], &[u8]) -> Result<(), ExternalSortError>,
     memory_budget: &Capacity,
 ) -> Result<u64, ExternalSortError> {
-    memory_budget.check(
-        MergeCost::for_runs(runs)
-            .sink()
-            .saturating_add(tail.bytes()),
-    )?;
-    let mut decoder = Decoder::new(runs, memory_budget)?;
+    let plan = MergeCost::for_runs(runs);
+    memory_budget.check(plan.sink().saturating_add(tail.bytes()))?;
+    let mut decoder = Decoder::allocate(plan, memory_budget)?;
     let mut readers = SpillReader::open_all(runs, workspace)?;
-    // The merge plan admits all heads and one maximum payload. Borrowed
-    // sinks keep the winning head live and reuse this slot across all runs.
-    let mut payload = RowBytes::default();
-    if mode == ReadMode::Parts {
-        payload.resize(runs.iter().map(|r| r.max_payload_bytes).max().unwrap_or(0))?;
-    }
+    // All heads and one payload fit. No reader retains a payload of its own.
+    let mut payload = RowBytes::new(plan.payload);
     let mut rows = tail.records.iter().peekable();
     let count = merge_heads(&mut readers, &mut decoder, |node, reader, decoder| {
         while let Some(row) = rows.next_if(|row| {
@@ -1779,20 +1775,8 @@ fn merge_to_sink(
                 row.payload(&tail.data),
             )?;
         }
-        match mode {
-            ReadMode::Key => emit(node.key(), &[], &[]),
-            ReadMode::Payload => {
-                // Replace the winning head with the exact owned payload.
-                node.bytes.resize(node.frame.payload_len)?;
-                reader.read_exact_raw(decoder, &mut node.bytes.data)?;
-                emit(&[], &[], &node.bytes.data)
-            }
-            ReadMode::Parts => {
-                let bytes = &mut payload.data[..node.frame.payload_len];
-                reader.read_exact_raw(decoder, bytes)?;
-                emit(node.key(), node.tie(), bytes)
-            }
-        }
+        let bytes = reader.row_bytes(decoder, &mut payload, node.frame.payload_len)?;
+        emit(node.key(), node.tie(), bytes)
     })?;
     for row in rows {
         crate::runtime::cancel::check().map_err(|_| ExternalSortError::Cancelled)?;
@@ -1808,91 +1792,60 @@ fn merge_to_sink(
 fn drain_one(
     workspace: &Workspace,
     run: &RunMeta,
-    mode: ReadMode,
     emit: &mut impl FnMut(&[u8], &[u8], &[u8]) -> Result<(), ExternalSortError>,
     memory_budget: &Capacity,
 ) -> Result<u64, ExternalSortError> {
     // A direct spill can occupy almost the entire budget. Its raw blocks
     // can go straight into the row without a second allocation.
-    let row_bytes = if mode == ReadMode::Payload {
-        run.max_payload_bytes
-    } else {
-        run.max_body_bytes
-    };
+    // push admits the entire body. Compressed writers also reserve
+    // enough room for that body alongside the decoder and its blocks.
+    let row_bytes = run.max_body_bytes;
     let stream = run.max_compressed == 0
         && run.max_block.saturating_add(row_bytes) > memory_budget.limit_bytes();
     let capacity = if stream { 0 } else { run.max_block };
-    let decode = if run.max_compressed > 0 {
-        decompression_bytes()
-    } else {
-        0
+    let plan = MergeCost {
+        blocks: capacity,
+        compressed: run.max_compressed,
+        payload: row_bytes,
+        ..MergeCost::default()
     };
-    memory_budget.check(
-        row_bytes
-            .saturating_add(capacity)
-            .saturating_add(run.max_compressed)
-            .saturating_add(decode),
-    )?;
-    let mut decoder = Decoder::allocate(
-        MergeCost {
-            blocks: capacity,
-            compressed: run.max_compressed,
-            ..MergeCost::default()
-        },
-        memory_budget,
-    )?;
+    memory_budget.check(plan.sink())?;
+    let mut decoder = Decoder::allocate(plan, memory_budget)?;
     if stream {
         decoder.stream = Some(RawBlock::default());
     }
     let mut reader = SpillReader::open(run, workspace, capacity)?;
-    let mut output_records = 0_u64;
-    let mut row = RowBytes::default();
-    if mode == ReadMode::Parts {
-        row.resize(run.max_body_bytes)?;
-    }
+    let mut row = RowBytes::new(row_bytes);
     while let Some(frame) = reader.next_frame(&mut decoder)? {
-        if mode == ReadMode::Payload {
-            let mut skip = [0; 256];
-            let mut remaining = frame.head_len;
-            while remaining != 0 {
-                let n = remaining.min(skip.len());
-                reader.read_exact_raw(&mut decoder, &mut skip[..n])?;
-                remaining -= n;
-            }
-            row.resize(frame.payload_len)?;
-            reader.read_exact_raw(&mut decoder, &mut row.data)?;
-            reader.verify_row(&mut decoder)?;
-            emit(&[], &[], &row.data)?;
-        } else {
-            if mode == ReadMode::Key {
-                row.resize(frame.head_len)?;
-            }
-            reader.read_exact_raw(&mut decoder, &mut row.data[..frame.head_len])?;
-            let (head, tail) = row.data.split_at_mut(frame.head_len);
-            let payload = &mut tail[..frame.payload_len];
-            reader.read_exact_raw(&mut decoder, payload)?;
-            reader.verify_row(&mut decoder)?;
-            let (key, tie) = head.split_at(frame.key_len);
-            emit(key, tie, payload)?;
-        }
-        output_records += 1;
+        // next_frame checked the sum against max_body_bytes.
+        let body = reader.row_bytes(&mut decoder, &mut row, frame.head_len + frame.payload_len)?;
+        let (head, payload) = body.split_at(frame.head_len);
+        let (key, tie) = head.split_at(frame.key_len);
+        emit(key, tie, payload)?;
     }
-    Ok(output_records)
+    Ok(reader.records_read)
 }
 
 fn merge_heads(
     readers: &mut [SpillReader],
     decoder: &mut Decoder,
-    mut emit: impl FnMut(&mut HeapNode, &mut SpillReader, &mut Decoder) -> Result<(), ExternalSortError>,
+    mut emit: impl FnMut(&HeapNode, &mut SpillReader, &mut Decoder) -> Result<(), ExternalSortError>,
 ) -> Result<u64, ExternalSortError> {
     let mut heap = BinaryHeap::new();
     heap.try_reserve_exact(readers.len())
         .map_err(ExternalSortError::Allocation)?;
     for (run_index, reader) in readers.iter_mut().enumerate() {
+        // The plan sums each run's maximum combined key and tie, including
+        // the heap node itself. Their individual maxima need not coincide.
+        let head = reader
+            .meta
+            .max_head_bytes
+            .checked_sub(size_of::<HeapNode>())
+            .ok_or_else(|| corrupt(&reader.meta.path, "invalid maximum head size"))?;
         let mut node = HeapNode {
             run_index,
             frame: Frame::default(),
-            bytes: RowBytes::default(),
+            bytes: zeroed_bytes(head)?.into_boxed_slice(),
         };
         if reader.refill_head(decoder, &mut node)? {
             heap.push(node);
@@ -1901,7 +1854,7 @@ fn merge_heads(
     let mut count = 0;
     while let Some(mut node) = heap.pop() {
         let reader = &mut readers[node.run_index];
-        emit(&mut node, reader, decoder)?;
+        emit(&node, reader, decoder)?;
         count += 1;
         if reader.refill_head(decoder, &mut node)? {
             heap.push(node);

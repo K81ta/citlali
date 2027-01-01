@@ -138,17 +138,52 @@ fn unequal_read_through_inserts_align_on_their_last_template_base() {
         &headers[4..8],
         &["cpg_m", "cpg_u", "cpg_called", "compared"]
     );
+    let table = text
+        .lines()
+        .skip(1)
+        .map(|l| l.split('\t').collect::<Vec<_>>())
+        .collect::<Vec<_>>();
     let value = |placement: &str, mate: &str, end: &str, bp: &str, column: &str| {
-        let row = text
-            .lines()
-            .skip(1)
-            .map(|l| l.split('\t').collect::<Vec<_>>())
+        let row = table
+            .iter()
             .find(|r| r[0] == placement && r[1] == mate && r[2] == end && r[3] == bp)
             .unwrap();
         row[headers.iter().position(|&s| s == column).unwrap()]
             .parse::<u64>()
             .unwrap()
     };
+    // The report shares the raw input. The TSV repeats it for each placement,
+    // including unmapped reads and cycles beyond the trimmed template.
+    let html = fs::read_to_string(root.join("out/calibrate.html")).unwrap();
+    let data: serde_json::Value = serde_json::from_str(
+        html.split_once(r#"id="citlali-report-data">"#)
+            .unwrap()
+            .1
+            .split_once("</script>")
+            .unwrap()
+            .0,
+    )
+    .unwrap();
+    for (i, mate) in ["R1", "R2"].into_iter().enumerate() {
+        for (j, end) in ["5p", "raw-3p"].into_iter().enumerate() {
+            let rows = data["input_cycles"][i][j].as_array().unwrap();
+            for placement in ["0", "1"] {
+                let cycles = table
+                    .iter()
+                    .filter(|r| r[..3] == [placement, mate, end])
+                    .collect::<Vec<_>>();
+                assert_eq!(cycles.len(), rows.len());
+                for (k, (r, raw)) in cycles.iter().zip(rows).enumerate() {
+                    assert_eq!(r[3].parse::<usize>().unwrap(), k + 1);
+                    assert_eq!(raw["raw_bases"], r[11].parse::<u64>().unwrap());
+                    assert_eq!(raw["phred_sum"], r[17].parse::<u64>().unwrap());
+                    for (b, n) in r[12..17].iter().enumerate() {
+                        assert_eq!(raw["bases"][b], n.parse::<u64>().unwrap());
+                    }
+                }
+            }
+        }
+    }
     // Trimmed bases do not enter the clipping numerator or denominator.
     // Raw input observables still describe the same input at both settings.
     assert!(value("0", "R1", "read-through-3p", "1", "clip_eligible") > 0);

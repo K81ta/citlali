@@ -1,28 +1,26 @@
 //! Checks of FragmentRecords, from a file and before they are written.
 //!
-//! On reading, `validate` checks the lengths and that every interval lies inside
-//! the template bases, and `validate_reference_bounds` that it lies inside its
-//! contig. The column decoder has already refused invalid bases and qualities.
+//! On reading, the decoder restores SEQ and QUAL from a single length and
+//! checks the suffix against it. `validate_decoded` checks intervals against
+//! the template bases and `validate_reference_bounds` checks the contig limits.
+//! The column decoder has already refused invalid bases and qualities.
 //! Neither the order of the intervals nor a base that is aligned twice is
 //! looked for. For these a reader relies on the writer and the checksums.
 //!
-//! On writing, `validate_catalog` checks every record. `ArtifactWriter::push`
+//! On writing, `validate_layout` checks every record. `ArtifactWriter::push`
 //! adds `validate` and `validate_bases`, which also finds a base that is aligned
 //! twice. Records of the mapper get these two only in debug builds and tests.
 
 use super::artifact::ArtifactContig;
 use super::{
     AlignedInterval, AlignedOp, AlignedSource, BaseAcceptance, FragmentRecord, RawTemplateRead,
-    RunSemanticCatalog,
 };
 use crate::input::ReadRole;
 
 impl<B: std::ops::Deref<Target = [u8]>> FragmentRecord<B> {
     /// The structure of the record, without a look at its single bases.
     pub fn validate(&self) -> Result<(), String> {
-        if self.qname.is_empty() || self.qname.len() > 254 || self.qname.contains(&0) {
-            return Err("invalid read name".to_owned());
-        }
+        self.validate_name()?;
         for read in [Some(&self.r1), self.r2.as_ref()].into_iter().flatten() {
             if read.sequence.len() != read.quality.len() {
                 return Err("SEQ and QUAL lengths differ".to_owned());
@@ -31,6 +29,23 @@ impl<B: std::ops::Deref<Target = [u8]>> FragmentRecord<B> {
                 return Err("template end exceeds the read".to_owned());
             }
         }
+        self.validate_sources()
+    }
+
+    pub(super) fn validate_decoded(&self, contigs: &[ArtifactContig]) -> Result<(), String> {
+        self.validate_name()?;
+        self.validate_sources()?;
+        self.validate_reference_bounds(contigs)
+    }
+
+    fn validate_name(&self) -> Result<(), String> {
+        if self.qname.is_empty() || self.qname.len() > 254 || self.qname.contains(&0) {
+            return Err("invalid read name".to_owned());
+        }
+        Ok(())
+    }
+
+    fn validate_sources(&self) -> Result<(), String> {
         if self.sources.is_empty() && self.equal_best_distinct_identity {
             return Err("an unmapped fragment has a placement tie".to_owned());
         }
@@ -107,8 +122,8 @@ impl<B: std::ops::Deref<Target = [u8]>> FragmentRecord<B> {
         Ok(())
     }
 
-    pub(crate) fn validate_catalog(&self, catalog: &RunSemanticCatalog) -> Result<(), String> {
-        if catalog.library().paired != self.r2.is_some() {
+    pub(crate) fn validate_layout(&self, paired: bool) -> Result<(), String> {
+        if paired != self.r2.is_some() {
             return Err("record layout differs from the library layout".to_owned());
         }
         Ok(())

@@ -44,7 +44,6 @@ impl<const N: usize> SortRecordCodec<Delta<N>> for Codec {
         out: &mut SortEncoder<'_>,
     ) -> Result<(), postcard::Error> {
         // An observation changes only a few columns, particularly for M-bias.
-        self.encode_sort_key(row, out)?;
         for (i, &n) in row.counts.iter().enumerate() {
             if n != 0 {
                 out.push(i as u8)?;
@@ -52,23 +51,6 @@ impl<const N: usize> SortRecordCodec<Delta<N>> for Codec {
             }
         }
         Ok(())
-    }
-    fn decode_record(&self, bytes: &[u8]) -> Result<Delta<N>, String> {
-        if bytes.len() < 9 || !bytes.len().is_multiple_of(9) {
-            return Err("invalid QC row".into());
-        }
-        let mut counts = [0; N];
-        for pair in bytes[9..].as_chunks::<9>().0 {
-            let dst = counts
-                .get_mut(pair[0] as usize)
-                .ok_or("invalid QC column")?;
-            add(dst, u64::from_le_bytes(pair[1..].try_into().unwrap()))?;
-        }
-        Ok(Delta {
-            series: bytes[0],
-            key: u64::from_be_bytes(bytes[1..9].try_into().unwrap()),
-            counts,
-        })
     }
 }
 
@@ -115,7 +97,7 @@ impl<'a, const N: usize, const K: usize> Counters<'a, N, K> {
         }
         let mut counts = [0; N];
         counts[column] = 1;
-        self.observe(series, key, counts)
+        self.spill(series, key, counts)
     }
 
     pub(crate) fn observe(
@@ -127,32 +109,38 @@ impl<'a, const N: usize, const K: usize> Counters<'a, N, K> {
         if key < self.dense[series].len() as u64 {
             combine(&mut self.dense[series][key as usize], counts)
         } else {
-            self.sorter
-                .push(Delta {
-                    series: series as u8,
-                    key,
-                    counts,
-                })
-                .map_err(|e| e.to_string())
+            self.spill(series, key, counts)
         }
+    }
+
+    fn spill(&mut self, series: usize, key: u64, counts: [u64; N]) -> Result<(), String> {
+        self.sorter
+            .push(Delta {
+                series: series as u8,
+                key,
+                counts,
+            })
+            .map_err(|e| e.to_string())
     }
 
     pub(crate) fn finish(self) -> Result<[Rows<N>; K], String> {
         let mut files: [Option<TailWriter>; K] = std::array::from_fn(|_| None);
-        let mut emit = |row: Delta<N>| -> Result<(), String> {
+        let mut emit = |row: &Delta<N>| -> Result<(), String> {
             let file = files
                 .get_mut(row.series as usize)
                 .ok_or("invalid QC series")?;
-            if file.is_none() {
-                let f = tempfile::tempfile_in(&self.root).map_err(|e| e.to_string())?;
-                *file = Some(TailWriter {
-                    writer: BufWriter::with_capacity(self.buffer, f),
-                    crc: Default::default(),
-                    rows: 0,
-                });
-            }
-            let file = file.as_mut().unwrap();
-            for value in std::iter::once(row.key).chain(row.counts) {
+            let file = match file {
+                Some(writer) => writer,
+                None => {
+                    let f = tempfile::tempfile_in(&self.root).map_err(|e| e.to_string())?;
+                    file.insert(TailWriter {
+                        writer: BufWriter::with_capacity(self.buffer, f),
+                        crc: Default::default(),
+                        rows: 0,
+                    })
+                }
+            };
+            for value in std::iter::once(row.key).chain(row.counts.iter().copied()) {
                 let bytes = value.to_le_bytes();
                 file.writer.write_all(&bytes).map_err(|e| e.to_string())?;
                 file.crc.update(&bytes);
@@ -161,20 +149,38 @@ impl<'a, const N: usize, const K: usize> Counters<'a, N, K> {
         };
         let mut last: Option<Delta<N>> = None;
         self.sorter
-            .finish(|row| {
-                if let Some(previous) = &mut last
-                    && (previous.series, previous.key) == (row.series, row.key)
-                {
-                    return combine(&mut previous.counts, row.counts);
+            .finish_borrowed(|head, _, payload| {
+                let Some((&series, key)) = head.split_first() else {
+                    return Err("invalid QC row".into());
+                };
+                let key = u64::from_be_bytes(key.try_into().map_err(|_| "invalid QC row")?);
+                let (pairs, rest) = payload.as_chunks::<9>();
+                if !rest.is_empty() {
+                    return Err("invalid QC row".into());
                 }
-                if let Some(previous) = last.replace(row) {
+                if let Some(previous) = &last
+                    && (previous.series, previous.key) != (series, key)
+                {
                     emit(previous)?;
+                    last = None;
+                }
+                let row = last.get_or_insert(Delta {
+                    series,
+                    key,
+                    counts: [0; N],
+                });
+                for pair in pairs {
+                    let dst = row
+                        .counts
+                        .get_mut(pair[0] as usize)
+                        .ok_or("invalid QC column")?;
+                    add(dst, u64::from_le_bytes(pair[1..].try_into().unwrap()))?;
                 }
                 Ok(())
             })
             .map_err(|e| e.to_string())?;
         if let Some(row) = last {
-            emit(row)?;
+            emit(&row)?;
         }
         let mut results = self.dense.map(|mut dense| {
             while dense.last() == Some(&[0; N]) {
@@ -199,6 +205,29 @@ impl<'a, const N: usize, const K: usize> Counters<'a, N, K> {
             }
         }
         Ok(results)
+    }
+}
+
+impl Counters<'_, 7, 2> {
+    /// Each raw cycle changes only its depth, quality sum and one base count.
+    pub(crate) fn base(
+        &mut self,
+        mate: usize,
+        cycle: usize,
+        base: usize,
+        phred: u64,
+    ) -> Result<(), String> {
+        if let Some(row) = self.dense[mate].get_mut(cycle) {
+            add(&mut row[0], 1)?;
+            add(&mut row[1], phred)?;
+            add(&mut row[2 + base], 1)
+        } else {
+            let mut row = [0; 7];
+            row[0] = 1;
+            row[1] = phred;
+            row[2 + base] = 1;
+            self.spill(mate, cycle as u64, row)
+        }
     }
 }
 
@@ -308,22 +337,23 @@ impl Histogram {
         rows.visit(|_, counts| add(&mut total, counts[column]))?;
         let mut quartiles = [None; 3];
         let mut upper_middle = None;
-        let mut seen = 0;
-        rows.visit(|key, counts| {
-            add(&mut seen, counts[column])?;
-            for (i, q) in quartiles.iter_mut().enumerate() {
-                if q.is_none()
-                    && total != 0
-                    && u128::from(seen) * 4 >= u128::from(total) * (i + 1) as u128
-                {
-                    *q = Some(key);
+        // The other column can have a long file-backed tail even when
+        // this histogram is empty. Its CRC was checked in the first pass.
+        if total != 0 {
+            let mut seen = 0;
+            rows.visit(|key, counts| {
+                add(&mut seen, counts[column])?;
+                for (i, q) in quartiles.iter_mut().enumerate() {
+                    if q.is_none() && u128::from(seen) * 4 >= u128::from(total) * (i + 1) as u128 {
+                        *q = Some(key);
+                    }
                 }
-            }
-            if seen > total / 2 && upper_middle.is_none() {
-                upper_middle = Some(key);
-            }
-            Ok(())
-        })?;
+                if seen > total / 2 && upper_middle.is_none() {
+                    upper_middle = Some(key);
+                }
+                Ok(())
+            })?;
+        }
         Ok(Self {
             rows,
             column,
@@ -427,6 +457,33 @@ pub(crate) fn test_config() -> (
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_series_reduce_across_runs_and_keep_empty_columns_empty() {
+        let (_dir, config, memory, tracker) = test_config();
+        let mut counters = Counters::<2, 2>::new(&config, &memory, &tracker).unwrap();
+        for _ in 0..3 {
+            counters.observe(1, u64::MAX, [7, 0]).unwrap();
+            counters.observe(0, u64::MAX, [0, 2]).unwrap();
+            counters.observe(1, 513, [1, 0]).unwrap();
+            counters.sorter.spill().unwrap();
+        }
+        let [first, second] = counters.finish().unwrap();
+        assert_eq!(
+            first.iter().collect::<Result<Vec<_>, _>>().unwrap(),
+            [(u64::MAX, [0, 6])]
+        );
+        assert_eq!(
+            second.iter().collect::<Result<Vec<_>, _>>().unwrap(),
+            [(513, [3, 0]), (u64::MAX, [21, 0])]
+        );
+        let empty = Histogram::new(second, 1).unwrap();
+        assert_eq!(empty.total, 0);
+        assert_eq!(empty.quartiles, [None; 3]);
+        assert_eq!(empty.upper_middle, None);
+        assert_eq!(serde_json::to_string(&empty).unwrap(), "{}");
+        assert_eq!(tracker.live_bytes(), 0);
+    }
 
     #[test]
     fn sum_overflow_is_rejected_in_the_prefix_tail_and_total() {

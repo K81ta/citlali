@@ -9,7 +9,6 @@ use super::BamOutputError;
 
 /// The bin of a record without a position.
 const UNPLACED_BIN: u16 = 4680;
-const MAX_QUALITY: u8 = 93;
 /// The numbers of the CIGAR operations N and S.
 const SKIP: u32 = 3;
 const SOFT_CLIP: u32 = 4;
@@ -40,10 +39,6 @@ impl CigarCode {
             Self::S => SOFT_CLIP,
         }
     }
-
-    const fn consumes_reference(self) -> bool {
-        matches!(self, Self::M | Self::D)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,70 +47,42 @@ pub(super) struct CigarOp {
     pub(super) code: CigarCode,
 }
 
-// Projection borrows the name until encoding. Owned names remain useful for
-// independently constructed records.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct ProjectedRecord<Q = Vec<u8>> {
-    pub(super) qname: Q,
+/// All variable-length fields borrow the fragment or the projection scratch.
+#[derive(Debug)]
+pub(super) struct ProjectedRecord<'a> {
+    pub(super) qname: &'a [u8],
     pub(super) flag: u16,
     pub(super) ref_id: i32,
     pub(super) pos: i32,
+    /// Exclusive reference end before applying the minimum bin width.
+    pub(super) end: i32,
     pub(super) mapq: u8,
-    pub(super) cigar: Vec<CigarOp>,
+    pub(super) cigar: &'a [CigarOp],
     pub(super) next_ref_id: i32,
     pub(super) next_pos: i32,
     pub(super) tlen: i32,
-    pub(super) seq: Vec<u8>,
-    pub(super) qual: Vec<u8>,
+    pub(super) seq: &'a [u8],
+    pub(super) qual: &'a [u8],
     pub(super) nm: Option<u32>,
-    pub(super) md: Option<String>,
-    pub(super) sa: Option<String>,
-    pub(super) mate_cigar: Option<String>,
+    pub(super) md: Option<&'a str>,
+    pub(super) sa: Option<(&'a str, &'a str)>,
+    pub(super) mate_cigar: Option<&'a str>,
     pub(super) ordinal: u64,
-    pub(super) segment_rank: u32,
-}
-
-impl<Q> ProjectedRecord<Q> {
-    pub(super) fn mapped(&self) -> bool {
-        self.flag & Flags::UNMAPPED.bits() == 0
-    }
-
-    /// Whether the record has a position. An unmapped mate has that of its mapped mate.
-    pub(super) fn placed(&self) -> bool {
-        self.ref_id >= 0
-    }
-
-    /// Exclusive end for indexing a placed record. A zero-span CIGAR
-    /// occupies one reference base for bin selection.
-    pub(super) fn index_end(&self) -> Result<i64, BamOutputError> {
-        let mut end = i64::from(self.pos);
-        for op in &self.cigar {
-            if op.code.consumes_reference() {
-                end = end.checked_add(i64::from(op.len)).ok_or_else(|| {
-                    BamOutputError::Projection("CIGAR reference span overflow".to_owned())
-                })?;
-            }
-        }
-        Ok(end.max(i64::from(self.pos) + 1))
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct BamProjectedRecord<Q = Vec<u8>> {
-    pub(super) record: ProjectedRecord<Q>,
+    pub(super) component: Option<usize>,
     pub(super) conversion: Option<ChemistryComparison>,
-    pub(super) multi_source: bool,
     pub(super) equal_best: bool,
 }
 
-fn long_cigar_placeholder<Q>(
-    record: &ProjectedRecord<Q>,
-    read_length: u32,
-    end: i64,
-) -> Result<[u32; 2], BamOutputError> {
-    let span = end
-        .checked_sub(i64::from(record.pos))
-        .ok_or_else(|| BamOutputError::Projection("CIGAR reference span overflow".to_owned()))?;
+#[cfg(test)]
+pub(super) fn cigar_end(pos: i32, cigar: &[CigarOp]) -> i32 {
+    pos + cigar
+        .iter()
+        .filter(|op| matches!(op.code, CigarCode::M | CigarCode::D))
+        .map(|op| op.len as i32)
+        .sum::<i32>()
+}
+
+fn long_cigar_placeholder(read_length: u32, span: i64) -> Result<[u32; 2], BamOutputError> {
     if read_length >= 1 << 28 || !(0..1 << 28).contains(&span) {
         return Err(BamOutputError::Projection(
             "long CIGAR read length or reference span exceeds 28 bits".to_owned(),
@@ -127,36 +94,36 @@ fn long_cigar_placeholder<Q>(
 /// Encodes a record without its duplicate flag and `ZD` tag. Grouping supplies
 /// both later, so the tag comes last.
 pub(super) fn encode(
-    projected: &BamProjectedRecord<impl AsRef<[u8]>>,
+    record: &ProjectedRecord<'_>,
     read_group: &str,
 ) -> Result<BamRecord, BamOutputError> {
-    let error = |message: &str| BamOutputError::Projection(message.to_owned());
-    let record = &projected.record;
-    let qname = record.qname.as_ref();
-    let end = record.index_end()?;
-    let read_length =
-        u32::try_from(record.seq.len()).map_err(|_| error("read length exceeds BAM u32"))?;
-    if record.qual.len() != record.seq.len() || record.qual.iter().any(|&q| q > MAX_QUALITY) {
-        return Err(error("invalid BAM base qualities"));
-    }
-    let name_length =
-        u8::try_from(qname.len() + 1).map_err(|_| error("read name exceeds the BAM limit"))?;
+    let qname = record.qname;
+    // The projector checks QNAME. FASTQ and archive readers bound SEQ and
+    // validate the matching Phred+33 qualities before projection.
+    let read_length = record.seq.len() as u32;
+    let name_length = (qname.len() + 1) as u8;
+    // A placed unmapped mate occupies one base, including at the i32 limit.
+    let end = i64::from(record.end).max(i64::from(record.pos) + 1);
     // The fixed fields count at most 65,535 operations. A longer CIGAR moves to
     // the CG tag, and two operations with the same spans take its place.
     let short_cigar = u16::try_from(record.cigar.len()).ok();
     let placeholder = if short_cigar.is_none() {
-        Some(long_cigar_placeholder(record, read_length, end)?)
+        Some(long_cigar_placeholder(
+            read_length,
+            end - i64::from(record.pos),
+        )?)
     } else {
         None
     };
-    let bin = if record.placed() {
+    let bin = if record.ref_id >= 0 {
         region_bin(record.pos as u32, (end - 1) as u32)
     } else {
         UNPLACED_BIN
     };
 
-    let texts = [&record.md, &record.sa, &record.mate_cigar];
-    let text_bytes: usize = texts.into_iter().flatten().map(|text| text.len() + 4).sum();
+    let text_bytes = record.md.map_or(0, |s| s.len() + 4)
+        + record.sa.map_or(0, |(a, b)| a.len() + b.len() + 4)
+        + record.mate_cigar.map_or(0, |s| s.len() + 4);
     let mut out = Vec::with_capacity(
         // The fixed fields, then the sequence and qualities, then the other tags.
         32 + qname.len()
@@ -186,25 +153,33 @@ pub(super) fn encode(
         out.extend(clip.to_le_bytes());
         out.extend(skip.to_le_bytes());
     } else {
-        push_cigar(&mut out, &record.cigar);
+        push_cigar(&mut out, record.cigar);
     }
     out.extend(record.seq.chunks(2).map(|pair| {
         let second = pair.get(1).map_or(0, |&base| base_code(base));
         base_code(pair[0]) << 4 | second
     }));
-    out.extend_from_slice(&record.qual);
+    out.extend_from_slice(record.qual);
 
     if let Some(nm) = record.nm {
-        let nm = i32::try_from(nm).map_err(|_| error("NM exceeds BAM i32"))?;
+        let nm = i32::try_from(nm)
+            .map_err(|_| BamOutputError::Projection("NM exceeds BAM i32".into()))?;
         out.extend(b"NMi");
         out.extend(nm.to_le_bytes());
     }
-    for (tag, text) in [b"MD", b"SA", b"MC"].into_iter().zip(texts) {
-        if let Some(text) = text {
-            push_text(&mut out, tag, text);
-        }
+    if let Some(md) = record.md {
+        push_text(&mut out, b"MD", md);
     }
-    if let Some(chemistry) = projected.conversion {
+    if let Some((before, after)) = record.sa {
+        out.extend(b"SAZ");
+        out.extend_from_slice(before.as_bytes());
+        out.extend_from_slice(after.as_bytes());
+        out.push(0);
+    }
+    if let Some(mc) = record.mate_cigar {
+        push_text(&mut out, b"MC", mc);
+    }
+    if let Some(chemistry) = record.conversion {
         let ct = chemistry == ChemistryComparison::C2T;
         let reverse = record.flag & Flags::REVERSE_COMPLEMENTED.bits() != 0;
         push_text(&mut out, b"XG", if ct { "CT" } else { "GA" });
@@ -213,15 +188,16 @@ pub(super) fn encode(
     }
     push_text(&mut out, b"RG", read_group);
     out.extend(b"ZTC");
-    out.push(projected.equal_best.into());
-    if projected.multi_source {
-        use std::io::Write as _;
-        write!(out, "ZKZcomponent={}\0", record.segment_rank).expect("writing to a Vec");
+    out.push(record.equal_best.into());
+    if let Some(component) = record.component {
+        out.extend_from_slice(b"ZKZcomponent=");
+        out.extend_from_slice(itoa::Buffer::new().format(component).as_bytes());
+        out.push(0);
     }
     if short_cigar.is_none() {
         out.extend(b"CGBI");
         out.extend((record.cigar.len() as u32).to_le_bytes());
-        push_cigar(&mut out, &record.cigar);
+        push_cigar(&mut out, record.cigar);
     }
     Ok(BamRecord {
         ordinal: record.ordinal,
@@ -285,45 +261,60 @@ mod tests {
 
     use super::*;
 
-    fn record(cigar: &[(CigarCode, u32)], pos: i32) -> BamProjectedRecord {
+    struct Fixture {
+        pos: i32,
+        cigar: Vec<CigarOp>,
+        seq: Vec<u8>,
+        qual: Vec<u8>,
+    }
+
+    fn fixture(cigar: &[(CigarCode, u32)], pos: i32) -> Fixture {
         let read: u32 = cigar
             .iter()
             .filter(|(code, _)| *code != CigarCode::D)
             .map(|(_, len)| len)
             .sum();
         let read = if cigar.is_empty() { 5 } else { read as usize };
-        BamProjectedRecord {
-            conversion: Some(ChemistryComparison::C2T),
-            equal_best: true,
-            multi_source: true,
-            record: ProjectedRecord {
-                qname: b"read/1".to_vec(),
+        Fixture {
+            pos,
+            cigar: cigar
+                .iter()
+                .map(|&(code, len)| CigarOp { code, len })
+                .collect(),
+            seq: (0..read).map(|i| b"ACGTNacgtnRYx="[i % 14]).collect(),
+            qual: (0..read).map(|i| (i % 94) as u8).collect(),
+        }
+    }
+
+    impl Fixture {
+        fn record(&self) -> ProjectedRecord<'_> {
+            ProjectedRecord {
+                conversion: Some(ChemistryComparison::C2T),
+                equal_best: true,
+                component: Some(12),
+                qname: b"read/1",
                 flag: 0,
                 ref_id: 1,
-                pos,
+                pos: self.pos,
                 mapq: 37,
-                cigar: cigar
-                    .iter()
-                    .map(|&(code, len)| CigarOp { code, len })
-                    .collect(),
+                end: cigar_end(self.pos, &self.cigar),
+                cigar: &self.cigar,
                 next_ref_id: 0,
                 next_pos: 70_000,
                 tlen: -321,
-                seq: (0..read).map(|i| b"ACGTNacgtnRYx="[i % 14]).collect(),
-                qual: (0..read).map(|i| (i % 94) as u8).collect(),
+                seq: &self.seq,
+                qual: &self.qual,
                 nm: Some(3),
-                md: Some("10A5^C7".into()),
-                sa: Some("chr1,5,+,9M,60,0;".into()),
-                mate_cigar: Some("5M".into()),
-                segment_rank: 12,
+                md: Some("10A5^C7"),
+                sa: Some(("chr1,5,+,", "9M,60,0;")),
+                mate_cigar: Some("5M"),
                 ordinal: 9,
-            },
+            }
         }
     }
 
     /// The same record as the encoder of noodles writes it.
-    fn reference(projected: &BamProjectedRecord) -> Vec<u8> {
-        let record = &projected.record;
+    fn reference(record: &ProjectedRecord<'_>) -> Vec<u8> {
         let index = |id: i32| usize::try_from(id).ok();
         let position = |pos: i32| index(pos).and_then(|pos| Position::new(pos + 1));
         let text = |text: &str| Value::from(text);
@@ -331,15 +322,17 @@ mod tests {
         if let Some(nm) = record.nm {
             data.push((*b"NM", Value::Int32(nm as i32)));
         }
-        for (tag, value) in [
-            (b"MD", &record.md),
-            (b"SA", &record.sa),
-            (b"MC", &record.mate_cigar),
-        ] {
-            data.extend(value.as_ref().map(|value| (*tag, text(value))));
+        if let Some(md) = record.md {
+            data.push((*b"MD", text(md)));
+        }
+        if let Some((a, b)) = record.sa {
+            data.push((*b"SA", text(&format!("{a}{b}"))));
+        }
+        if let Some(mc) = record.mate_cigar {
+            data.push((*b"MC", text(mc)));
         }
         let reverse = record.flag & Flags::REVERSE_COMPLEMENTED.bits() != 0;
-        if let Some(conversion) = projected.conversion {
+        if let Some(conversion) = record.conversion {
             let (genome, strand, read) = match (conversion, reverse) {
                 (ChemistryComparison::C2T, false) => ("CT", "f", "CT"),
                 (ChemistryComparison::C2T, true) => ("CT", "f", "GA"),
@@ -351,9 +344,9 @@ mod tests {
             data.push((*b"XR", text(read)));
         }
         data.push((*b"RG", text("rg1")));
-        data.push((*b"ZT", Value::from(i32::from(projected.equal_best))));
-        if projected.multi_source {
-            let component = format!("component={}", record.segment_rank);
+        data.push((*b"ZT", Value::from(i32::from(record.equal_best))));
+        if let Some(component) = record.component {
+            let component = format!("component={component}");
             data.push((*b"ZK", text(&component)));
         }
         let cigar = record.cigar.iter().map(|op| {
@@ -366,12 +359,12 @@ mod tests {
             Op::new(kind, op.len as usize)
         });
         let mut sam = RecordBuf::builder()
-            .set_name(record.qname.clone())
+            .set_name(record.qname.to_vec())
             .set_flags(Flags::from(record.flag))
             .set_mapping_quality(MappingQuality::new(record.mapq).unwrap())
             .set_cigar(cigar.collect())
             .set_template_length(record.tlen)
-            .set_sequence(Sequence::from(record.seq.clone()))
+            .set_sequence(Sequence::from(record.seq.to_vec()))
             .set_quality_scores(record.qual.iter().copied().collect::<QualityScores>())
             .set_data(data.into_iter().map(|(t, v)| (Tag::from(t), v)).collect())
             .build();
@@ -395,66 +388,74 @@ mod tests {
     #[test]
     fn records_match_those_of_noodles() {
         use CigarCode::{D, I, M, S};
-        let mut records = Vec::new();
-        // Odd and even lengths, and both sides of every bin size.
+        let check = |record: &ProjectedRecord<'_>| {
+            let encoded = encode(record, "rg1").unwrap();
+            assert!(encoded.bytes == reference(record), "{record:?}");
+        };
         for shift in [14, 17, 20, 23, 26, 29, 30] {
             for pos in [(1 << shift) - 100, (1 << shift) - 99, 1 << shift] {
-                records.push(record(&[(M, 100)], pos));
-                records.push(record(&[(S, 4), (M, 60), (I, 1), (D, 9), (M, 30)], pos));
+                check(&fixture(&[(M, 100)], pos).record());
+                check(&fixture(&[(S, 4), (M, 60), (I, 1), (D, 9), (M, 30)], pos).record());
             }
         }
-        records.push(record(&[(S, 7)], 1 << 14));
-        let mut reverse = record(&[(M, 50)], 5);
-        reverse.record.flag = 0x1 | 0x10 | 0x40 | 0x800;
-        reverse.multi_source = false;
+        check(&fixture(&[(S, 7)], 1 << 14).record());
+        let mapped = fixture(&[(M, 50)], 5);
+        let mut longest_name = mapped.record();
+        longest_name.qname = &[b'a'; 254];
+        check(&longest_name);
+        let mut reverse = mapped.record();
+        reverse.flag = 0x1 | 0x10 | 0x40 | 0x800;
+        reverse.component = None;
         reverse.equal_best = false;
-        records.push(reverse.clone());
+        check(&reverse);
         reverse.conversion = Some(ChemistryComparison::G2A);
-        records.push(reverse.clone());
-        reverse.record.flag = 0;
-        records.push(reverse);
-        let mut unmapped = record(&[], 16_384);
-        unmapped.conversion = None;
-        let fields = &mut unmapped.record;
+        check(&reverse);
+        reverse.flag = 0;
+        check(&reverse);
+        let empty = fixture(&[], 16_384);
+        let mut fields = empty.record();
+        fields.conversion = None;
+        fields.component = None;
         fields.flag = 0x1 | 0x4 | 0x80;
         fields.mapq = 0;
         (fields.nm, fields.md, fields.sa, fields.mate_cigar) = (None, None, None, None);
-        records.push(unmapped.clone());
-        let fields = &mut unmapped.record;
-        (fields.ref_id, fields.pos) = (-1, -1);
+        check(&fields);
+        (fields.ref_id, fields.pos, fields.end) = (-1, -1, -1);
         (fields.next_ref_id, fields.next_pos, fields.tlen) = (-1, -1, 0);
-        records.push(unmapped);
+        check(&fields);
         // One operation below, at and above the limit of the fixed fields.
         for pairs in [32_767, 32_768] {
             let mut cigar = [(M, 1), (D, 1)].repeat(pairs);
-            records.push(record(&cigar, 3));
+            check(&fixture(&cigar, 3).record());
             cigar.push((M, 1));
-            records.push(record(&cigar, 3));
+            check(&fixture(&cigar, 3).record());
         }
+    }
 
-        for projected in records {
-            let encoded = encode(&projected, "rg1").unwrap();
-            assert!(encoded.bytes == reference(&projected), "{projected:?}");
+    #[test]
+    fn zero_reference_span_uses_one_base_even_at_the_coordinate_limit() {
+        for cigar in [vec![], vec![(CigarCode::I, 2)], vec![(CigarCode::S, 3)]] {
+            let input = fixture(&cigar, i32::MAX);
+            let projected = input.record();
+            assert_eq!(encode(&projected, "rg1").unwrap().end, 1 << 31);
         }
     }
 
     #[test]
     fn long_cigar_lengths_must_fit_before_shifting() {
         const LIMIT: u32 = 1 << 28;
-        let mut record = ProjectedRecord::<Vec<u8>>::default();
         assert_eq!(
-            long_cigar_placeholder(&record, LIMIT - 1, i64::from(LIMIT - 1)).unwrap(),
+            long_cigar_placeholder(LIMIT - 1, i64::from(LIMIT - 1)).unwrap(),
             [0xffff_fff4, 0xffff_fff3]
         );
         for (read, span) in [(LIMIT, 1), (1, i64::from(LIMIT)), (1, 1_i64 << 32), (1, -1)] {
             assert!(matches!(
-                long_cigar_placeholder(&record, read, span),
+                long_cigar_placeholder(read, span),
                 Err(BamOutputError::Projection(_))
             ));
         }
-        record.pos = -1;
         assert!(matches!(
-            long_cigar_placeholder(&record, 1, i64::MAX),
+            long_cigar_placeholder(1, i64::MAX),
             Err(BamOutputError::Projection(_))
         ));
     }
@@ -463,9 +464,12 @@ mod tests {
     fn long_cigar_span_is_checked_during_encoding() {
         let mut cigar = [(CigarCode::M, 1), (CigarCode::D, 1)].repeat(32_768);
         cigar[1].1 = (1 << 28) - cigar.len() as u32;
-        let mut projected = record(&cigar, 0);
+        let input = fixture(&cigar, 0);
+        let projected = input.record();
         assert!(encode(&projected, "rg1").unwrap().bytes == reference(&projected));
-        projected.record.cigar[1].len += 1;
+        cigar[1].1 += 1;
+        let input = fixture(&cigar, 0);
+        let projected = input.record();
         assert!(matches!(
             encode(&projected, "rg1"),
             Err(BamOutputError::Projection(_))
@@ -473,18 +477,13 @@ mod tests {
     }
 
     #[test]
-    fn invalid_qualities_and_names_are_rejected() {
-        let valid = record(&[(CigarCode::M, 10)], 3);
-        let mut quality = valid.clone();
-        quality.record.qual[3] = 94;
-        let mut length = valid.clone();
-        length.record.qual.pop();
-        let mut name = valid.clone();
-        name.record.qname = vec![b'a'; 254];
-        assert!(encode(&name, "rg1").is_ok());
-        name.record.qname.push(b'a');
-        for invalid in [quality, length, name] {
-            assert!(encode(&invalid, "rg1").is_err());
-        }
+    fn nm_must_fit_the_signed_tag() {
+        let input = fixture(&[(CigarCode::M, 10)], 3);
+        let mut record = input.record();
+        record.nm = Some(i32::MAX as u32 + 1);
+        assert!(matches!(
+            encode(&record, "rg1"),
+            Err(BamOutputError::Projection(_))
+        ));
     }
 }

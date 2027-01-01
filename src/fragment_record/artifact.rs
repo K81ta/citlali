@@ -135,22 +135,11 @@ impl ArtifactMetadata {
         if catalog.reference_identity() != reference.reference_id() {
             return Err(err("reference identity differs from catalog"));
         }
-        let contigs = reference
-            .contigs()
-            .iter()
-            .try_fold(0usize, |bytes, contig| {
-                bytes
-                    .checked_add(std::mem::size_of::<ArtifactContig>())
-                    .and_then(|v| v.checked_add(contig.name.len()))
-                    .ok_or("artifact metadata allocation overflow")
-            })?;
+        let contigs = reference.contigs();
+        let bytes = contigs.len() * size_of::<ArtifactContig>()
+            + contigs.iter().map(|c| c.name.len()).sum::<usize>();
         memory
-            .check(
-                catalog
-                    .owned_bytes()
-                    .checked_add(contigs)
-                    .ok_or("artifact metadata allocation overflow")?,
-            )
+            .check(catalog.owned_bytes() + bytes)
             .map_err(ArtifactError::Resource)?;
         Ok(Self {
             catalog: catalog.clone(),
@@ -158,23 +147,17 @@ impl ArtifactMetadata {
         })
     }
     fn owned_bytes(&self) -> usize {
-        self.catalog
-            .owned_bytes()
-            .saturating_add(
-                self.contigs
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<ArtifactContig>()),
-            )
-            .saturating_add(
-                self.contigs
-                    .iter()
-                    .map(|c| c.name.capacity())
-                    .sum::<usize>(),
-            )
+        self.catalog.owned_bytes()
+            + self.contigs.capacity() * size_of::<ArtifactContig>()
+            + self
+                .contigs
+                .iter()
+                .map(|c| c.name.capacity())
+                .sum::<usize>()
     }
 
-    /// Read a header of this format version. The contigs are compared with those
-    /// of the reference one by one, so only the catalog is copied.
+    /// Decode the body after the version check. Compare borrowed contig fields
+    /// before allocating the owned metadata from the reference.
     fn decode(
         header: &[u8],
         reference: &CanonicalReference,
@@ -182,12 +165,12 @@ impl ArtifactMetadata {
         other: usize,
     ) -> Result<Self> {
         let mismatch = || err("FragmentRecord artifact reference mismatch");
-        let (_, rest) = postcard::take_from_bytes::<u32>(header).map_err(err)?;
-        let (json, rest) = postcard::take_from_bytes::<&[u8]>(rest).map_err(err)?;
+        let (json, rest) = postcard::take_from_bytes::<&[u8]>(header).map_err(err)?;
         let (count, mut rest) = postcard::take_from_bytes::<u64>(rest).map_err(err)?;
         if count != reference.contigs().len() as u64 {
             return Err(mismatch());
         }
+        let mut contigs = reference.contigs().len() * size_of::<ArtifactContig>();
         for contig in reference.contigs() {
             let (saved, next) =
                 postcard::take_from_bytes::<(u64, &str, u64, [u8; 16])>(rest).map_err(err)?;
@@ -201,13 +184,12 @@ impl ArtifactMetadata {
             {
                 return Err(mismatch());
             }
+            contigs += contig.name.len();
             rest = next;
         }
         if !rest.is_empty() {
             return Err(err("trailing artifact header bytes"));
         }
-        let names: usize = reference.contigs().iter().map(|c| c.name.len()).sum();
-        let contigs = names + reference.contigs().len() * size_of::<ArtifactContig>();
         memory
             .check(
                 other
@@ -287,19 +269,18 @@ fn decode_column(
     Ok(())
 }
 
-fn compression_layout(block: &Columns) -> Result<(usize, usize)> {
-    let largest = block.iter().map(<[u8]>::len).max().unwrap_or(0);
-    // The largest slack need not be that of the largest column.
-    let slack = block
-        .iter()
-        .map(|c| zstd_safe::compress_bound(c.len()) - c.len())
-        .max()
-        .unwrap_or(0);
-    let bytes = block
-        .len()
-        .checked_add(slack)
-        .ok_or("artifact compression buffer overflow")?;
-    Ok((bytes, compression_workspace(largest)))
+// The raw columns total at most MAX_BLOCK. Only the current column
+// needs space beyond its raw length, since larger frames are discarded.
+fn compression_layout(block: &Columns) -> (usize, usize) {
+    let mut bytes = 0;
+    let mut largest = 0;
+    let mut slack = 0;
+    for column in block.iter() {
+        bytes += column.len();
+        largest = largest.max(column.len());
+        slack = slack.max(zstd_safe::compress_bound(column.len()) - column.len());
+    }
+    (bytes + slack, compression_workspace(largest))
 }
 
 fn encode_block(
@@ -308,14 +289,8 @@ fn encode_block(
     memory: &Capacity,
     other: usize,
 ) -> Result<Vec<u8>> {
-    let (bytes, workspace) = compression_layout(block)?;
-    let mut payload = buffer(
-        memory,
-        bytes,
-        other
-            .checked_add(workspace)
-            .ok_or("artifact workspace overflow")?,
-    )?;
+    let (bytes, workspace) = compression_layout(block);
+    let mut payload = buffer(memory, bytes, other + workspace)?;
     let mut context = zstd_safe::CCtx::try_create().ok_or("cannot allocate compression context")?;
     let mut end = 0;
     for (column, lengths) in block.iter().zip(lengths) {
@@ -345,12 +320,9 @@ pub struct ArtifactWriter {
     tally: MappingSummary,
     block: Columns,
     record_buffer: Columns,
-    block_count: u32,
-    block_first: u64,
-    catalog: RunSemanticCatalog,
+    paired: bool,
     target_bytes: usize,
     memory: Capacity,
-    metadata_bytes: usize,
 }
 impl ArtifactWriter {
     pub fn create(
@@ -391,14 +363,6 @@ impl ArtifactWriter {
             admitted_json.saturating_add(metadata.owned_bytes()),
         )?;
         postcard::to_slice(&wire, &mut header).map_err(err)?;
-        let metadata_bytes = IO_BUFFER_BYTES
-            .checked_add(metadata.catalog.owned_bytes())
-            .ok_or("artifact metadata allocation overflow")?;
-        // Admit both the header and the retained writer state before touching
-        // the path.
-        memory
-            .check(metadata_bytes.saturating_add(metadata.owned_bytes()))
-            .map_err(ArtifactError::Resource)?;
         let parent = path.parent().ok_or("artifact path has no parent")?;
         std::fs::create_dir_all(parent).map_err(err)?;
         let file = File::create_new(path).map_err(err)?;
@@ -415,12 +379,9 @@ impl ArtifactWriter {
             tally: MappingSummary::default(),
             block: Columns::default(),
             record_buffer: Columns::default(),
-            block_count: 0,
-            block_first: 0,
-            catalog: metadata.catalog.clone(),
+            paired: metadata.catalog.library().paired,
             target_bytes,
             memory: *memory,
-            metadata_bytes,
         })
     }
     /// Append a record from outside the mapper, once it is checked.
@@ -441,47 +402,46 @@ impl ArtifactWriter {
         &mut self,
         record: &FragmentRecord<impl std::ops::Deref<Target = [u8]>>,
     ) -> Result<()> {
-        record.validate_catalog(&self.catalog)?;
+        record.validate_layout(self.paired)?;
         if record.ordinal != self.tally.fragments {
             return Err(err("FragmentRecord ordinals must be contiguous"));
         }
-        self.record_buffer.clear();
-        let other = self.metadata_bytes.saturating_add(self.block.capacity());
-        self.record_buffer.push(record, &self.memory, other)?;
+        let lengths = self.record_buffer.stage(
+            record,
+            &self.memory,
+            IO_BUFFER_BYTES + self.block.capacity(),
+        )?;
         // A single oversized record occupies its own block. Only the exact
         // encoded length determines the on-disk boundary.
-        if self.block_count != 0 && self.block.len() + self.record_buffer.len() > self.target_bytes
+        if self.block.record_count() != 0
+            && self.block.len() + lengths.iter().sum::<usize>() > self.target_bytes
         {
             self.flush_block()?;
         }
-        if self.block_count == 0 {
-            self.block_first = record.ordinal;
-        }
-        let other = self
-            .metadata_bytes
-            .saturating_add(self.record_buffer.capacity());
-        self.block
-            .append(&self.record_buffer, &self.memory, other)?;
-        self.block_count += 1;
+        self.block.append(
+            record,
+            &self.record_buffer,
+            lengths,
+            &self.memory,
+            IO_BUFFER_BYTES + self.record_buffer.capacity(),
+        )?;
         self.tally.push(record);
         Ok(())
     }
 
     fn flush_block(&mut self) -> Result<()> {
-        if self.block_count == 0 {
+        let count = self.block.record_count();
+        if count == 0 {
             return Ok(());
         }
         let mut lengths = ColumnLengths::default();
-        let other = self
-            .metadata_bytes
-            .saturating_add(self.block.capacity())
-            .saturating_add(self.record_buffer.capacity());
+        let other = IO_BUFFER_BYTES + self.block.capacity() + self.record_buffer.capacity();
         let payload = encode_block(&self.block, &mut lengths, &self.memory, other)?;
-        let header = block_header(self.block_count, self.block_first, &lengths, &payload);
+        let first = self.tally.fragments - u64::from(count);
+        let header = block_header(count, first, &lengths, &payload);
         self.out.write_all(&header).map_err(err)?;
         self.out.write_all(&payload).map_err(err)?;
         self.block.clear();
-        self.block_count = 0;
         Ok(())
     }
 
@@ -489,7 +449,7 @@ impl ArtifactWriter {
         self.record_buffer = Columns::default();
         self.flush_block()?;
         self.block = Columns::default();
-        let mut encoded = buffer(&self.memory, wire_size(&self.tally)?, self.metadata_bytes)?;
+        let mut encoded = buffer(&self.memory, wire_size(&self.tally)?, IO_BUFFER_BYTES)?;
         postcard::to_slice(&self.tally, &mut encoded).map_err(err)?;
         self.out.write_all(END).map_err(err)?;
         self.out
@@ -565,13 +525,10 @@ impl ArtifactReader {
         if n > MAX_HEADER {
             return Err(err("artifact header exceeds size limit"));
         }
-        memory
-            .check(IO_BUFFER_BYTES + n)
-            .map_err(ArtifactError::Resource)?;
-        let mut bytes = vec![0; n];
+        let mut bytes = buffer(memory, n, IO_BUFFER_BYTES)?;
         input.read_exact(&mut bytes).map_err(err)?;
         // The version comes first, so that an older layout is never decoded.
-        let (version, _) = postcard::take_from_bytes::<u32>(&bytes).map_err(err)?;
+        let (version, body) = postcard::take_from_bytes::<u32>(&bytes).map_err(err)?;
         if version != FORMAT_VERSION {
             return Err(err(format!(
                 "this fragment file uses format {version}, but this CITLALI reads format {FORMAT_VERSION}; export it with the producing release or map the FASTQs again",
@@ -582,11 +539,9 @@ impl ArtifactReader {
         if u32::from_le_bytes(crc) != crc32fast::hash(&bytes) {
             return Err(err("artifact header checksum mismatch"));
         }
-        let metadata = ArtifactMetadata::decode(&bytes, reference, memory, IO_BUFFER_BYTES + n)?;
+        let metadata = ArtifactMetadata::decode(body, reference, memory, IO_BUFFER_BYTES + n)?;
         drop(bytes);
-        let metadata_bytes = IO_BUFFER_BYTES
-            .checked_add(metadata.owned_bytes())
-            .ok_or("metadata allocation overflow")?;
+        let metadata_bytes = IO_BUFFER_BYTES + metadata.owned_bytes();
         memory
             .check(metadata_bytes)
             .map_err(ArtifactError::Resource)?;
@@ -789,7 +744,7 @@ impl StoredBlock {
             }
         }
         Ok(BlockRecords {
-            columns: ColumnReader::new(bytes, decoded, self.count as usize)?,
+            columns: ColumnReader::new(bytes, decoded)?,
             remaining: self.count,
             ordinal: self.first,
         })
@@ -808,8 +763,7 @@ impl BlockRecords {
         }
         let paired = metadata.catalog.library().paired;
         let record = self.columns.next(self.ordinal, paired, memory, retained)?;
-        record.validate()?;
-        record.validate_reference_bounds(&metadata.contigs)?;
+        record.validate_decoded(&metadata.contigs)?;
         self.ordinal += 1;
         self.remaining -= 1;
         if self.remaining == 0 && !self.columns.is_empty() {
@@ -1086,8 +1040,14 @@ mod tests {
     fn encode(records: &[FragmentRecord]) -> Columns {
         let memory = Capacity::new(64 << 20).unwrap();
         let mut encoded = Columns::default();
+        let mut staged = Columns::default();
         for record in records {
-            encoded.push(record, &memory, 0).unwrap();
+            let before = encoded.len();
+            let lengths = staged.stage(record, &memory, encoded.capacity()).unwrap();
+            encoded
+                .append(record, &staged, lengths, &memory, staged.capacity())
+                .unwrap();
+            assert_eq!(encoded.len() - before, lengths.iter().sum::<usize>());
         }
         assert!(memory.limit_bytes() >= encoded.capacity());
         encoded
@@ -1196,6 +1156,77 @@ mod tests {
         assert!(decode(&frame, 99).is_err());
         assert!(decode(&frame, 101).is_err());
         assert!(decode(&[&frame[..], &frame].concat(), 200).is_err());
+    }
+
+    #[test]
+    fn physical_resolutions_use_the_v9_flag_bytes() {
+        use PhysicalResolution::*;
+        let records = [
+            Unresolved,
+            SingleEnd,
+            DirectOverlap,
+            AdapterSupported,
+            ReferenceSupported,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, resolution)| {
+            let mut record = unmapped(i as u64);
+            record.physical.resolution = resolution;
+            record
+        })
+        .collect::<Vec<_>>();
+        let mut block = stored(&records);
+        // Quality, sequence, exceptions, names and lengths precede RecordFlags.
+        let start = block.lengths[..5]
+            .iter()
+            .map(|l| l[1] as usize)
+            .sum::<usize>();
+        assert_eq!(&block.payload[start..start + 5], &[0, 1, 2, 3, 4]);
+        let memory = Capacity::new(1 << 20).unwrap();
+        let metadata = Fixture::new().metadata(true, &memory);
+        assert_eq!(decode_all(&block, &metadata, &memory).unwrap(), records);
+        for reserved in 5..=7 {
+            block.payload[start] = reserved;
+            assert!(matches!(
+                decode_all(&block, &metadata, &memory),
+                Err(ArtifactError::Invalid(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn sparse_exceptions_fit_the_decoded_block_limit() {
+        let fixture = Fixture::new();
+        let memory = Capacity::new(64 << 20).unwrap();
+        let mut record = unmapped(0);
+        // Charging three exception bytes per base would exceed MAX_BLOCK.
+        let length = MAX_BLOCK / 4;
+        record.r1 = RawTemplateRead {
+            sequence: vec![b'A'; length],
+            quality: vec![b'I'; length],
+            template_end: length as u64,
+        };
+        record.r1.sequence[length / 2] = b'N';
+        let records = [record];
+        fixture.write("sparse", &records, 512, &memory).unwrap();
+        assert_eq!(fixture.read("sparse", &memory).unwrap(), records);
+    }
+
+    #[test]
+    fn paired_match_preserves_v9_column_bytes() {
+        let block = stored(&[mapped(0)]);
+        assert_eq!(
+            block.lengths.map(|[_, decoded]| decoded),
+            [8, 2, 0, 6, 5, 1, 0, 2, 1, 1, 0, 1, 1, 0, 1]
+        );
+        assert_eq!(
+            block.payload,
+            [
+                33, 40, 47, 54, 33, 40, 47, 54, 0xe4, 0x1b, b'r', b'e', b'a', b'd', b'-', b'0', 6,
+                8, 0, 8, 0, 0x40, 60, 60, 0x40, 0, 0xbc, 4, 0,
+            ]
+        );
     }
 
     #[test]
@@ -1331,10 +1362,39 @@ mod tests {
             ArtifactWriter::create(&fixture.path("failed"), &metadata, 512, &memory).unwrap();
         writer.push(&expected).unwrap();
         // Leave one byte less than the codec and its output require.
-        let (payload, workspace) = compression_layout(&writer.block).unwrap();
-        let required = writer.metadata_bytes + writer.block.capacity() + payload + workspace;
+        let (payload, workspace) = compression_layout(&writer.block);
+        let required = IO_BUFFER_BYTES + writer.block.capacity() + payload + workspace;
         writer.memory = Capacity::new(required - 1).unwrap();
         assert!(matches!(writer.complete(), Err(ArtifactError::Resource(_))));
+    }
+
+    #[test]
+    fn decoded_sources_share_one_record_budget() {
+        let fixture = Fixture::new();
+        let memory = Capacity::new(1 << 20).unwrap();
+        let metadata = fixture.metadata(true, &memory);
+        for count in 1..=3 {
+            let mut record = mapped(0);
+            record.sources = (0..count)
+                .map(|i| source(vec![matched(1, Some(i), None, u64::from(i))]))
+                .collect();
+            record.sources[0].acceptance = Some(BaseAcceptance::Shared(vec![0..1]));
+            let block = stored(std::slice::from_ref(&record));
+            let restore = |limit| {
+                block
+                    .decode(&memory, 0)
+                    .unwrap()
+                    .next(&metadata, &Capacity::new(limit).unwrap(), 0)
+            };
+            let restored = restore(memory.limit_bytes()).unwrap().unwrap();
+            assert_eq!(*restored, record);
+            let required = block.payload.len() + restored.owned_heap_bytes();
+            assert!(matches!(
+                restore(required - 1),
+                Err(ArtifactError::Resource(_))
+            ));
+            assert_eq!(*restore(required).unwrap().unwrap(), record);
+        }
     }
 
     #[test]
@@ -1430,6 +1490,7 @@ mod tests {
             let path = fixture.path(name);
             let mut writer = ArtifactWriter::create(&path, &metadata, 512, &memory).unwrap();
             writer.push(&unmapped(0)).unwrap();
+            writer.flush_block().unwrap(); // Corrupt only the trailer.
             match name {
                 "producer" => writer.tally.counts.search_limited += 1,
                 "fragments" => writer.tally.fragments += 1,
@@ -1456,7 +1517,7 @@ mod tests {
         let large = encode(&[record]);
         let small = encode(&varied_records(true));
         for block in [&large, &large, &small, &large] {
-            let (payload, workspace) = compression_layout(block).unwrap();
+            let (payload, workspace) = compression_layout(block);
             let needed = payload + workspace + block.capacity();
             let mut lengths = ColumnLengths::default();
             let run = |limit, lengths: &mut ColumnLengths| {
@@ -1513,12 +1574,13 @@ mod tests {
     }
 
     #[test]
-    fn a_single_record_and_the_block_share_the_writer_limit() {
+    fn direct_columns_share_the_writer_limit_without_a_second_copy() {
         let fixture = Fixture::new();
         let mut record = unmapped(0);
         record.r1 = read(&vec![b'A'; 256 * 1024], 0);
+        record.r1.sequence[128 * 1024] = b'N';
         let bytes = encode(std::slice::from_ref(&record)).len();
-        let memory = Capacity::new(2 * bytes - 1).unwrap();
+        let memory = Capacity::new(IO_BUFFER_BYTES + bytes - 1).unwrap();
         let metadata = fixture.metadata(true, &memory);
         let mut writer =
             ArtifactWriter::create(&fixture.path("record"), &metadata, 1 << 20, &memory).unwrap();
@@ -1528,6 +1590,15 @@ mod tests {
         ));
         assert_eq!(writer.block.len(), 0);
         assert_eq!(writer.tally.fragments, 0);
+
+        // The same record fits without staging a second copy of its bases.
+        let tight = Capacity::new(2 * bytes - 1).unwrap();
+        let mut writer =
+            ArtifactWriter::create(&fixture.path("direct"), &metadata, 1 << 20, &tight).unwrap();
+        writer.push(&record).unwrap();
+        assert_eq!(writer.block.len(), bytes);
+        // Compression also needs a payload and a workspace.
+        assert!(matches!(writer.complete(), Err(ArtifactError::Resource(_))));
     }
 
     #[test]

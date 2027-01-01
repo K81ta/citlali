@@ -62,12 +62,15 @@ impl Catalog {
         .map_err(|e| ExternalSortError::Codec(e.to_string()))?;
         let crc = crc32fast::hash(&bytes[..BODY]);
         bytes[BODY..].copy_from_slice(&crc.to_le_bytes());
-        if self.file.is_none() {
-            let path = self.path(ws);
-            self.file =
-                Some(File::create_new(&path).map_err(|e| io_error("create run list", &path, e))?);
-        }
-        let file = self.file.as_mut().unwrap();
+        let file = match &mut self.file {
+            Some(file) => file,
+            None => {
+                let path = self.path(ws);
+                self.file.insert(
+                    File::create_new(&path).map_err(|e| io_error("create run list", &path, e))?,
+                )
+            }
+        };
         check_scratch_space(file, ENTRY)
             .map_err(|e| io_error("check run list space", &ws.path, e))?;
         let mut unwritten = &bytes[..];
@@ -89,8 +92,7 @@ impl Catalog {
             }
         }
         if (next * ENTRY) as u64 % SEGMENT_BYTES == 0 {
-            file.flush()
-                .and_then(|_| file.sync_data())
+            file.sync_data()
                 .map_err(|e| io_error("sync run list", &ws.path, e))?;
             discard(file);
         }
@@ -102,9 +104,8 @@ impl Catalog {
 
     fn reader(&mut self, ws: &Workspace) -> Result<File, ExternalSortError> {
         let path = self.path(ws);
-        if let Some(mut file) = self.file.take() {
-            file.flush()
-                .and_then(|_| file.sync_data())
+        if let Some(file) = self.file.take() {
+            file.sync_data()
                 .map_err(|e| io_error("sync run list", &path, e))?;
         }
         let file = File::open(&path).map_err(|e| io_error("open run list", &path, e))?;
@@ -225,8 +226,9 @@ impl Catalog {
                     None => Self::read(&mut file, ws)?,
                 };
                 let candidate = cost.add(&run);
-                if !group.is_empty() && candidate.intermediate() > capacity.limit_bytes() {
-                    required = candidate.intermediate();
+                let bytes = candidate.intermediate();
+                if !group.is_empty() && bytes > capacity.limit_bytes() {
+                    required = bytes;
                     pending = Some(run);
                     break;
                 }
@@ -240,7 +242,7 @@ impl Catalog {
             let run = if group.len() == 1 {
                 group.pop().unwrap()
             } else {
-                merge_to_run(&group, capacity, ws, index, next.generation)?
+                merge_to_run(&group, cost, capacity, ws, index, next.generation)?
             };
             next.push(ws, run)?;
         }

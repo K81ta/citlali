@@ -155,27 +155,25 @@ impl<'a> CpgCounts<'a> {
     pub(super) fn add(
         &mut self,
         contig: u64,
-        position: u64,
+        canonical: u64,
         orientation: GenomicOrientation,
         call: MolecularState,
-    ) -> Result<(), String> {
-        let ordinal = self
-            .rank
-            .ordinal(contig, canonical_cpg(position, orientation))?;
+    ) -> Result<u64, String> {
+        let ordinal = self.rank.ordinal(contig, canonical)?;
         let [methylated, unmethylated] = &mut self.counts[ordinal as usize][orientation as usize];
         let count = match call {
             MolecularState::Methylated => methylated,
             MolecularState::Unmethylated => unmethylated,
             MolecularState::NoCall => {
                 *methylated |= NO_CALL;
-                return Ok(());
+                return Ok(ordinal);
             }
         };
         if *count & !NO_CALL == !NO_CALL {
             return Err("too many molecules at one CpG".to_owned());
         }
         *count += 1;
-        Ok(())
+        Ok(ordinal)
     }
 
     /// Passes on every cytosine with a call or a NoCall, in reference order.
@@ -196,10 +194,13 @@ impl<'a> CpgCounts<'a> {
                     continue;
                 }
                 let positions = start..(start + RANK_BLOCK).min(contig.base_length);
-                if reference.count_cpgs(contig, positions.clone()) != counts.len() as u64 {
-                    return Err(inconsistent(contig, start));
-                }
-                for (position, strands) in reference.cpg_positions(contig, positions).zip(counts) {
+                // Check both ends of the rank interval as we enumerate it.
+                // A plain zip would silently discard a missing or extra CpG.
+                let mut positions = reference.cpg_positions(contig, positions);
+                for strands in counts {
+                    let position = positions
+                        .next()
+                        .ok_or_else(|| inconsistent(contig, start))?;
                     for (orientation, &[methylated, unmethylated]) in
                         [GenomicOrientation::Forward, GenomicOrientation::Reverse]
                             .into_iter()
@@ -217,6 +218,9 @@ impl<'a> CpgCounts<'a> {
                         publish(key, [methylated & !NO_CALL, unmethylated])?;
                     }
                 }
+                if positions.next().is_some() {
+                    return Err(inconsistent(contig, start));
+                }
             }
         }
         Ok(())
@@ -226,4 +230,37 @@ impl<'a> CpgCounts<'a> {
 /// The position of the C on the forward strand.
 pub(super) fn canonical_cpg(position: u64, orientation: GenomicOrientation) -> u64 {
     position - u64::from(orientation == GenomicOrientation::Reverse)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn occupied_block_requires_exactly_the_reference_cpgs() {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("reference.fa");
+        let root = dir.path().join("reference");
+        let first = format!("CGCG{}", "A".repeat(RANK_BLOCK as usize - 4));
+        std::fs::write(&fasta, format!(">chr\n{first}CGCG\n")).unwrap();
+        crate::reference::test_support::prepare_reference_base(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let memory = Capacity::new(4096).unwrap();
+        // The stale checkpoints are monotone and preserve the total.
+        // An ordinary zip would hide either mismatch in the first block.
+        for checkpoint in [1, 2, 3] {
+            let mut counts = CpgCounts::new(&reference, None, &memory).unwrap().unwrap();
+            Rc::get_mut(&mut counts.rank).unwrap().prefixes[1] = checkpoint;
+            counts
+                .add(
+                    0,
+                    0,
+                    GenomicOrientation::Forward,
+                    MolecularState::Methylated,
+                )
+                .unwrap();
+            let result = counts.finish(|_, _| Ok(()));
+            assert_eq!(result.is_ok(), checkpoint == 2);
+        }
+    }
 }

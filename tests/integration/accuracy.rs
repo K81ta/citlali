@@ -17,7 +17,7 @@ use noodles_sam::alignment::record::cigar::op::Kind;
 
 const READ_LENGTH: usize = 100;
 /// Contig, 0-based position and whether the read matches the reverse strand.
-type Base = (String, usize, bool);
+type Base<'a> = (&'a str, usize, bool);
 
 #[derive(Debug)]
 struct Score {
@@ -104,24 +104,27 @@ fn score(condition: &str, direction: &str, trim: &str) -> Score {
     };
     let mut origins = HashMap::new();
     let mut calls: HashMap<(String, usize, char), u64> = HashMap::new();
-    for row in read_gzip(&reads.join("truth.tsv.gz")).lines().skip(1) {
+    let truth = read_gzip(&reads.join("truth.tsv.gz"));
+    for row in truth.lines().skip(1) {
         let [name, original, clip, segments, cpgs] =
             row.split('\t').collect::<Vec<_>>().try_into().unwrap();
         let clip: usize = clip.parse().unwrap();
-        let mut template: Vec<Base> = Vec::new();
+        let mut template: Vec<Base<'_>> = Vec::new();
         for segment in segments.split(',') {
             let [contig, interval, strand] =
                 segment.split(':').collect::<Vec<_>>().try_into().unwrap();
             let (start, end) = interval.split_once('-').unwrap();
             let positions = start.parse::<usize>().unwrap()..end.parse().unwrap();
             if strand == "+" {
-                template.extend(positions.map(|p| (contig.to_owned(), p, false)));
+                template.extend(positions.map(|p| (contig, p, false)));
             } else {
-                template.extend(positions.rev().map(|p| (contig.to_owned(), p, true)));
+                template.extend(positions.rev().map(|p| (contig, p, true)));
             }
         }
         score.bases += 2 * (template.len().min(READ_LENGTH) - clip);
-        origins.insert(name.to_owned(), (clip, template));
+        assert!(origins
+            .insert(name.as_bytes(), (clip, template, [false; 2]))
+            .is_none());
         // PCR copies observe the same molecule, so only the original counts.
         if name == original && cpgs != "." {
             for cpg in cpgs.split(',') {
@@ -150,10 +153,19 @@ fn score(condition: &str, direction: &str, trim: &str) -> Score {
     for record in bam.records() {
         let record = record.unwrap();
         let flags = record.flags();
+        assert!(flags.is_segmented() && !flags.is_secondary());
+        assert_ne!(flags.is_first_segment(), flags.is_last_segment());
+        let name: &[u8] = record.name().unwrap();
+        let (clip, template, primary) = origins.get_mut(name).unwrap();
+        let second = flags.is_last_segment();
+        if !flags.is_supplementary() {
+            let seen = &mut primary[usize::from(second)];
+            assert!(!*seen, "repeated primary for {:?}", record.name());
+            *seen = true;
+        }
         if flags.is_unmapped() {
             continue;
         }
-        let (clip, template) = &origins[&record.name().unwrap().to_string()];
         let contig = &contigs[record.reference_sequence_id().unwrap().unwrap()];
         let reverse = flags.is_reverse_complemented();
         let mut position = record.alignment_start().unwrap().unwrap().get() - 1;
@@ -176,14 +188,14 @@ fn score(condition: &str, direction: &str, trim: &str) -> Score {
                         continue;
                     }
                     // R1 reads the template forwards and R2 reads it backwards.
-                    let (slot, flip) = if flags.is_last_segment() {
-                        (template.len().checked_sub(cycle + 1), true)
+                    let slot = if second {
+                        template.len().checked_sub(cycle + 1)
                     } else {
-                        (Some(cycle), false)
+                        Some(cycle)
                     };
                     let expected = slot.and_then(|slot| template.get(slot));
                     if expected.is_some_and(|(c, p, strand)| {
-                        c == contig && *p == position + i && *strand ^ flip == reverse
+                        *c == contig.as_str() && *p == position + i && *strand ^ second == reverse
                     }) {
                         score.bases_correct += 1;
                     } else {
@@ -200,6 +212,15 @@ fn score(condition: &str, direction: &str, trim: &str) -> Score {
         }
     }
 
+    for (name, (_, _, primary)) in origins {
+        assert_eq!(
+            primary,
+            [true; 2],
+            "missing primary for {}",
+            String::from_utf8_lossy(name)
+        );
+    }
+
     for row in read_gzip(&run.join("methylation.cov.gz")).lines() {
         let fields: Vec<_> = row.split('\t').collect();
         for (state, count) in [('M', fields[4]), ('U', fields[5])] {
@@ -209,7 +230,7 @@ fn score(condition: &str, direction: &str, trim: &str) -> Score {
                 fields[1].parse::<usize>().unwrap() - 1,
                 state,
             );
-            let correct = count.min(calls.get(&key).copied().unwrap_or(0));
+            let correct = count.min(calls.remove(&key).unwrap_or(0));
             score.cpgs_correct += correct;
             score.cpgs_wrong += count - correct;
         }

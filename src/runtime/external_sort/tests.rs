@@ -108,7 +108,6 @@ fn read_and_verify(meta: RunMeta) -> Result<Vec<Vec<u8>>, ExternalSortError> {
     drain_one(
         &workspace,
         &meta,
-        ReadMode::Payload,
         &mut |_, _, payload| {
             payloads.push(payload.to_vec());
             Ok(())
@@ -153,9 +152,13 @@ fn compressed_blocks_bound_large_records_and_share_one_decoder() {
         + runs.iter().map(|r| r.max_compressed).max().unwrap()
         + decompression_bytes();
     assert_eq!(MergeCost::for_runs(&runs).buffers(), bytes);
-    assert!(Decoder::new(&runs, &Capacity::new(bytes - 1).unwrap()).is_err());
+    assert!(Decoder::allocate(
+        MergeCost::for_runs(&runs),
+        &Capacity::new(bytes - 1).unwrap()
+    )
+    .is_err());
     let exact = Capacity::new(bytes).unwrap();
-    let decoder = Decoder::new(&runs, &exact).unwrap();
+    let decoder = Decoder::allocate(MergeCost::for_runs(&runs), &exact).unwrap();
     assert!(decoder.context.as_ref().unwrap().sizeof() <= decompression_bytes());
     drop(decoder);
 
@@ -164,7 +167,6 @@ fn compressed_blocks_bound_large_records_and_share_one_decoder() {
         &workspace,
         &RunBuffer::default(),
         &runs,
-        ReadMode::Parts,
         &mut |key, tie, payload| {
             assert_eq!((key, tie), (b"k".as_slice(), b"".as_slice()));
             assert_eq!(payload, vec![42; 3 * BLOCK_BYTES]);
@@ -212,7 +214,6 @@ fn raw_and_compressed_blocks_reject_damage_before_delivery() {
             drain_one(
                 &workspace,
                 &meta,
-                ReadMode::Parts,
                 &mut |key, tie, bytes| {
                     assert_eq!(
                         (key, tie, bytes),
@@ -274,7 +275,6 @@ fn segments_are_reclaimed_while_later_blocks_are_still_live() {
     let count = drain_one(
         &workspace,
         &run,
-        ReadMode::Payload,
         &mut |_, _, bytes| {
             assert_eq!(bytes, payload);
             if !run.path.exists() && second.exists() {
@@ -361,7 +361,7 @@ fn compressed_merge_reduces_width_and_cleans_up_on_cancel() {
         }
         assert!(!sorter.runs.fits_sink(64, budget.limit_bytes()));
         let mut count = 0;
-        let result = sorter.finish_with(ReadMode::Parts, |_, _, _, bytes| {
+        let result = sorter.finish_with(|_, _, _, bytes| {
             let row = TestCodec.decode_record(bytes).unwrap();
             assert_eq!(row.key, count);
             count += 1;
@@ -427,7 +427,7 @@ fn borrowed_parts_are_identical_across_spill_boundaries() {
         for (index, row) in records.iter().enumerate() {
             sorter.push(row.clone()).unwrap();
             if (index + 1) % chunk == 0 {
-                sorter.spill_buffer().unwrap();
+                sorter.spill().unwrap();
             }
         }
         assert_eq!(sorter.runs.len(), records.len() / chunk);
@@ -451,6 +451,39 @@ fn borrowed_parts_are_identical_across_spill_boundaries() {
         assert_eq!(tie, expected.tie.to_be_bytes());
         assert_eq!(TestCodec.decode_record(&payload).unwrap(), expected);
     }
+}
+
+#[test]
+fn a_split_head_and_empty_payload_keep_the_following_row_in_sync() {
+    let root = tempfile::tempdir().unwrap();
+    let tracker = SpillDiskTracker::new();
+    let workspace = Workspace::create(root.path(), &tracker).unwrap();
+    let budget = Capacity::new(4096).unwrap();
+    let mut writer =
+        SpillWriter::create(&workspace, workspace.run_path(0, 0), &budget, 0, 0).unwrap();
+    let key = vec![1; 3 * writer.block.raw.capacity() + 1];
+    writer.write_record(&key, b"tie", 0, &[]).unwrap();
+    writer.write_record(b"z", b"", 1, b"next").unwrap();
+    let run = writer.finish().unwrap();
+    let mut rows = Vec::new();
+    let count = drain_one(
+        &workspace,
+        &run,
+        &mut |k, t, p| {
+            rows.push((k.to_vec(), t.to_vec(), p.to_vec()));
+            Ok(())
+        },
+        &budget,
+    )
+    .unwrap();
+    assert_eq!(count, 2);
+    assert!(rows[0].2.is_empty());
+    assert_eq!(rows[1].2, b"next");
+    assert_eq!(rows[0].0, key);
+    assert_eq!(rows[0].1, b"tie");
+    assert_eq!(rows[1].0, b"z");
+    assert!(rows[1].1.is_empty());
+    assert_eq!(tracker.live_bytes(), 0);
 }
 
 #[test]
@@ -537,7 +570,7 @@ fn sorts_record_keys_without_storing_a_payload() {
         for (i, key) in input.into_iter().enumerate() {
             sorter.push(key).unwrap();
             if run_len != 0 && (i + 1) % run_len == 0 {
-                sorter.spill_buffer().unwrap();
+                sorter.spill().unwrap();
             }
         }
         assert_eq!(sorter.runs.len(), expected_runs);
@@ -619,7 +652,7 @@ fn merges_of_any_width_give_the_same_order_within_the_budget() {
         for i in 0..RUNS * 10 {
             sorter.push(row(i)).unwrap();
             if i % 10 == 9 {
-                sorter.spill_buffer().unwrap();
+                sorter.spill().unwrap();
             }
         }
         assert_eq!(sorter.runs.len(), RUNS as usize);
@@ -647,7 +680,7 @@ fn merges_of_any_width_give_the_same_order_within_the_budget() {
 }
 
 #[test]
-fn variable_width_merge_releases_outliers_and_preserves_the_tight_drain() {
+fn variable_width_merge_fits_combined_maxima_and_preserves_the_tight_drain() {
     let root = tempfile::tempdir().unwrap();
     let tracker = SpillDiskTracker::new();
     let workspace = Workspace::create(root.path(), &tracker).unwrap();
@@ -663,8 +696,8 @@ fn variable_width_merge_releases_outliers_and_preserves_the_tight_drain() {
         for id in ids {
             // The longest key and tie never coincide in one record.
             let key = vec![id; [700, 175, 1, 66][usize::from(id)]];
-            let tie = vec![0; if id == 2 { 680 } else { 1 }];
-            let payload = vec![id; [1900, 140, 130, 120][usize::from(id)]];
+            let tie = vec![0; if id == 2 { 540 } else { 1 }];
+            let payload = vec![id; [120, 140, 1320, 120][usize::from(id)]];
             writer
                 .write_record(&key, &tie, id.into(), &payload)
                 .unwrap();
@@ -676,18 +709,21 @@ fn variable_width_merge_releases_outliers_and_preserves_the_tight_drain() {
     assert!(runs[0].max_head_bytes + runs[0].max_payload_bytes > budget.limit_bytes());
     let check = |payload: &[u8]| {
         let id = payload[0];
-        assert_eq!(payload.len(), [1900, 140, 130, 120][usize::from(id)]);
+        assert_eq!(payload.len(), [120, 140, 1320, 120][usize::from(id)]);
         assert!(payload.iter().all(|&byte| byte == id));
         id
     };
-    let single_io = runs[0].max_block;
+    // Unlike the independent maxima, each complete row must fit push.
+    for run in &runs {
+        budget
+            .check(run.max_body_bytes + size_of::<BufferedRecord>())
+            .unwrap();
+    }
     let mut ids = Vec::new();
     drain_one(
         &workspace,
         &runs[0],
-        ReadMode::Payload,
         &mut |_, _, p| {
-            budget.check(single_io + p.len()).unwrap();
             ids.push(check(p));
             Ok(())
         },
@@ -700,12 +736,19 @@ fn variable_width_merge_releases_outliers_and_preserves_the_tight_drain() {
     // existing plan must still progress via an intermediate merged run.
     assert!(MergeCost::for_runs(&runs).sink() > budget.limit_bytes());
     seed_run("even", [0, 2]);
-    let merged = merge_to_run(&runs, &budget, &workspace, &mut 0, 1).unwrap();
+    let merged = merge_to_run(
+        &runs,
+        MergeCost::for_runs(&runs),
+        &budget,
+        &workspace,
+        &mut 0,
+        1,
+    )
+    .unwrap();
     ids.clear();
     drain_one(
         &workspace,
         &merged,
-        ReadMode::Payload,
         &mut |_, _, p| {
             ids.push(check(p));
             Ok(())
@@ -715,28 +758,18 @@ fn variable_width_merge_releases_outliers_and_preserves_the_tight_drain() {
     .unwrap();
     assert_eq!(ids, [0, 1, 2, 3]);
 
-    // At the normal direct-merge budget the large payload is released
-    // before the last row.
+    // At the exact direct-merge budget all heads and one payload fit.
     let runs = [seed_run("even", [0, 2]), seed_run("odd", [1, 3])];
-    let budget = Capacity::new(4096).unwrap();
+    let budget = Capacity::new(MergeCost::for_runs(&runs).sink()).unwrap();
     ids.clear();
     merge_to_sink(
         &workspace,
         &RunBuffer::default(),
         &runs,
-        ReadMode::Payload,
-        &mut |_, _, p| {
+        &mut |key, tie, p| {
             let id = check(p);
-            let other_head = match id {
-                0 => head_memory_bytes(175, 1),
-                1 => head_memory_bytes(1, 680),
-                2 => head_memory_bytes(66, 1),
-                3 => 0,
-                _ => unreachable!(),
-            };
-            budget
-                .check(MergeCost::for_runs(&runs).buffers() + other_head + p.len())
-                .unwrap();
+            assert_eq!(key, vec![id; [700, 175, 1, 66][usize::from(id)]]);
+            assert_eq!(tie, vec![0; if id == 2 { 540 } else { 1 }]);
             ids.push(id);
             Ok(())
         },
@@ -745,14 +778,12 @@ fn variable_width_merge_releases_outliers_and_preserves_the_tight_drain() {
     .unwrap();
     assert_eq!(ids, [0, 1, 2, 3]);
 
-    // When a sink stops, the popped node contains a payload, not keys.
-    // It must not be compared with the remaining run while propagating Err.
+    // Stop immediately even while other runs still have pending rows.
     let runs = [seed_run("even", [0, 2]), seed_run("odd", [1, 3])];
     let error = merge_to_sink(
         &workspace,
         &RunBuffer::default(),
         &runs,
-        ReadMode::Payload,
         &mut |_, _, p| {
             if p[0] == 1 {
                 Err(ExternalSortError::Sink("stop".into()))
@@ -855,13 +886,7 @@ fn single_raw_run_rejects_insufficient_space_before_delivery() {
     let run = &sorter.runs.inspect(&sorter.workspace)[0];
     let limit = Capacity::new(run.max_body_bytes - 1).unwrap();
     assert!(matches!(
-        drain_one(
-            &sorter.workspace,
-            run,
-            ReadMode::Parts,
-            &mut |_, _, _| panic!(),
-            &limit
-        ),
+        drain_one(&sorter.workspace, run, &mut |_, _, _| panic!(), &limit),
         Err(ExternalSortError::Memory(_))
     ));
 }
@@ -1007,7 +1032,6 @@ fn streaming_drain_validates_shared_raw_blocks_before_delivery() {
         let result = drain_one(
             &workspace,
             &run,
-            ReadMode::Parts,
             &mut |key, _, _| {
                 seen.push(key[0]);
                 Ok(())
@@ -1115,7 +1139,7 @@ fn descriptor_limited_merge_spills_tail_before_merging_compressed_runs() {
     assert!(sorter.runs.fits_sink(6, budget.limit_bytes()));
     let mut count = 0;
     sorter
-        .finish_with(ReadMode::Parts, |_, _, _, _| {
+        .finish_with(|_, _, _, _| {
             count += 1;
             Ok(())
         })
@@ -1300,7 +1324,7 @@ fn truncation_boundary_drop_trailing_bytes_and_bit_flip_are_detected() {
     let mut sorter = ExternalSorter::new(TestCodec, &config, &budget, &tracker).unwrap();
     sorter.push(record(1, 2)).unwrap();
     sorter.push(record(2, 3)).unwrap();
-    sorter.spill_buffer().unwrap();
+    sorter.spill().unwrap();
     let meta = sorter.runs.inspect(&sorter.workspace)[0].clone();
     let original = fs::read(&meta.path).unwrap();
     assert_eq!(read_and_verify(meta.clone()).unwrap().len(), 2);

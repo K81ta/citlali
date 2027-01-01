@@ -1,15 +1,10 @@
 //! Static summary, file links and provenance remain readable without scripts.
-use super::web::{count, number_table, percent, table};
+use super::web::{count, number_rows, percent, table};
 use super::{escape_html, web, WorkflowSummary};
 use crate::fragment_record::{MoleculeGroupingPolicy, MoleculeKeyCounts};
 use crate::methylation::aggregation::MethylationDetails;
 use crate::workflow::{NonConversionContext, NonConversionFilter};
-use std::fmt::Write as _;
-
-/// `write!` into a `String`, which cannot fail.
-macro_rules! put {
-    ($out:expr, $($arg:tt)*) => { write!($out, $($arg)*).expect("string formatting") };
-}
+use std::fmt;
 
 fn meter(n: u64, total: u64, tone: &str) -> String {
     format!(
@@ -53,6 +48,36 @@ pub(super) fn write(
     out: &mut impl std::io::Write,
     summary: &WorkflowSummary,
 ) -> std::io::Result<()> {
+    let title = summary
+        .mapping_summary
+        .sample_library
+        .sample_label
+        .as_deref()
+        .unwrap_or("Mapping report");
+    let js = if summary.mode == "meth" {
+        concat!(
+            include_str!("web/strands.js"),
+            include_str!("web/methylation.js"),
+            include_str!("web/report.js")
+        )
+    } else {
+        include_str!("web/report.js")
+    };
+    web::write(out, title, Body(summary, title), summary, js)
+}
+
+struct Body<'a>(&'a WorkflowSummary, &'a str);
+impl fmt::Display for Body<'_> {
+    fn fmt(&self, html: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_body(html, self.0, self.1)
+    }
+}
+
+fn write_body(
+    html: &mut fmt::Formatter<'_>,
+    summary: &WorkflowSummary,
+    title: &str,
+) -> fmt::Result {
     let mapping = &summary.mapping_summary;
     let run = &summary.execution_summary;
     let methylation = summary.mode == "meth";
@@ -60,9 +85,8 @@ pub(super) fn write(
     let grouped = run
         .molecule_summary
         .as_ref()
-        .and_then(|molecules| Some((molecules, molecules.class_size_histogram.as_ref()?)));
+        .filter(|molecules| molecules.class_size_histogram.is_some());
     let labels = &mapping.sample_library;
-    let title = labels.sample_label.as_deref().unwrap_or("Mapping report");
     let protocol = mapping
         .methylation_directionality
         .map_or_else(|| "DNA".to_owned(), |d| format!("Methylation, {d}"));
@@ -76,18 +100,19 @@ pub(super) fn write(
         None => "Unspecified",
     };
     let adapters = web::adapter_label(adapter);
-    let mut html = format!(
+    write!(
+        html,
         r#"<header id="overview" data-nav="Overview"><h1>{}</h1><p class="meta">{protocol} · {layout}"#,
         escape_html(title),
-    );
+    )?;
     if let Some(library) = &labels.library_label {
-        put!(html, " · {}", escape_html(library));
+        write!(html, " · {}", escape_html(library))?;
     }
-    put!(
+    write!(
         html,
         r#" · {adapters} · CITLALI {}</p><dl class="stats">"#,
         escape_html(run.citlali_version)
-    );
+    )?;
     let tied = mapping.counts.equal_best_distinct_identity;
     let (unit, column) = if mapping.single_end {
         ("reads", "Reads")
@@ -95,28 +120,34 @@ pub(super) fn write(
         ("pairs", "Pairs")
     };
     let pairs = mapping.fragments;
-    let mut stats = vec![
-        ("Input", count(pairs), unit.to_owned()),
-        (
-            "Mapped",
-            percent(mapping.mapped, pairs, 1),
-            format!("{} {unit}", count(mapping.mapped)),
-        ),
-    ];
+    let mut stat = |name: &str, value: String, note: String| {
+        let class = if value.chars().count() > 10 {
+            "n long"
+        } else {
+            "n"
+        };
+        write!(html, "<div><dt>{name}</dt><dd class=\"{class}\">{value}</dd><dd class=\"of\">{note}</dd></div>")
+    };
+    stat("Input", count(pairs), unit.to_owned())?;
+    stat(
+        "Mapped",
+        percent(mapping.mapped, pairs, 1),
+        format!("{} {unit}", count(mapping.mapped)),
+    )?;
     if !methylation {
-        stats.push((
+        stat(
             "Tied for best",
             percent(tied, pairs, 1),
             format!("{} {unit}", count(tied)),
-        ));
+        )?;
     }
-    if let Some((molecules, _)) = grouped {
+    if let Some(molecules) = grouped {
         let [duplicates, eligible] = [molecules.duplicates, molecules.eligible_fragments];
-        stats.push((
+        stat(
             "Duplicates",
             percent(duplicates, eligible, 1),
             format!("{} of {} {unit}", count(duplicates), count(eligible)),
-        ));
+        )?;
     }
     if let Some(details) = details {
         for (name, calls, decimals) in [
@@ -124,49 +155,38 @@ pub(super) fn write(
             ("CHH methylation", &details.context_calls.chh, 2),
         ] {
             let total = calls.methylated + calls.unmethylated;
-            stats.push((
+            stat(
                 name,
                 percent(calls.methylated, total, decimals),
                 format!("{} calls", count(total)),
-            ));
+            )?;
         }
     }
     if !methylation {
         let total = mapping.insert_sizes.total;
-        stats.push((
+        stat(
             "Median length",
             median_length(&mapping.insert_sizes),
             format!("{} fragments", count(total)),
-        ));
+        )?;
     }
-    for (name, value, note) in stats {
-        let class = if value.chars().count() > 10 {
-            "n long"
-        } else {
-            "n"
-        };
-        put!(
-            html,
-            "<div><dt>{name}</dt><dd class=\"{class}\">{value}</dd><dd class=\"of\">{note}</dd></div>"
-        );
-    }
-    html.push_str("</dl></header>");
+    html.write_str("</dl></header>")?;
     if run.mbias.is_some() {
-        html.push_str(r#"<section class="interactive" id="mbias" data-nav="M-bias"><div class="head"><h2>M-bias</h2></div></section>"#);
+        html.write_str(r#"<section class="interactive" id="mbias" data-nav="M-bias"><div class="head"><h2>M-bias</h2></div></section>"#)?;
     }
     if let Some(details) = details {
-        coverage_section(&mut html, details);
+        coverage_section(html, details)?;
     }
-    html.push_str(r#"<section class="interactive" id="length" data-nav="Fragment length"><div class="head"><h2>Fragment length</h2></div></section>"#);
+    html.write_str(r#"<section class="interactive" id="length" data-nav="Fragment length"><div class="head"><h2>Fragment length</h2></div></section>"#)?;
     let heading = if grouped.is_some() {
         "Mapping and duplicates"
     } else {
         "Mapping"
     };
-    put!(
+    write!(
         html,
         r#"<section id="mapping" data-nav="Mapping"><h2>{heading}</h2><div class="pair"><div><h3>Placement</h3><div class="share" aria-hidden="true">"#
-    );
+    )?;
     let outcomes = [
         ("Mapped without tie", mapping.mapped - tied, "blue"),
         ("Tied for best", tied, "blue-2"),
@@ -174,16 +194,16 @@ pub(super) fn write(
     ];
     for (_, n, tone) in outcomes {
         if n > 0 {
-            put!(html, r#"<i style="flex:{n};background:var(--{tone})"></i>"#);
+            write!(html, r#"<i style="flex:{n};background:var(--{tone})"></i>"#)?;
         }
     }
-    html.push_str("</div>");
-    number_table(&mut html, &["Outcome", column, "Share"], &outcomes.map(|(name,n,tone)| vec![
+    html.write_str("</div>")?;
+    number_rows(html, &["Outcome", column, "Share"], outcomes.into_iter().map(|(name,n,tone)| (
         format!(r#"<i class="swatch" aria-hidden="true" style="background:var(--{tone})"></i>{name}"#),
-        count(n),percent(n,pairs,1)]));
-    html.push_str("</div>");
+        [count(n),percent(n,pairs,1)])))?;
+    html.write_str("</div>")?;
     if let Some(strands) = mapping.bisulfite_strands {
-        html.push_str("<div><h3>Bisulfite strands</h3>");
+        html.write_str("<div><h3>Bisulfite strands</h3>")?;
         let total = strands.classified().iter().sum();
         let rows = [
             ("OT", strands.ot, "blue"),
@@ -191,45 +211,42 @@ pub(super) fn write(
             ("CTOB", strands.ctob, "rust-2"),
             ("OB", strands.ob, "rust"),
         ]
+        .into_iter()
         .map(|(name, n, tone)| {
-            vec![
-                name.to_owned(),
-                meter(n, total, tone),
-                count(n),
-                percent(n, total, 1),
-            ]
+            (
+                name,
+                [meter(n, total, tone), count(n), percent(n, total, 1)],
+            )
         });
-        number_table(&mut html, &["Strand", "", column, "Share"], &rows);
-        put!(
+        number_rows(html, &["Strand", "", column, "Share"], rows)?;
+        write!(
             html,
             r#"<p class="note">Share of {} classified {unit}. {} are unclassified.</p></div>"#,
             count(total),
             count(strands.unclassified)
-        );
-    } else if let Some((m, _)) = grouped {
-        html.push_str("<div><h3>Duplicates</h3>");
-        let mut rows = vec![
-            vec![
-                "Checked for duplicates".to_owned(),
-                count(m.eligible_fragments),
-            ],
-            vec!["Duplicates".to_owned(), count(m.duplicates)],
+        )?;
+    } else if let Some(m) = grouped {
+        html.write_str("<div><h3>Duplicates</h3>")?;
+        let rows = [
+            ("Checked for duplicates", [count(m.eligible_fragments)]),
+            ("Duplicates", [count(m.duplicates)]),
         ];
-        if let Some(k) = &m.key_counts {
-            for (reason, n) in [
-                ("uncertain fragment end", k.endpoint_unresolved),
-                ("tied for best", k.equal_best),
-                ("unmapped", k.no_placement),
-            ] {
-                rows.push(vec![format!("Not checked, {reason}"), count(n)]);
-            }
-        }
-        number_table(&mut html, &["Outcome", column], &rows);
-        html.push_str("</div>");
+        let skipped = m.key_counts.iter().flat_map(|k| {
+            [
+                (
+                    "Not checked, uncertain fragment end",
+                    [count(k.endpoint_unresolved)],
+                ),
+                ("Not checked, tied for best", [count(k.equal_best)]),
+                ("Not checked, unmapped", [count(k.no_placement)]),
+            ]
+        });
+        number_rows(html, &["Outcome", column], rows.into_iter().chain(skipped))?;
+        html.write_str("</div>")?;
     }
-    html.push_str(r#"</div><div class="pair interactive" id="mapping-plots"></div></section>
+    html.write_str(r#"</div><div class="pair interactive" id="mapping-plots"></div></section>
 <section class="interactive" id="reads" data-nav="Read quality"><h2>Read quality</h2></section>
-<section id="files" data-nav="Files and settings"><h2>Files and settings</h2><div class="pair"><div><h3>Files</h3>"#);
+<section id="files" data-nav="Files and settings"><h2>Files and settings</h2><div class="pair"><div><h3>Files</h3>"#)?;
     let artifact = run.artifact.as_deref();
     let saved = artifact.filter(|_| run.invocation == "run");
     let pat = run.pat.as_ref();
@@ -258,55 +275,40 @@ pub(super) fn write(
         ("CpG patterns of molecules", pat.map(|r| r.path.as_str())),
         ("CpG pattern index", pat.map(|r| r.index_path.as_str())),
         ("Fragments, for <code>citlali export</code>", saved),
+        ("All counts of this report", Some("citlali.json")),
     ];
-    let mut rows = Vec::new();
-    for (label, path) in files {
-        let Some(path) = path else { continue };
-        let file = escape_html(path);
-        rows.push((
-            label.to_owned(),
-            format!("<a href=\"{file}\"><code>{file}</code></a>"),
-        ));
-    }
-    rows.push((
-        "All counts of this report".to_owned(),
-        "<a href=\"citlali.json\"><code>citlali.json</code></a>".to_owned(),
-    ));
-    table(&mut html, &rows);
+    web::files(html, files)?;
 
-    html.push_str("</div><div><h3>Read ends</h3>");
+    html.write_str("</div><div><h3>Read ends</h3>")?;
     let ends = &mapping.end_intervals;
     let applied = run
         .methylation_settings
         .filter(|_| methylation && run.invocation == "export");
-    let mut matrix = Vec::new();
-    let mut end_row = |label: &str, bases: [u32; 2]| {
-        let mut row = vec![label.to_owned(), bases[0].to_string()];
-        if !mapping.single_end {
-            row.push(bases[1].to_string());
-        }
-        matrix.push(row);
-    };
-    end_row("Trim 5′", ends.trim.0);
-    end_row("Trim 3′", ends.trim_3p.0);
+    let mut matrix = vec![("Trim 5′", ends.trim.0), ("Trim 3′", ends.trim_3p.0)];
     if let Some(settings) = applied {
-        end_row("Original ignore 5′", ends.ignore.0);
-        end_row("Original ignore 3′", ends.ignore_3p.0);
-        end_row("Applied ignore 5′", settings.ignore.0);
-        end_row("Applied ignore 3′", settings.ignore_3p.0);
+        matrix.extend([
+            ("Original ignore 5′", ends.ignore.0),
+            ("Original ignore 3′", ends.ignore_3p.0),
+            ("Applied ignore 5′", settings.ignore.0),
+            ("Applied ignore 3′", settings.ignore_3p.0),
+        ]);
     } else if methylation {
-        end_row("Ignore 5′", ends.ignore.0);
-        end_row("Ignore 3′", ends.ignore_3p.0);
+        matrix.extend([
+            ("Ignore 5′", ends.ignore.0),
+            ("Ignore 3′", ends.ignore_3p.0),
+        ]);
     }
-    let columns = if mapping.single_end { 2 } else { 3 };
-    number_table(
-        &mut html,
-        &["Setting", "R1 (bp)", "R2 (bp)"][..columns],
-        &matrix,
-    );
-    html.push_str("</div></div><h3>Settings</h3>");
+    let mates = if mapping.single_end { 1 } else { 2 };
+    number_rows(
+        html,
+        &["Setting", "R1 (bp)", "R2 (bp)"][..=mates],
+        matrix
+            .into_iter()
+            .map(|(label, bases)| (label, bases.into_iter().take(mates))),
+    )?;
+    html.write_str("</div></div><h3>Settings</h3>")?;
     let mut rows = Vec::new();
-    let mut add = |label: &str, value: String| rows.push((label.to_owned(), value));
+    let mut add = |label: &'static str, value: String| rows.push((label, value));
     if run.invocation == "export" {
         add("Command", "<code>citlali export</code>".to_owned());
         if let Some(artifact) = artifact {
@@ -369,25 +371,15 @@ pub(super) fn write(
             grouping_name(mapping.molecule_grouping).to_owned(),
         );
     }
-    table(&mut html, &rows);
+    table(html, rows)?;
     if methylation
-        && let Some((molecules, _)) = grouped
+        && let Some(molecules) = grouped
         && let Some(keys) = &molecules.key_counts
         && let Some(note) = unchecked_pairs(keys, column)
     {
-        put!(html, "<p class=\"note\">{note}</p>");
+        write!(html, "<p class=\"note\">{note}</p>")?;
     }
-    html.push_str("</section>");
-    let js = if methylation {
-        concat!(
-            include_str!("web/strands.js"),
-            include_str!("web/methylation.js"),
-            include_str!("web/report.js")
-        )
-    } else {
-        include_str!("web/report.js")
-    };
-    web::write(out, title, &html, summary, js)
+    html.write_str("</section>")
 }
 
 fn rule_label(rule: NonConversionFilter) -> String {
@@ -402,16 +394,16 @@ fn rule_label(rule: NonConversionFilter) -> String {
     )
 }
 
-fn coverage_section(html: &mut String, details: &MethylationDetails) {
+fn coverage_section(html: &mut fmt::Formatter<'_>, details: &MethylationDetails) -> fmt::Result {
     let qc = details.non_conversion.as_ref();
     let applied = qc.and_then(|qc| qc.applied_filter.as_ref());
-    html.push_str(
+    html.write_str(
         r#"<section id="coverage" data-nav="Methylation"><h2>Methylation and CpG coverage</h2>"#,
-    );
+    )?;
     if applied.is_none() {
-        html.push_str(r#"<div class="pair"><div>"#);
+        html.write_str(r#"<div class="pair"><div>"#)?;
     }
-    html.push_str("<h3>Methylation by context</h3>");
+    html.write_str("<h3>Methylation by context</h3>")?;
     let contexts = &details.context_calls;
     let mut head = vec!["Context", "Level", "", "Methylated", "Unmethylated"];
     if applied.is_some() {
@@ -427,7 +419,6 @@ fn coverage_section(html: &mut String, details: &MethylationDetails) {
     .map(|(i, (name, calls))| {
         let total = calls.methylated + calls.unmethylated;
         let mut row = vec![
-            name.to_owned(),
             percent(calls.methylated, total, 2),
             meter(calls.methylated, total, "blue"),
             count(calls.methylated),
@@ -438,85 +429,86 @@ fn coverage_section(html: &mut String, details: &MethylationDetails) {
             let calls = [removed.cg, removed.chg, removed.chh][i];
             row.extend([count(calls.methylated), count(calls.unmethylated)]);
         }
-        row
-    })
-    .collect::<Vec<_>>();
-    number_table(html, &head, &rows);
+        (name, row)
+    });
+    number_rows(html, &head, rows)?;
     if contexts.cg.methylated + contexts.cg.unmethylated == 0 {
-        html.push_str("<p>No CpG has a methylated or unmethylated call.</p>");
+        html.write_str("<p>No CpG has a methylated or unmethylated call.</p>")?;
     }
     if applied.is_some() {
-        html.push_str(r#"<div class="pair"><div>"#);
+        html.write_str(r#"<div class="pair"><div>"#)?;
     }
-    html.push_str("<h3>Reference CpGs covered</h3>");
+    html.write_str("<h3>Reference CpGs covered</h3>")?;
     let coverage = &details.cpg_coverage;
     let rows =
         [("Forward", coverage.forward), ("Reverse", coverage.reverse)].map(|(strand, covered)| {
-            vec![
-                strand.to_owned(),
-                count(covered.covered_cpgs),
-                percent(covered.covered_cpgs, coverage.reference_cpgs, 2),
-            ]
+            (
+                strand,
+                [
+                    count(covered.covered_cpgs),
+                    percent(covered.covered_cpgs, coverage.reference_cpgs, 2),
+                ],
+            )
         });
-    number_table(html, &["Strand", "Covered CpGs", "Share"], &rows);
+    number_rows(html, &["Strand", "Covered CpGs", "Share"], rows)?;
     if let Some(qc) = qc {
         let n = qc.evaluated_representatives;
         if let Some(filter) = applied {
             let excluded = filter.excluded_representatives;
             let kept = n - excluded;
-            html.push_str(r#"<h3>Applied filter</h3><div class="share" aria-hidden="true">"#);
+            html.write_str(r#"<h3>Applied filter</h3><div class="share" aria-hidden="true">"#)?;
             for (value, tone) in [(kept, "blue"), (excluded, "rust")] {
                 if value > 0 {
-                    put!(
+                    write!(
                         html,
                         r#"<i style="flex:{value};background:var(--{tone})"></i>"#
-                    );
+                    )?;
                 }
             }
-            html.push_str("</div>");
-            number_table(
+            html.write_str("</div>")?;
+            number_rows(
                 html,
                 &["Applied rule", "Kept", "Excluded", "Share"],
-                &[vec![
+                [(
                     rule_label(filter.rule),
-                    count(kept),
-                    count(excluded),
-                    percent(excluded, n, 2),
-                ]],
-            );
+                    [count(kept), count(excluded), percent(excluded, n, 2)],
+                )],
+            )?;
         }
         let fixed = &qc.pre_filter;
-        put!(
+        write!(
             html,
             "</div><div><h3>Molecule non-conversion (≥{}, ≥{} retained)</h3>",
             fixed.min_rate,
             count(fixed.min_retained)
-        );
+        )?;
         let rows = [("CH", &fixed.ch), ("CpY", &fixed.cpy)].map(|(label, indicator)| {
-            vec![
-                label.to_owned(),
-                count(indicator.meeting_rule),
-                percent(indicator.meeting_rule, n, 2),
-                count(indicator.insufficient_callable_sites),
-                count(n),
-            ]
+            (
+                label,
+                [
+                    count(indicator.meeting_rule),
+                    percent(indicator.meeting_rule, n, 2),
+                    count(indicator.insufficient_callable_sites),
+                    count(n),
+                ],
+            )
         });
-        number_table(
+        number_rows(
             html,
             &["Context", "Flagged", "Share", "&lt;5 sites", "Evaluated"],
-            &rows,
-        );
+            rows,
+        )?;
     }
-    html.push_str(r#"</div></div><div class="pair interactive"><figure id="depth"><div class="head"><h3>CpG depth</h3></div><div id="depth-tabs" class="controls"></div></figure>"#);
+    html.write_str(r#"</div></div><div class="pair interactive"><figure id="depth"><div class="head"><h3>CpG depth</h3></div><div id="depth-tabs" class="controls"></div></figure>"#)?;
     if qc.is_some() {
         // Preserve the exact label even when the rational exceeds JavaScript integer precision.
         let rate = applied
             .map(|f| f.rule.min_rate.to_string())
             .unwrap_or_default();
-        put!(
+        write!(
             html,
             r#"<figure id="retention" data-rate="{rate}"><div class="head"><h3>Non-CpG retention per molecule</h3></div><div id="retention-tabs" class="controls"></div></figure>"#
-        );
+        )?;
     }
-    html.push_str("</div></section>");
+    html.write_str("</div></section>")
 }

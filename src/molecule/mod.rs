@@ -5,15 +5,14 @@ use crate::report::{qc::GroupSizes, Histogram};
 use serde::Serialize;
 
 use crate::fragment_record::{
-    FragmentRecord, KeyUnavailableReason, MoleculeGroupingPolicy, MoleculeKey, MoleculeKeyCounts,
-    MoleculeKeyDerivability,
+    FragmentRecord, MoleculeGroupingPolicy, MoleculeKey, MoleculeKeyCounts, MoleculeKeyDerivability,
 };
 use crate::methylation::aggregation::{MolecularEvidence, MolecularMethylationConsumer};
-use crate::output::{BamConsumer, BamRecord, DuplicateState, DuplicateStates};
+use crate::output::{BamConsumer, DuplicateState, DuplicateStates};
 use crate::runtime::external_sort::{
     ExternalSortConfig, ExternalSorter, SortEncoder, SortRecordCodec, SpillDiskTracker,
 };
-use crate::runtime::memory::{vec_bytes, Capacity};
+use crate::runtime::memory::Capacity;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct MoleculeSummary {
@@ -29,15 +28,10 @@ pub struct MoleculeSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Candidate {
-    key: [u8; MoleculeKey::MAX_BYTES],
-    key_len: u8,
-    payload: CandidatePayload,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum CandidatePayload {
+enum Candidate {
     Fragment {
+        key: [u8; MoleculeKey::MAX_BYTES],
+        key_len: u8,
         has_confident_source: bool,
         phred_total: u64,
         ordinal: u64,
@@ -45,7 +39,7 @@ enum CandidatePayload {
     },
     /// The second end of a pair, which stands for every fragment that has
     /// only this end.
-    EndpointBlocked,
+    EndpointBlocked([u8; MoleculeKey::MARKER_BYTES]),
 }
 
 struct CandidateCodec;
@@ -55,19 +49,22 @@ impl SortRecordCodec<Candidate> for CandidateCodec {
         candidate: &Candidate,
         out: &mut SortEncoder<'_>,
     ) -> Result<(), postcard::Error> {
-        out.extend(&candidate.key[..usize::from(candidate.key_len)])
+        out.extend(match candidate {
+            Candidate::Fragment { key, key_len, .. } => &key[..usize::from(*key_len)],
+            Candidate::EndpointBlocked(marker) => marker,
+        })
     }
     fn encode_tie_key(
         &self,
         candidate: &Candidate,
         out: &mut SortEncoder<'_>,
     ) -> Result<(), postcard::Error> {
-        if let CandidatePayload::Fragment {
+        if let Candidate::Fragment {
             has_confident_source,
             phred_total,
             ordinal,
             ..
-        } = &candidate.payload
+        } = candidate
         {
             out.push(u8::from(!has_confident_source))?;
             out.extend(&(u64::MAX - phred_total).to_be_bytes())?;
@@ -80,13 +77,12 @@ impl SortRecordCodec<Candidate> for CandidateCodec {
         candidate: &Candidate,
         out: &mut SortEncoder<'_>,
     ) -> Result<(), postcard::Error> {
-        match &candidate.payload {
-            CandidatePayload::Fragment {
+        match candidate {
+            Candidate::Fragment {
                 evidence: Some(evidence),
                 ..
             } => out.postcard(evidence),
-            CandidatePayload::Fragment { evidence: None, .. }
-            | CandidatePayload::EndpointBlocked => Ok(()),
+            Candidate::Fragment { evidence: None, .. } | Candidate::EndpointBlocked(_) => Ok(()),
         }
     }
 }
@@ -118,14 +114,17 @@ impl SortedCandidate {
             _ => return Err("invalid molecule key or endpoint marker".into()),
         }
         // Confidence and quality have already determined the sort order.
-        if tie.len() != 17 || tie[0] > 1 {
+        let Some(([0 | 1, quality @ ..], ordinal)) = tie.split_last_chunk::<8>() else {
+            return Err("invalid molecule rank".into());
+        };
+        if quality.len() != size_of::<u64>() {
             return Err("invalid molecule rank".into());
         }
         if evidence.is_some() && payload.is_empty() {
             return Err("missing molecular evidence".into());
         }
         Ok(Self::Fragment {
-            ordinal: u64::from_be_bytes(*tie.last_chunk().expect("checked rank length")),
+            ordinal: u64::from_be_bytes(*ordinal),
             evidence: evidence
                 .map(|limit| MolecularEvidence::decode(payload, limit))
                 .transpose()?,
@@ -133,11 +132,12 @@ impl SortedCandidate {
     }
 }
 
+type CandidateSorter<'a> = ExternalSorter<'a, Candidate, CandidateCodec>;
+
 pub(crate) struct MoleculeConsumer<'a> {
-    sorter: Option<ExternalSorter<'a, Candidate, CandidateCodec>>,
+    grouped: Option<(CandidateSorter<'a>, GroupSizes<'a>)>,
     eligible_fragments: u64,
     unavailable_keys: MoleculeKeyCounts,
-    sizes: Option<GroupSizes<'a>>,
 }
 
 impl<'a> MoleculeConsumer<'a> {
@@ -147,17 +147,19 @@ impl<'a> MoleculeConsumer<'a> {
         memory: &Capacity,
         spill_tracker: &'a SpillDiskTracker,
     ) -> Result<Self, String> {
-        // During the merge both the endpoints and their family counts are live.
-        let histogram = memory.share(4)?;
-        let endpoints = memory.after(histogram.limit_bytes())?;
+        let grouped = if policy == MoleculeGroupingPolicy::Coordinate {
+            // During the merge both endpoints and family counts are live.
+            let histogram = memory.share(4)?;
+            let endpoints = memory.after(histogram.limit_bytes())?;
+            let sizes = GroupSizes::new(&config, &histogram, spill_tracker)?;
+            let sorter = ExternalSorter::new(CandidateCodec, &config, &endpoints, spill_tracker)
+                .map_err(|error| error.to_string())?;
+            Some((sorter, sizes))
+        } else {
+            None
+        };
         Ok(Self {
-            sizes: (policy == MoleculeGroupingPolicy::Coordinate)
-                .then(|| GroupSizes::new(&config, &histogram, spill_tracker))
-                .transpose()?,
-            sorter: (policy == MoleculeGroupingPolicy::Coordinate)
-                .then(|| ExternalSorter::new(CandidateCodec, &config, &endpoints, spill_tracker))
-                .transpose()
-                .map_err(|error| error.to_string())?,
+            grouped,
             eligible_fragments: 0,
             unavailable_keys: MoleculeKeyCounts::default(),
         })
@@ -165,140 +167,76 @@ impl<'a> MoleculeConsumer<'a> {
 
     /// Keep taking fragments while a full run is written.
     pub(crate) fn in_background(mut self, enabled: bool) -> Self {
-        self.sorter = self.sorter.map(|sorter| sorter.in_background(enabled));
+        self.grouped = self
+            .grouped
+            .map(|(sorter, sizes)| (sorter.in_background(enabled), sizes));
         self
     }
 
     /// Wait for a sorted run that is still being written.
     pub(crate) fn collect_run(&mut self) -> Result<(), String> {
-        let sorter = self.sorter.as_mut();
-        sorter.map_or(Ok(()), |sorter| {
+        self.grouped.as_mut().map_or(Ok(()), |(sorter, _)| {
             sorter.collect_run().map_err(|error| error.to_string())
         })
     }
 
-    pub(crate) fn grouping(&self) -> Grouping {
-        Grouping {
-            coordinate: self.sorter.is_some(),
-        }
-    }
-}
-
-/// What `prepare` needs to know about the consumer. Without one, nothing is grouped.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Grouping {
-    coordinate: bool,
-}
-
-/// The rows of one record, ready for the ordered consumers.
-#[derive(Default)]
-pub(crate) struct Prepared {
-    /// These bypass grouping, which later supplies the duplicate state of the record.
-    pub(crate) bam: Vec<BamRecord>,
-    /// The second end of a pair, sorted apart from its key.
-    blocked: Option<[u8; MoleculeKey::MARKER_BYTES]>,
-    candidate: Option<Candidate>,
-    unavailable_key: Option<KeyUnavailableReason>,
-    /// Evidence that bypasses grouping, with the ordinal of its record.
-    ungrouped: Option<(MolecularEvidence, u64)>,
-}
-
-impl Prepared {
-    pub(crate) fn heap_bytes(&self) -> usize {
-        let evidence = match &self.candidate {
-            Some(Candidate {
-                payload: CandidatePayload::Fragment { evidence, .. },
-                ..
-            }) => evidence.as_ref(),
-            _ => self.ungrouped.as_ref().map(|(evidence, _)| evidence),
-        };
-        let rows: usize = self.bam.iter().map(BamRecord::heap_bytes).sum();
-        vec_bytes(&self.bam) + rows + evidence.map_or(0, MolecularEvidence::heap_bytes)
-    }
-}
-
-impl Grouping {
-    /// Changes nothing but the counts in `meth`.
-    pub(crate) fn prepare<E>(
-        self,
-        record: &FragmentRecord<impl std::ops::Deref<Target = [u8]>>,
-        meth: Option<impl FnOnce() -> Result<MolecularEvidence, E>>,
-    ) -> Result<Prepared, E> {
-        let mut prepared = Prepared::default();
-        if !self.coordinate {
-            if let Some(meth) = meth {
-                if record.state() == crate::fragment_record::MappingState::Mapped {
-                    let evidence = meth()?;
-                    prepared.ungrouped = Some((evidence, record.ordinal));
-                } else {
-                    #[cfg(feature = "diagnostics")]
-                    crate::diagnostics::quantification_unavailable(record.ordinal);
-                }
-            }
-            return Ok(prepared);
-        }
-        let key = match record.molecule_key(MoleculeGroupingPolicy::Coordinate) {
-            MoleculeKeyDerivability::Complete(key) => key,
-            MoleculeKeyDerivability::Unavailable(reason) => {
-                prepared.unavailable_key = Some(reason);
-                #[cfg(feature = "diagnostics")]
-                if meth.is_some() {
-                    crate::diagnostics::quantification_unavailable(record.ordinal);
-                }
-                return Ok(prepared);
-            }
-        };
-        prepared.blocked = key.second_end_marker();
-        let (key, key_len) = key.encode();
-        prepared.candidate = Some(Candidate {
-            key,
-            key_len,
-            payload: CandidatePayload::Fragment {
-                has_confident_source: record.has_confident_source(),
-                phred_total: record.placed_quality_total(),
-                ordinal: record.ordinal,
-                evidence: meth.map(|meth| meth()).transpose()?,
-            },
-        });
-        Ok(prepared)
-    }
-}
-
-impl<'a> MoleculeConsumer<'a> {
-    /// Takes all but the BAM records.
+    /// Pass one fragment to its final owner before building BAM records.
+    /// The returned size is the transient evidence, now encoded or consumed.
     pub(crate) fn push(
         &mut self,
-        prepared: Prepared,
+        record: &FragmentRecord<impl std::ops::Deref<Target = [u8]>>,
         meth: Option<&mut MolecularMethylationConsumer<'a>>,
-    ) -> Result<(), String> {
-        if let Some((evidence, ordinal)) = prepared.ungrouped {
-            let meth = meth.expect("evidence has a consumer");
+    ) -> Result<usize, String> {
+        let ordinal = record.ordinal;
+        let bytes = if let Some((sorter, _)) = &mut self.grouped {
+            let key = match record.molecule_key(MoleculeGroupingPolicy::Coordinate) {
+                MoleculeKeyDerivability::Complete(key) => key,
+                MoleculeKeyDerivability::Unavailable(reason) => {
+                    self.unavailable_keys.add_unavailable(reason);
+                    #[cfg(feature = "diagnostics")]
+                    if meth.is_some() {
+                        crate::diagnostics::quantification_unavailable(ordinal);
+                    }
+                    return Ok(0);
+                }
+            };
+            let evidence = meth.map(|m| m.prepare(record)).transpose()?;
+            let bytes = evidence.as_ref().map_or(0, MolecularEvidence::heap_bytes);
+            if let Some(marker) = key.second_end_marker() {
+                sorter
+                    .push(Candidate::EndpointBlocked(marker))
+                    .map_err(|e| e.to_string())?;
+            }
+            let (key, key_len) = key.encode();
+            sorter
+                .push(Candidate::Fragment {
+                    key,
+                    key_len,
+                    has_confident_source: record.has_confident_source(),
+                    phred_total: record.placed_quality_total(),
+                    ordinal,
+                    evidence,
+                })
+                .map_err(|e| e.to_string())?;
+            bytes
+        } else if let Some(meth) = meth {
+            if record.sources.is_empty() {
+                #[cfg(feature = "diagnostics")]
+                crate::diagnostics::quantification_unavailable(ordinal);
+                return Ok(0);
+            }
+            let evidence = meth.prepare(record)?;
+            let bytes = evidence.heap_bytes();
             meth.compare_member(&ordinal.to_be_bytes(), ordinal, Some(&evidence))?;
             #[cfg(feature = "diagnostics")]
             crate::diagnostics::grouped(ordinal, ordinal, false);
             meth.push_group(evidence, ordinal)?;
-            self.eligible_fragments += 1;
-        }
-        let Some(sorter) = &mut self.sorter else {
-            return Ok(());
+            bytes
+        } else {
+            return Ok(0);
         };
-        if let Some(reason) = prepared.unavailable_key {
-            self.unavailable_keys.add_unavailable(reason);
-        }
-        self.eligible_fragments += u64::from(prepared.candidate.is_some());
-        let blocked = prepared.blocked.map(|marker| {
-            let mut key = [0; MoleculeKey::MAX_BYTES];
-            key[..marker.len()].copy_from_slice(&marker);
-            Candidate {
-                key,
-                key_len: marker.len() as u8,
-                payload: CandidatePayload::EndpointBlocked,
-            }
-        });
-        for candidate in blocked.into_iter().chain(prepared.candidate) {
-            sorter.push(candidate).map_err(|error| error.to_string())?;
-        }
-        Ok(())
+        self.eligible_fragments += 1;
+        Ok(bytes)
     }
 
     /// The duplicate states are those of the fragments that `bam` received.
@@ -307,7 +245,7 @@ impl<'a> MoleculeConsumer<'a> {
         bam: Option<&mut BamConsumer<'a>>,
         mut meth: Option<&mut MolecularMethylationConsumer<'a>>,
     ) -> Result<(MoleculeSummary, DuplicateStates<'a>), String> {
-        let Some(sorter) = self.sorter else {
+        let Some((sorter, mut sizes)) = self.grouped else {
             let summary = MoleculeSummary {
                 policy: MoleculeGroupingPolicy::None,
                 eligible_fragments: self.eligible_fragments,
@@ -333,8 +271,6 @@ impl<'a> MoleculeConsumer<'a> {
         if let Some(meth) = meth.as_deref_mut() {
             meth.set_eligible_fragments(self.eligible_fragments)?;
         }
-        let mut sizes = self.sizes.expect("coordinate grouping counts sizes");
-        let mut group_ordinal = 0_u64;
         let mut pending = None::<PendingGroup>;
         // Only the current group's key must survive past a merge callback.
         let mut group_key = Vec::new();
@@ -349,7 +285,7 @@ impl<'a> MoleculeConsumer<'a> {
                 group.size += 1;
                 return emit(
                     SortedCandidate::decode(key, tie, bytes, None)?,
-                    group_ordinal,
+                    summary.groups,
                     DuplicateState::Duplicate,
                     states.as_mut(),
                     meth.as_deref_mut(),
@@ -359,7 +295,7 @@ impl<'a> MoleculeConsumer<'a> {
             if let Some(group) = pending.take() {
                 emit(
                     group.best,
-                    group_ordinal,
+                    summary.groups,
                     if group.size > 1 {
                         DuplicateState::Representative
                     } else {
@@ -371,23 +307,21 @@ impl<'a> MoleculeConsumer<'a> {
                 )?;
                 sizes.add(group.size)?;
                 summary.groups += 1;
-                group_ordinal += 1;
             }
             let Some((key, tie, bytes)) = candidate else {
                 return Ok(());
             };
-            if key.len() < MoleculeKey::MARKER_BYTES {
+            let Some((end, [_, ..])) = key.split_first_chunk::<{ MoleculeKey::END_BYTES }>() else {
                 return Err("truncated molecule key".into());
-            }
-            let end = *key.first_chunk().unwrap();
+            };
             if !MoleculeKey::is_one_mate(key) {
-                paired_end = Some(end);
-            } else if paired_end == Some(end) {
+                paired_end = Some(*end);
+            } else if paired_end.as_ref() == Some(end) {
                 // A pair with this end represents the molecule. Several can
                 // share the end, so the copy belongs to none in particular.
                 return emit(
                     SortedCandidate::decode(key, tie, bytes, None)?,
-                    group_ordinal,
+                    summary.groups,
                     DuplicateState::Duplicate,
                     states.as_mut(),
                     meth.as_deref_mut(),
@@ -616,15 +550,7 @@ mod tests {
                     }],
                 };
                 bam.push(bam.projector().project(&record).unwrap()).unwrap();
-                let rows = groups
-                    .grouping()
-                    .prepare(
-                        &record,
-                        meth.as_mut()
-                            .map(|m| || m.builder().prepare(&record, memory.limit_bytes())),
-                    )
-                    .unwrap();
-                groups.push(rows, meth.as_mut()).unwrap();
+                groups.push(&record, meth.as_mut()).unwrap();
             }
             let (summary, states) = groups.finish(Some(&mut bam), meth.as_mut()).unwrap();
             assert_eq!((summary.groups, summary.duplicates), (1, 1));
@@ -649,11 +575,7 @@ mod tests {
     fn pair_and_blocking_marker_only_store_evidence_in_the_payload() {
         let mut key = [0; MoleculeKey::MAX_BYTES];
         key[MoleculeKey::END_BYTES + 1..].fill(1);
-        let marker = Candidate {
-            key: [1; MoleculeKey::MAX_BYTES],
-            key_len: MoleculeKey::MARKER_BYTES as u8,
-            payload: CandidatePayload::EndpointBlocked,
-        };
+        let marker = [1; MoleculeKey::MARKER_BYTES];
         let known = MolecularEvidence::default();
         for (spill, methylation) in [(false, false), (true, false), (false, true), (true, true)] {
             let tmp = tempfile::tempdir().unwrap();
@@ -664,9 +586,10 @@ mod tests {
                 merge_fan_in: 2,
             };
             let tracker = SpillDiskTracker::new();
-            let mut sorter =
-                ExternalSorter::new(CandidateCodec, &config, &memory, &tracker).unwrap();
-            sorter.push(marker.clone()).unwrap();
+            let mut sorter = ExternalSorter::new(CandidateCodec, &config, &memory, &tracker)
+                .unwrap()
+                .in_background(methylation);
+            sorter.push(Candidate::EndpointBlocked(marker)).unwrap();
             for (ordinal, has_confident_source, phred_total) in [
                 (0, false, u64::MAX),
                 (1, true, 11999),
@@ -674,15 +597,13 @@ mod tests {
                 (99_999_999, true, 12000),
             ] {
                 sorter
-                    .push(Candidate {
+                    .push(Candidate::Fragment {
                         key,
                         key_len: key.len() as u8,
-                        payload: CandidatePayload::Fragment {
-                            has_confident_source,
-                            phred_total,
-                            ordinal,
-                            evidence: methylation.then(MolecularEvidence::default),
-                        },
+                        has_confident_source,
+                        phred_total,
+                        ordinal,
+                        evidence: methylation.then(MolecularEvidence::default),
                     })
                     .unwrap();
             }
@@ -699,7 +620,7 @@ mod tests {
                     )?;
                     match &row {
                         SortedCandidate::EndpointBlocked => {
-                            assert_eq!(sorted_key, &marker.key[..usize::from(marker.key_len)]);
+                            assert_eq!(sorted_key, marker);
                             assert!(tie.is_empty() && bytes.is_empty());
                         }
                         SortedCandidate::Fragment { .. } => {
@@ -730,15 +651,13 @@ mod tests {
 
     #[test]
     fn a_fragment_length_category_survives_candidate_spill() {
-        let candidate = |ordinal, evidence| Candidate {
+        let candidate = |ordinal, evidence| Candidate::Fragment {
             key: [0; MoleculeKey::MAX_BYTES],
             key_len: (MoleculeKey::MARKER_BYTES + 9) as u8,
-            payload: CandidatePayload::Fragment {
-                has_confident_source: true,
-                phred_total: 100,
-                ordinal,
-                evidence: Some(evidence),
-            },
+            has_confident_source: true,
+            phred_total: 100,
+            ordinal,
+            evidence: Some(evidence),
         };
         let known = MolecularEvidence::with_length(Some(120));
         assert_ne!(known, MolecularEvidence::default());

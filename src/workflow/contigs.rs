@@ -31,12 +31,14 @@ impl<'a> ContigTally<'a> {
         }
     }
 
-    /// Takes the result of `contig_of`.
-    pub(super) fn add(&mut self, contig: Option<Option<u64>>) {
-        match contig {
-            Some(Some(contig)) => self.fragments[contig as usize] += 1,
-            Some(None) => self.multi_contig_fragments += 1,
-            None => {}
+    pub(super) fn observe(&mut self, record: &FragmentRecord) {
+        let Some((first, rest)) = record.sources.split_first() else {
+            return;
+        };
+        if rest.iter().all(|s| s.contig_id == first.contig_id) {
+            self.fragments[first.contig_id as usize] += 1;
+        } else {
+            self.multi_contig_fragments += 1;
         }
     }
 
@@ -58,15 +60,6 @@ impl<'a> ContigTally<'a> {
             multi_contig_fragments: self.multi_contig_fragments,
         }
     }
-}
-
-/// `None` without a placement, `Some(None)` with sources on several contigs.
-pub(super) fn contig_of(
-    record: &FragmentRecord<impl std::ops::Deref<Target = [u8]>>,
-) -> Option<Option<u64>> {
-    let mut contigs = record.sources.iter().map(|source| source.contig_id);
-    let first = contigs.next()?;
-    Some(contigs.all(|contig| contig == first).then_some(first))
 }
 
 #[cfg(test)]

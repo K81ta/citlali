@@ -50,19 +50,17 @@ impl<'a> Counts<'a> {
             self.reads.r2.get_or_insert_default()
         };
         qc.length = qc.length.max(read.sequence.len());
-        let mut canonical = 0u128;
-        let mut gc = 0u128;
+        let mut canonical = 0usize;
+        let mut gc = 0usize;
         for (i, (&base, &quality)) in read.sequence.iter().zip(read.quality.iter()).enumerate() {
             let b = nucleotide(base);
-            let mut counts = [0; 7];
-            counts[0] = 1;
-            counts[1] = u64::from(quality.saturating_sub(33));
-            counts[2 + b] = 1;
-            self.cycles.observe(mate, i as u64 + 1, counts)?;
-            canonical += u128::from(b < 4);
-            gc += u128::from(matches!(b, 1 | 2));
+            self.cycles
+                .base(mate, i + 1, b, u64::from(quality.saturating_sub(33)))?;
+            canonical += usize::from(b < 4);
+            gc += usize::from(matches!(b, 1 | 2));
         }
-        match (100 * gc + canonical / 2).checked_div(canonical) {
+        let canonical = canonical as u128;
+        match (100 * gc as u128 + canonical / 2).checked_div(canonical) {
             Some(percent) => add(&mut qc.gc_percent[percent as usize], 1),
             None => add(&mut qc.no_canonical_bases, 1),
         }

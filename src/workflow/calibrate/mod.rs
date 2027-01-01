@@ -6,12 +6,10 @@ use self::{
 };
 use super::command::{
     external_sort_config, fragment_interpreter, make_catalog, open_mapping, AdapterPlan,
-    AdapterPreset,
+    AdapterPreset, MethDirectionality,
 };
 use crate::fragment_record::artifact::{ArtifactMetadata, ArtifactReader, ArtifactWriter};
-use crate::fragment_record::{
-    AnalysisMode, FragmentEndIntervals, LibraryMetadata, MoleculeGroupingPolicy,
-};
+use crate::fragment_record::{FragmentEndIntervals, LibraryMetadata, MoleculeGroupingPolicy};
 use crate::input::FastqInput;
 use crate::mapper::runtime::{run_captured_records, MapperRunContext};
 use crate::methylation::aggregation::{BismarkCoverageConfig, MolecularMethylationConsumer};
@@ -34,12 +32,12 @@ mod plan;
 mod report;
 pub(crate) use plan::{Axis, SweepRange};
 
-pub(crate) struct Request {
+pub(crate) struct Request<'a> {
     pub reference: PathBuf,
     pub input: FastqInput<Vec<PathBuf>>,
-    pub output: PathBuf,
+    pub output: &'a Path,
     pub temp_dir: Option<PathBuf>,
-    pub mode: AnalysisMode,
+    pub directionality: MethDirectionality,
     pub max_mate_gap: u64,
     pub adapter: AdapterPreset,
     pub adapters: [Option<String>; 2],
@@ -47,7 +45,7 @@ pub(crate) struct Request {
     pub memory: Option<u64>,
     pub end_intervals: FragmentEndIntervals,
     pub pairs: u64,
-    pub ends: Vec<Axis>,
+    pub ends: &'a [Axis],
     pub trim_range: Option<SweepRange>,
     pub cases: Option<PathBuf>,
     pub molecule_grouping: MoleculeGroupingPolicy,
@@ -61,17 +59,8 @@ pub(super) struct Counts {
     pub sites: u64,
 }
 
-fn directionality(mode: AnalysisMode) -> &'static str {
-    match mode {
-        AnalysisMode::MethDirectional => "directional",
-        AnalysisMode::MethPbat => "pbat",
-        AnalysisMode::Meth => "non-directional",
-        AnalysisMode::Dna => unreachable!(),
-    }
-}
-
 fn native_args(request: &Request) -> Vec<String> {
-    let direction = directionality(request.mode);
+    let direction = request.directionality.name();
     let mut argv: Vec<_> = ["citlali", "run", "meth", "-r", "REF"]
         .map(str::to_owned)
         .into();
@@ -117,7 +106,7 @@ fn native_args(request: &Request) -> Vec<String> {
 
 fn quantify(
     reference: &CanonicalReference,
-    source: &LibraryMetadata,
+    (grouping_policy, ends): (MoleculeGroupingPolicy, FragmentEndIntervals),
     records: &Path,
     scratch: &Path,
     memory: &Capacity,
@@ -130,7 +119,6 @@ fn quantify(
     let grouping = remaining.share(3)?;
     let evidence = remaining.after(grouping.limit_bytes())?;
     let coverage = BismarkCoverageConfig::calibration(calls_path);
-    let ends = source.end_intervals;
     let mut meth = MolecularMethylationConsumer::new(
         reference,
         coverage,
@@ -141,18 +129,14 @@ fn quantify(
         spill,
     )?;
     let mut groups = MoleculeConsumer::new(
-        source.molecule_grouping,
+        grouping_policy,
         external_sort_config(scratch.join("molecule-sort")),
         &grouping,
         spill,
     )?;
     while let Some(record) = reader.next_record()? {
         crate::runtime::cancel::check()?;
-        let prepared = groups.grouping().prepare(
-            &record,
-            Some(|| meth.builder().prepare(&record, evidence.limit_bytes())),
-        )?;
-        groups.push(prepared, Some(&mut meth))?;
+        groups.push(&record, Some(&mut meth))?;
     }
     reader.finish()?;
     groups.finish(None, Some(&mut meth))?;
@@ -171,8 +155,8 @@ fn string_bytes(values: &Vec<String>) -> usize {
 }
 
 /// The complete prefix is on disk, so the longest raw read of each
-/// mate is known. Every trim retains at most four end profiles per mate.
-/// One more set overlaps flattening, and the common raw profile has two.
+/// mate is known. Every trim retains at most three end profiles per mate.
+/// The common raw profile has two ends per mate.
 fn profile_bytes(
     plan: &Plan,
     lengths: [usize; 2],
@@ -181,10 +165,13 @@ fn profile_bytes(
 ) -> Result<usize, String> {
     let overflow = "calibration profile size overflow";
     let groups = plan.groups.len();
+    let bytes_per_base = groups
+        .checked_mul(3 * size_of::<diagnostics::DiagnosticCycle>())
+        .and_then(|n| n.checked_add(InputCycles::BYTES_PER_BASE))
+        .ok_or(overflow)?;
     let cycles = lengths[0]
         .checked_add(lengths[1])
-        .and_then(|n| n.checked_mul(size_of::<diagnostics::DiagnosticCycle>()))
-        .and_then(|n| n.checked_mul(groups.saturating_mul(4).saturating_add(6)))
+        .and_then(|n| n.checked_mul(bytes_per_base))
         .ok_or(overflow)?;
     // The contig counters can only address dictionary names. Finished
     // length histograms keep the dense prefix and a handle to their tail.
@@ -218,11 +205,12 @@ fn profile_bytes(
 pub(crate) fn execute(request: Request) -> Result<(), String> {
     let memory = resolve_memory_budget(request.memory)?;
     let paired = request.input.is_paired();
+    let mode = request.directionality.mode();
     let mut common_args = native_args(&request);
     let unit = if paired { "pairs" } else { "reads" };
     let plan = Plan::new(
         Condition::from(request.end_intervals),
-        &request.ends,
+        request.ends,
         request.trim_range,
         request.cases.as_deref(),
         paired,
@@ -235,21 +223,16 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         plan.conditions.len(),
         request.pairs
     ));
-    let adapter_plan = AdapterPlan::new(
-        request.adapter,
-        paired,
-        request.adapters.each_ref().map(|v| v.as_deref()),
-    )?;
-    let mut detector = adapter_plan.detector(request.mode);
+    let adapter_plan = AdapterPlan::new(request.adapter, paired, request.adapters)?;
+    let mut detector = adapter_plan.detector(mode);
     let opened = open_mapping(
         &request.reference,
-        request.mode,
+        mode,
         request.threads,
         memory.budget_bytes,
-        request.max_mate_gap,
     )?;
     let staged =
-        StagedDir::create(&request.output, ".citlali-calibrate-").map_err(|e| e.to_string())?;
+        StagedDir::create(request.output, ".citlali-calibrate-").map_err(|e| e.to_string())?;
     let temp = tempfile::Builder::new()
         .prefix(".citlali-screen-")
         .tempdir_in(request.temp_dir.as_deref().unwrap_or(staged.parent()))
@@ -271,8 +254,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         },
     )?;
     let (adapters, selection) = adapter_plan.resolve(detector, request.end_intervals.end_3p);
-    let inherits_kit = request.adapters[0].is_none() || (paired && request.adapters[1].is_none());
-    if inherits_kit
+    if adapter_plan.inherits_kit()
         && (request.adapter != AdapterPreset::Auto
             || request.pairs < crate::fragment::adapters::DETECT_MAX_FRAGMENTS)
     {
@@ -285,7 +267,6 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         ]);
     }
     let n = plan.conditions.len();
-    let mut at = vec![0; n];
     let working = Capacity::new(opened.with_indexes)
         .map_err(|e| e.to_string())?
         .after(profile_bytes(
@@ -306,18 +287,25 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
     let mut profiles: Vec<PlacementProfile> = Vec::with_capacity(plan.groups.len());
     let mut input_cycles = InputCycles::with_lengths(lengths);
     let mut counts = vec![Counts::default(); n];
-    let mut ready = vec![false; n];
+    // Groups run in first-use order, members in increasing condition order.
+    // Schedule each directed comparison at the later endpoint. A named case
+    // and a sweep can share a comparison, but both still get report rows.
+    let at = plan.placement;
     let mut compared = BTreeMap::new();
-    let mut neighbors = vec![BTreeSet::new(); n];
-    let mut journal_trims = BTreeSet::new();
+    let mut scheduled = vec![BTreeSet::new(); n];
+    let mut remaining = vec![0usize; n];
+    let mut journal = vec![false; plan.groups.len()];
     for edge in &plan.edges {
-        let from = plan.conditions[edge.from].trim;
-        let to = plan.conditions[edge.to].trim;
-        if from != to {
-            journal_trims.extend([from, to]);
+        let (from, to) = (edge.from, edge.to);
+        if at[from] != at[to] {
+            journal[at[from]] = true;
+            journal[at[to]] = true;
         }
-        neighbors[edge.from].insert((edge.from, edge.to));
-        neighbors[edge.to].insert((edge.from, edge.to));
+        let later = (at[from], from).max((at[to], to)).1;
+        if scheduled[later].insert((from, to)) {
+            remaining[from] += 1;
+            remaining[to] += 1;
+        }
     }
     let end_3p = request.end_intervals.end_3p;
     let call_file = |id| scratch.join(format!("calls-{id}"));
@@ -333,7 +321,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         }
         .intervals(end_3p);
         let catalog = make_catalog(
-            request.mode,
+            mode,
             &opened.reference,
             LibraryMetadata {
                 adapter_selection: Some(selection),
@@ -346,7 +334,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         let interpreter = fragment_interpreter(adapters, setting);
         let ctx = MapperRunContext {
             interpreter,
-            mode: request.mode,
+            mode,
             reference: &opened.reference,
             index: &opened.indexes,
         };
@@ -360,8 +348,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         let metadata = ArtifactMetadata::new(&catalog, &opened.reference, &capture_budget)?;
         let mut writer = ArtifactWriter::create(&path, &metadata, 1024 * 1024, &capture_budget)?;
         drop(metadata);
-        let mut diagnostics =
-            PlacementDiagnostics::new(scratch, setting, journal_trims.contains(trim), lengths)?;
+        let mut diagnostics = PlacementDiagnostics::new(scratch, setting, journal[j], lengths)?;
         let start = Instant::now();
         run_captured_records(vec![prefix.clone()], ctx, runtime, |record| {
             // Mapping preserves the raw FASTQ bytes, including unmapped mates.
@@ -378,40 +365,32 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         })
         .map_err(|e| e.to_string())?;
         writer.complete()?;
-        let mut profile = diagnostics.finish(&input_cycles)?;
+        let mut profile = diagnostics.finish()?;
         profile.counts.lengths.known = length_qc.finish()?;
         profile.counts.set_contigs(&opened.reference, contig_counts);
         profiles.push(profile);
         map_elapsed += start.elapsed();
         let start = Instant::now();
         for &id in members {
-            at[id] = j;
-            let must_compare = !neighbors[id].is_empty();
-            let source = LibraryMetadata {
-                end_intervals: plan.conditions[id].intervals(end_3p),
-                ..catalog.library().clone()
-            };
+            let ends = plan.conditions[id].intervals(end_3p);
             counts[id] = quantify(
                 &opened.reference,
-                &source,
+                (request.molecule_grouping, ends),
                 &path,
                 dir.path(),
                 &working,
-                must_compare.then(|| call_file(id)),
+                (remaining[id] != 0).then(|| call_file(id)),
                 &spill,
             )?;
-            ready[id] = true;
-            for (from, to) in neighbors[id].clone() {
-                if ready[from] && ready[to] {
-                    compared.insert(
-                        (from, to),
-                        calls::compare(&call_file(from), &call_file(to), working)?,
-                    );
-                    for endpoint in [from, to] {
-                        neighbors[endpoint].remove(&(from, to));
-                        if neighbors[endpoint].is_empty() {
-                            fs::remove_file(call_file(endpoint)).map_err(|e| e.to_string())?;
-                        }
+            for (from, to) in std::mem::take(&mut scheduled[id]) {
+                compared.insert(
+                    (from, to),
+                    calls::compare(&call_file(from), &call_file(to), working)?,
+                );
+                for endpoint in [from, to] {
+                    remaining[endpoint] -= 1;
+                    if remaining[endpoint] == 0 {
+                        fs::remove_file(call_file(endpoint)).map_err(|e| e.to_string())?;
                     }
                 }
             }
@@ -422,15 +401,21 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
     let mut comparisons = Vec::with_capacity(plan.edges.len());
     for e in plan.edges {
         let key = (at[e.from], at[e.to]);
-        if key.0 != key.1 && !placement_deltas.contains_key(&key) {
-            placement_deltas.insert(key, profiles[key.0].compare(&profiles[key.1])?);
-        }
+        let placement = if key.0 == key.1 {
+            None
+        } else {
+            use std::collections::btree_map::Entry;
+            Some(match placement_deltas.entry(key) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => *entry.insert(profiles[key.0].compare(&profiles[key.1])?),
+            })
+        };
         comparisons.push(Comparison {
             from: e.from,
             to: e.to,
             axis: e.axis,
             kind: e.kind,
-            placement: placement_deltas.get(&key).cloned(),
+            placement,
             molecular: compared[&(e.from, e.to)].clone(),
         });
     }
@@ -458,7 +443,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         })
         .collect();
     let report = Report {
-        directionality: directionality(request.mode),
+        directionality: request.directionality.name(),
         adapter_mode: selection.mode,
         adapter_kit: selection.kit,
         paired,
@@ -470,6 +455,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         prefix_id: crate::runtime::digest::hex_lower(&prefix_id),
         conditions,
         sweep: plan.sweep,
+        input_cycles,
         placements,
         comparisons,
     };

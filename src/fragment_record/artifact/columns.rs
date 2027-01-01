@@ -9,7 +9,7 @@ use crate::fragment_record::{
     GenomicOrientation, PhysicalFragmentFacts, PhysicalResolution, RawTemplateRead,
 };
 use crate::input::ReadRole;
-use crate::runtime::memory::{vec_bytes, Capacity};
+use crate::runtime::memory::Capacity;
 
 /// The order is that of the file.
 #[derive(Clone, Copy)]
@@ -78,11 +78,6 @@ const RESOLUTIONS: [PhysicalResolution; 5] = [
     PhysicalResolution::DirectOverlap,
     PhysicalResolution::AdapterSupported,
     PhysicalResolution::ReferenceSupported,
-];
-const CHEMISTRIES: [ChemistryComparison; 3] = [
-    ChemistryComparison::Dna,
-    ChemistryComparison::C2T,
-    ChemistryComparison::G2A,
 ];
 const OPERATIONS: [AlignedOp; 4] = [
     AlignedOp::Match { certain: true },
@@ -173,6 +168,11 @@ impl Prediction {
 pub(super) struct Columns([Vec<u8>; COLUMNS]);
 
 impl Columns {
+    /// Each record contributes exactly one flag byte, bounded by MAX_BLOCK.
+    pub(super) fn record_count(&self) -> u32 {
+        self.0[Column::RecordFlags as usize].len() as u32
+    }
+
     /// The encoded bytes of all columns.
     pub(super) fn len(&self) -> usize {
         self.0.iter().map(Vec::len).sum()
@@ -199,17 +199,20 @@ impl Columns {
     /// Check the largest simultaneous allocation, including the old vector
     /// during each growth. Choose spare capacity only from the unused space.
     fn reserve(&mut self, more: [usize; COLUMNS], memory: &Capacity, other: usize) -> Result<()> {
-        let mut used = other.saturating_add(self.capacity());
+        let mut used = other + self.capacity();
         let mut minimum = used;
         let mut peak = used;
         for (column, n) in self.0.iter().zip(more) {
-            let required = column.len().saturating_add(n);
+            let required = column.len() + n;
             if required > column.capacity() {
-                peak = peak.max(minimum.saturating_add(required));
-                minimum = minimum.saturating_add(required - column.capacity());
+                peak = peak.max(minimum + required);
+                minimum += required - column.capacity();
             }
         }
         memory.check(peak).map_err(ArtifactError::Resource)?;
+        if peak == used {
+            return Ok(());
+        }
         let mut spare = memory.limit_bytes() - peak;
         for (column, n) in self.0.iter_mut().zip(more) {
             let required = column.len() + n;
@@ -224,33 +227,28 @@ impl Columns {
         memory.check(used).map_err(ArtifactError::Resource)
     }
 
-    pub(super) fn append(&mut self, columns: &Self, memory: &Capacity, other: usize) -> Result<()> {
-        self.reserve(std::array::from_fn(|i| columns.0[i].len()), memory, other)?;
-        for (column, source) in self.0.iter_mut().zip(&columns.0) {
-            column.extend_from_slice(source);
-        }
-        Ok(())
-    }
-
-    /// Append a record whose structure is valid.
-    pub(super) fn push(
+    /// Only the variable-size columns need staging. The name, raw qualities
+    /// and packed sequence have exact sizes before encoding.
+    pub(super) fn stage(
         &mut self,
         record: &FragmentRecord<impl std::ops::Deref<Target = [u8]>>,
         memory: &Capacity,
         other: usize,
-    ) -> Result<()> {
+    ) -> Result<[usize; COLUMNS]> {
+        self.clear();
         let reads = [Some(&record.r1), record.r2.as_ref()].map(|read| read.map(ReadEncoding::new));
-        let bounds = encoded_bounds(record, &reads);
-        let bytes = (bounds.iter()).fold(self.len(), |sum, &bytes| sum.saturating_add(bytes));
+        let mut bounds = encoded_bounds(record, &reads);
+        let bytes = (bounds.iter()).fold(0usize, |sum, &bytes| sum.saturating_add(bytes));
         if bytes > MAX_BLOCK {
             return Err("FragmentRecord exceeds block limit".into());
         }
+        let direct = [Column::Quality, Column::Sequence, Column::Names];
+        let sizes = direct.map(|column| std::mem::take(&mut bounds[column as usize]));
         self.reserve(bounds, memory, other)?;
 
         self.push_varint(Column::Lengths, record.qname.len() as u64);
-        self.column(Column::Names).extend_from_slice(&record.qname);
         for read in reads.into_iter().flatten() {
-            self.push_read(read);
+            self.push_read_metadata(read);
         }
         let sources = record.sources.len();
         let physical = &record.physical;
@@ -272,6 +270,29 @@ impl Columns {
         for source in &record.sources {
             self.push_source(source, template_ends);
         }
+        let mut lengths = std::array::from_fn(|i| self.0[i].len());
+        for (column, size) in direct.into_iter().zip(sizes) {
+            lengths[column as usize] = size;
+        }
+        Ok(lengths)
+    }
+
+    pub(super) fn append(
+        &mut self,
+        record: &FragmentRecord<impl std::ops::Deref<Target = [u8]>>,
+        staged: &Self,
+        lengths: [usize; COLUMNS],
+        memory: &Capacity,
+        other: usize,
+    ) -> Result<()> {
+        self.reserve(lengths, memory, other)?;
+        for (column, source) in self.0.iter_mut().zip(&staged.0) {
+            column.extend_from_slice(source);
+        }
+        self.column(Column::Names).extend_from_slice(&record.qname);
+        for read in std::iter::once(&record.r1).chain(&record.r2) {
+            self.push_bases(read);
+        }
         Ok(())
     }
 
@@ -283,18 +304,24 @@ impl Columns {
         push_varint(self.column(column), value);
     }
 
-    fn push_read(&mut self, encoding: ReadEncoding<'_, impl std::ops::Deref<Target = [u8]>>) {
-        let read = encoding.read;
-        let length = read.sequence.len() as u64;
-        let exceptions = encoding.exception_runs != 0;
-        self.push_varint(Column::Lengths, length << 1 | u64::from(exceptions));
-        self.push_varint(Column::Lengths, length - read.template_end);
+    fn push_bases(&mut self, read: &RawTemplateRead<impl std::ops::Deref<Target = [u8]>>) {
         self.column(Column::Quality)
             .extend_from_slice(&read.quality);
         let packed = read.sequence.chunks(4).map(|bases| {
             (bases.iter().rev()).fold(0, |byte, &base| byte << 2 | CODES[usize::from(base)] & 3)
         });
         self.column(Column::Sequence).extend(packed);
+    }
+
+    fn push_read_metadata(
+        &mut self,
+        encoding: ReadEncoding<'_, impl std::ops::Deref<Target = [u8]>>,
+    ) {
+        let read = encoding.read;
+        let length = read.sequence.len() as u64;
+        let exceptions = encoding.exception_runs != 0;
+        self.push_varint(Column::Lengths, length << 1 | u64::from(exceptions));
+        self.push_varint(Column::Lengths, length - read.template_end);
         if exceptions {
             let column = self.column(Column::SequenceExceptions);
             push_varint(column, encoding.exception_runs as u64);
@@ -320,7 +347,7 @@ impl Columns {
         };
         self.column(Column::SourceFlags).push(
             flag(source.orientation == GenomicOrientation::Reverse, REVERSE)
-                | index_of(&CHEMISTRIES, &source.chemistry) << CHEMISTRY_SHIFT
+                | source.chemistry.code() << CHEMISTRY_SHIFT
                 | flag(source.tied, TIED)
                 | flag(source.state_dependent, STATE_DEPENDENT)
                 | flag(source.has_shared_coordinates, HAS_SHARED_COORDINATES)
@@ -433,7 +460,12 @@ fn encoded_bounds<B: std::ops::Deref<Target = [u8]>>(
     set(
         Column::SequenceExceptions,
         exceptional
-            .map(|r| VARINT_BYTES + 3 * r.read.sequence.len())
+            // Each run uses two varints and a base. Alternatively, charge
+            // three bytes per base, including the gaps between runs.
+            .map(|r| {
+                VARINT_BYTES
+                    + (3 * r.read.sequence.len()).min((2 * VARINT_BYTES + 1) * r.exception_runs)
+            })
             .sum(),
     );
     set(Column::Names, record.qname.len());
@@ -463,7 +495,7 @@ pub(super) struct ColumnReader {
 
 impl ColumnReader {
     /// The columns follow each other in `bytes`, with these lengths.
-    pub(super) fn new(bytes: Vec<u8>, lengths: [usize; COLUMNS], records: usize) -> Result<Self> {
+    pub(super) fn new(bytes: Vec<u8>, lengths: [usize; COLUMNS]) -> Result<Self> {
         let mut start = 0;
         let left = lengths.map(|length| {
             let column = start..start + length;
@@ -471,9 +503,6 @@ impl ColumnReader {
             column
         });
         let columns = Self { bytes, left };
-        if columns.remaining(Column::RecordFlags) != records {
-            return Err("artifact block has another number of records".into());
-        }
         let quality = columns.left[Column::Quality as usize].clone();
         if !crate::fragment_record::validate::quality_in_range(&columns.bytes[quality]) {
             return Err("QUAL byte outside Phred+33 range".into());
@@ -552,24 +581,30 @@ impl ColumnReader {
                 .ok_or("template suffix exceeds the read")?;
         }
         let flags = self.byte(Column::RecordFlags)?;
+        let resolution = *RESOLUTIONS
+            .get(usize::from(flags & 7))
+            .ok_or("unknown physical resolution")?;
         let sources = match usize::from(flags >> SOURCES_SHIFT) {
             MANY_SOURCES => self.count(Column::Lengths, Column::SourceFlags, 1)?,
             sources => sources,
         };
-        let shapes = self.left[Column::IntervalShapes as usize].clone();
-        let intervals = if sources == 0 {
-            0
-        } else {
-            let ends = (self.bytes[shapes].iter().enumerate())
-                .filter(|(_, shape)| **shape & LAST_OF_SOURCE != 0);
-            let last = ends.map(|(index, _)| index).nth(sources - 1);
-            last.ok_or("truncated artifact intervals")? + 1
-        };
+        // A variable source count is bounded by SourceFlags above. Before
+        // allocating a large source vector, also require its interval ends.
+        if sources >= MANY_SOURCES {
+            let shapes = self.left[Column::IntervalShapes as usize].clone();
+            if self.bytes[shapes]
+                .iter()
+                .filter(|&&shape| shape & LAST_OF_SOURCE != 0)
+                .nth(sources - 1)
+                .is_none()
+            {
+                return Err("truncated artifact intervals".into());
+            }
+        }
         let mut owned = retained
             .saturating_add(self.bytes.capacity())
             .saturating_add(name + 2 * (reads[0].length + reads[1].length))
-            .saturating_add(sources.saturating_mul(size_of::<AlignedSource>()))
-            .saturating_add(intervals.saturating_mul(size_of::<AlignedInterval>()));
+            .saturating_add(sources.saturating_mul(size_of::<AlignedSource>()));
         memory.check(owned).map_err(ArtifactError::Resource)?;
 
         let qname = self.take(Column::Names, name)?.to_vec();
@@ -586,9 +621,7 @@ impl ColumnReader {
             r1,
             r2,
             physical: PhysicalFragmentFacts {
-                resolution: *RESOLUTIONS
-                    .get(usize::from(flags & 7))
-                    .ok_or("unknown physical resolution")?,
+                resolution,
                 fragment_length,
             },
             equal_best_distinct_identity: flags & EQUAL_BEST != 0,
@@ -606,8 +639,8 @@ impl ColumnReader {
 
     fn read(&mut self, lengths: ReadLengths) -> Result<RawTemplateRead> {
         let quality = self.take(Column::Quality, lengths.length)?.to_vec();
-        let mut sequence = Vec::with_capacity(lengths.length);
         let packed = self.take(Column::Sequence, lengths.length.div_ceil(4))?;
+        let mut sequence = Vec::with_capacity(lengths.length);
         let (whole, rest) = packed.split_at(lengths.length / 4);
         for &byte in whole {
             sequence.extend_from_slice(&UNPACKED[usize::from(byte)]);
@@ -647,6 +680,14 @@ impl ColumnReader {
         owned: &mut usize,
     ) -> Result<AlignedSource> {
         let flags = self.byte(Column::SourceFlags)?;
+        let chemistry = [
+            ChemistryComparison::Dna,
+            ChemistryComparison::C2T,
+            ChemistryComparison::G2A,
+        ]
+        .into_iter()
+        .find(|value| value.code() == (flags >> CHEMISTRY_SHIFT & 3))
+        .ok_or("unknown chemistry")?;
         let orientation = if flags & REVERSE != 0 {
             GenomicOrientation::Reverse
         } else {
@@ -677,11 +718,14 @@ impl ColumnReader {
             _ => return Err("unknown base acceptance".into()),
         };
         let left = self.left[Column::IntervalShapes as usize].clone();
-        let count = 1
-            + (self.bytes[left].iter())
-                .position(|shape| shape & LAST_OF_SOURCE != 0)
-                .ok_or("truncated artifact intervals")?;
-        // Part of what the caller reserved for the record.
+        // Each shape also needs at least one byte for its length.
+        let count = 1 + self.bytes[left]
+            .iter()
+            .take(self.remaining(Column::IntervalLengths))
+            .position(|shape| shape & LAST_OF_SOURCE != 0)
+            .ok_or("truncated artifact intervals")?;
+        *owned = owned.saturating_add(count.saturating_mul(size_of::<AlignedInterval>()));
+        memory.check(*owned).map_err(ArtifactError::Resource)?;
         let mut intervals = Vec::with_capacity(count);
         let mut expected = Prediction::new(orientation, template_ends);
         for _ in 0..count {
@@ -689,13 +733,10 @@ impl ColumnReader {
             expected.advance(&interval);
             intervals.push(interval);
         }
-        debug_assert_eq!(vec_bytes(&intervals), count * size_of::<AlignedInterval>());
         Ok(AlignedSource {
             contig_id,
             orientation,
-            chemistry: *CHEMISTRIES
-                .get(usize::from(flags >> CHEMISTRY_SHIFT & 3))
-                .ok_or("unknown chemistry")?,
+            chemistry,
             mapq,
             tied: flags & TIED != 0,
             state_dependent: flags & STATE_DEPENDENT != 0,
@@ -756,6 +797,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn missing_interval_ends_are_rejected_before_source_allocation() {
+        let mut columns = Columns::default();
+        // Empty read, then a variable count of 16,384 sources. The flags
+        // alone fit the budget, the corresponding source vector does not.
+        columns
+            .column(Column::Lengths)
+            .extend([1, 0, 0, 0x80, 0x80, 1]);
+        columns.column(Column::Names).push(b'q');
+        columns.column(Column::RecordFlags).push(0xc0);
+        columns.column(Column::SourceFlags).resize(16_384, 0);
+        columns.column(Column::IntervalShapes).resize(16_384, 0);
+        columns.column(Column::IntervalLengths).resize(16_384, 1);
+        let bytes = columns.iter().collect::<Vec<_>>().concat();
+        let mut reader = ColumnReader::new(bytes, columns.ends().map(|n| n as usize)).unwrap();
+        let memory = Capacity::new(64 << 10).unwrap();
+        assert!(matches!(
+            reader.next(0, false, &memory, 0),
+            Err(ArtifactError::Invalid(message)) if message == "truncated artifact intervals"
+        ));
+    }
+
+    #[test]
     fn exception_runs_preserve_the_v9_columns() {
         let mut columns = Columns::default();
         for sequence in [b"ACGT".as_slice(), b"NNACnnRGTN", b"NA"] {
@@ -764,7 +827,8 @@ mod tests {
                 quality: vec![b'I'; sequence.len()],
                 template_end: sequence.len() as u64,
             };
-            columns.push_read(ReadEncoding::new(&read));
+            columns.push_read_metadata(ReadEncoding::new(&read));
+            columns.push_bases(&read);
         }
         assert_eq!(columns.column(Column::Lengths), &[8, 0, 21, 0, 5, 0]);
         assert_eq!(columns.column(Column::Sequence), &[0xe4, 0x40, 0x80, 3, 0]);
@@ -793,7 +857,7 @@ mod tests {
             let read = |bytes: &[u8]| {
                 let mut lengths = [0; COLUMNS];
                 lengths[Column::Lengths as usize] = bytes.len();
-                let mut columns = ColumnReader::new(bytes.to_vec(), lengths, 0).unwrap();
+                let mut columns = ColumnReader::new(bytes.to_vec(), lengths).unwrap();
                 let value = columns.varint(Column::Lengths);
                 value.map(|value| (value, columns.is_empty()))
             };
@@ -804,7 +868,7 @@ mod tests {
         lengths[Column::Lengths as usize] = VARINT_BYTES;
         // One bit more than 64.
         let bytes = [[0xff; VARINT_BYTES - 1].as_slice(), &[2]].concat();
-        let mut columns = ColumnReader::new(bytes, lengths, 0).unwrap();
+        let mut columns = ColumnReader::new(bytes, lengths).unwrap();
         assert!(columns.varint(Column::Lengths).is_err());
     }
 }

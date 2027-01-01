@@ -207,12 +207,12 @@ fn per_contig_reports_match_molecular_outputs_and_replay() {
             ),
         );
     }
-    for (bam_row, row) in report(&bam_only)["execution_summary"]["per_contig"]["contigs"]
+    let bam_report = report(&bam_only);
+    let bam_rows = bam_report["execution_summary"]["per_contig"]["contigs"]
         .as_array()
-        .unwrap()
-        .iter()
-        .zip(rows)
-    {
+        .unwrap();
+    assert_eq!(bam_rows.len(), rows.len());
+    for (bam_row, row) in bam_rows.iter().zip(rows) {
         let mut expected = row.clone();
         expected["context_calls"] = Value::Null;
         assert_eq!(*bam_row, expected);

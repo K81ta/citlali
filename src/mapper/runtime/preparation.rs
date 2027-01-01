@@ -13,6 +13,7 @@ pub(super) fn capture(
     workers: &MappingWorkers<'_>,
     batch: &InputBatch,
     scratch: &mut WorkerScratch,
+    space: worker::Workspace,
     capacity: Capacity,
     peak: &AtomicUsize,
 ) -> Result<Delivery, RuntimeError> {
@@ -27,7 +28,7 @@ pub(super) fn capture(
         .try_reserve_exact(batch.len())
         .map_err(|e| RuntimeError::Mapper(format!("cannot allocate result slot: {e}")))?;
     let mut bytes = vec_bytes(&records);
-    workers.map_batch(batch, scratch, |mapped| {
+    workers.map_planned(batch, scratch, space, |mapped| {
         let record = mapped.as_record();
         let raw =
             |r: &crate::fragment_record::RawTemplateRead<&[u8]>| r.sequence.len() + r.quality.len();

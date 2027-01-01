@@ -15,21 +15,6 @@ pub(super) struct WorkerScratch {
     pub(super) peak: usize,
 }
 
-#[derive(Default)]
-pub(crate) struct ProjectionScratch {
-    bam: Option<crate::output::bam::BamProjectionScratch>,
-}
-
-impl ProjectionScratch {
-    pub(crate) fn bam(&mut self) -> &mut crate::output::bam::BamProjectionScratch {
-        self.bam.get_or_insert_default()
-    }
-
-    pub(crate) fn capacity(&self) -> usize {
-        self.bam.as_ref().map_or(0, |bam| bam.heap_bytes())
-    }
-}
-
 pub(super) struct MappingWorkers<'a> {
     pub(super) context: MapperRunContext<'a>,
     pub(super) config: RuntimeConfig,
@@ -38,31 +23,40 @@ pub(super) struct MappingWorkers<'a> {
     pub(super) cancelled: &'a AtomicBool,
 }
 
-struct Workspace {
+pub(super) struct Workspace {
     resident: usize,
     fixed: usize,
     slot: usize,
 }
 
 impl MappingWorkers<'_> {
-    fn workspace(&self, batch: &InputBatch, scratch: &WorkerScratch) -> Workspace {
+    pub(super) fn workspace(&self, batch: &InputBatch, scratch: &WorkerScratch) -> Workspace {
         let mut slot = 0;
         let mut finish = 0;
         let mut resident = scratch.resident;
         let mut overlap = scratch.overlap.capacity_bytes();
+        let mut previous = None;
         for raw in batch.fragments() {
-            let bases = raw.reads().map(|r| r.sequence().len()).sum::<usize>();
+            // Overlap depends on each end's length. The pipeline bound
+            // depends only on their sum and count for a fixed run context.
+            overlap = overlap.max(FragmentInterpreter::workspace_bytes(raw));
+            let reads = raw.reads();
+            let mates = reads.len();
+            let bases = reads.map(|r| r.sequence().len()).sum::<usize>();
+            if previous == Some((bases, mates)) {
+                continue;
+            }
+            previous = Some((bases, mates));
             let (live, retained, work) = Pipeline::workspace_bytes(
                 self.context.mode,
                 bases,
-                raw.reads().len(),
+                mates,
                 self.config.max_mate_gap,
                 self.context.reference.base_count(),
             );
             resident = resident.max(retained);
             slot = slot.max(live);
             finish = finish.max(work);
-            overlap = overlap.max(FragmentInterpreter::workspace_bytes(raw));
         }
         Workspace {
             resident,
@@ -71,8 +65,7 @@ impl MappingWorkers<'_> {
         }
     }
 
-    pub(super) fn fits(&self, batch: &InputBatch, scratch: &WorkerScratch) -> bool {
-        let space = self.workspace(batch, scratch);
+    pub(super) fn fits(&self, space: &Workspace) -> bool {
         space.fixed.saturating_add(space.slot) <= self.capacity.limit_bytes()
     }
 
@@ -80,11 +73,26 @@ impl MappingWorkers<'_> {
         &self,
         batch: &InputBatch,
         scratch: &mut WorkerScratch,
+        emit: impl FnMut(CapturedFragmentRecord<&[u8]>) -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        let mut space = self.workspace(batch, scratch);
+        if !self.fits(&space) && scratch.pipeline.is_some() {
+            *scratch = WorkerScratch::default();
+            space = self.workspace(batch, scratch);
+        }
+        self.map_planned(batch, scratch, space, emit)
+    }
+
+    pub(super) fn map_planned(
+        &self,
+        batch: &InputBatch,
+        scratch: &mut WorkerScratch,
+        space: Workspace,
         mut emit: impl FnMut(CapturedFragmentRecord<&[u8]>) -> Result<(), RuntimeError>,
     ) -> Result<(), RuntimeError> {
-        if batch.is_empty() {
+        let Some(first) = batch.fragment(0) else {
             return Ok(());
-        }
+        };
         if self.cancelled.load(Ordering::Acquire) {
             return Err(RuntimeError::Cancelled);
         }
@@ -92,11 +100,11 @@ impl MappingWorkers<'_> {
             resident,
             fixed,
             slot,
-        } = self.workspace(batch, scratch);
+        } = space;
         let fitting = self.capacity.limit_bytes().saturating_sub(fixed) / slot;
         if fitting == 0 {
             return Err(RuntimeError::MemoryRequestTooLarge {
-                ordinal: batch.fragment(0).unwrap().ordinal(),
+                ordinal: first.ordinal(),
                 requested_bytes: fixed.saturating_add(slot),
                 limit_bytes: self.capacity.limit_bytes(),
             });
@@ -108,12 +116,13 @@ impl MappingWorkers<'_> {
         scratch.resident = resident;
         let mapper = scratch.pipeline.get_or_insert_with(Box::default);
         let mut counts = Counts::default();
-        for begin in (0..batch.len()).step_by(slots) {
-            let range = begin..batch.len().min(begin + slots);
+        let mut jobs = Vec::new();
+        jobs.try_reserve_exact(slots)
+            .map_err(|e| RuntimeError::Mapper(format!("cannot allocate mapping jobs: {e}")))?;
+        let mut fragments = batch.fragments();
+        while fragments.len() != 0 {
             crate::runtime::cancel::check().map_err(|_| RuntimeError::Cancelled)?;
-            let mut jobs = Vec::with_capacity(range.len());
-            for i in range {
-                let raw = batch.fragment(i).unwrap();
+            for raw in fragments.by_ref().take(slots) {
                 let interpretation = if self.context.mode == AnalysisMode::Dna {
                     self.context
                         .interpreter
@@ -128,7 +137,7 @@ impl MappingWorkers<'_> {
             mapper
                 .search(&mut jobs, self.context)
                 .map_err(|e| RuntimeError::Mapper(e.to_string()))?;
-            for job in jobs {
+            for job in jobs.drain(..) {
                 if self.cancelled.load(Ordering::Acquire) {
                     return Err(RuntimeError::Cancelled);
                 }

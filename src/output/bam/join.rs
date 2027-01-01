@@ -53,13 +53,10 @@ fn decode(key: &[u8], payload: &[u8]) -> Result<JoinEntry, String> {
         [1] => DuplicateState::Singleton,
         [2] => DuplicateState::Representative,
         [3] => DuplicateState::Duplicate,
-        bytes if bytes.len() == 8 => {
-            return Ok(JoinEntry::Row(
-                key,
-                u64::from_le_bytes(bytes.try_into().unwrap()),
-            ))
+        bytes => {
+            let row = bytes.try_into().map_err(|_| "invalid BAM join payload")?;
+            return Ok(JoinEntry::Row(key, u64::from_le_bytes(row)));
         }
-        _ => return Err("invalid BAM join payload".into()),
     };
     Ok(JoinEntry::State(key, state))
 }
@@ -129,7 +126,7 @@ impl<'a> Replay<'a> {
                 .write_all(&(payload.len() as u64).to_le_bytes())
                 .and_then(|_| output.write_all(payload))
                 .map_err(|e| e.to_string())?;
-            count = count.checked_add(1).ok_or("BAM row number overflow")?;
+            count += 1;
             Ok(())
         })?;
         let mut body = output

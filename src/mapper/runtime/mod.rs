@@ -19,7 +19,6 @@ use crate::search::SearchIndex;
 mod preparation;
 mod worker;
 use preparation::Delivery;
-pub(crate) use worker::ProjectionScratch;
 use worker::{MappingWorkers, WorkerScratch};
 
 pub(crate) const THREAD_STACK_BYTES: usize = 1024 * 1024;
@@ -214,9 +213,6 @@ pub(crate) fn run_captured_input(
         let mut recycled = InputBatch::default();
         loop {
             let (batch, error, _) = reader.refill_mapping_batch(recycled, BatchMode::Serial);
-            if !workers.fits(&batch, &scratch) {
-                scratch = WorkerScratch::default();
-            }
             workers.map_batch(&batch, &mut scratch, |record| {
                 sink(record.into_owned()).map_err(RuntimeError::Sink)
             })?;
@@ -370,6 +366,15 @@ impl ChunkWindow {
     }
 }
 
+struct Chunk {
+    index: u64,
+    batch: InputBatch,
+    error: Option<InputError>,
+    // A parallel plan belongs to the cache still locked by this worker.
+    // Exclusive delivery uses a fresh scratch and the full budget instead.
+    parallel: Option<worker::Workspace>,
+}
+
 struct ChunkReader {
     reader: InputReader,
     next: u64,
@@ -386,19 +391,22 @@ impl ChunkReader {
         cache: &mut WorkerCache,
         peers: &[Mutex<WorkerCache>],
         worker: usize,
-    ) -> Option<(u64, InputBatch, Option<InputError>)> {
+    ) -> Option<Chunk> {
         let cancelled = workers.cancelled;
         if self.done || !window.wait(self.next, self.exclusive, cancelled) {
             return None;
         }
-        self.exclusive = false;
         let (mut batch, mut error, deferred) = self.reader.refill_mapping_batch(
             std::mem::take(&mut cache.batch),
             BatchMode::ReadAhead {
                 max_bases: self.max_parallel_bases,
             },
         );
-        if deferred || !workers.fits(&batch, &cache.scratch) {
+        let parallel = (!deferred)
+            .then(|| workers.workspace(&batch, &cache.scratch))
+            .filter(|space| workers.fits(space));
+        self.exclusive = parallel.is_none();
+        if self.exclusive {
             // A long fragment is still in parser scratch. An ordinary batch
             // may also require more workspace than a single worker owns.
             if !window.wait(self.next, true, cancelled) {
@@ -417,7 +425,6 @@ impl ChunkReader {
                 drop(batch);
                 (batch, error, _) = self.reader.next_mapping_batch(BatchMode::OneFragment);
             }
-            self.exclusive = true;
         }
         self.done = batch.is_empty() || error.is_some();
         if batch.is_empty() && error.is_none() {
@@ -425,7 +432,12 @@ impl ChunkReader {
         }
         let index = self.next;
         self.next += 1;
-        Some((index, batch, error))
+        Some(Chunk {
+            index,
+            batch,
+            error,
+            parallel,
+        })
     }
 }
 
@@ -457,20 +469,22 @@ fn map_chunks(
     loop {
         let mut input = reader.lock().expect("chunk reader mutex poisoned");
         let mut cache = caches[worker].lock().expect("worker cache poisoned");
-        let Some((index, batch, parse_error)) =
-            input.next(window, workers, &mut cache, caches, worker)
+        let Some(Chunk {
+            index,
+            batch,
+            error: parse_error,
+            parallel,
+        }) = input.next(window, workers, &mut cache, caches, worker)
         else {
             break;
         };
-        let exclusive = input.exclusive;
         drop(input);
-        let output = if exclusive {
-            Ok(Delivery::Exclusive(batch))
-        } else {
+        let output = if let Some(space) = parallel {
             let mapped = preparation::capture(
                 workers,
                 &batch,
                 &mut cache.scratch,
+                space,
                 slots.result,
                 &slots.result_peak,
             );
@@ -480,6 +494,8 @@ fn map_chunks(
             );
             cache.batch = batch;
             mapped
+        } else {
+            Ok(Delivery::Exclusive(batch))
         };
         let (output, error) = match output {
             Ok(delivery) => (Some(delivery), parse_error.map(RuntimeError::from)),
@@ -494,14 +510,14 @@ fn map_chunks(
     }
 }
 
-struct StopWorkers<'a, 'ctx> {
+struct StopWorkers<'a> {
     window: &'a ChunkWindow,
-    workers: &'a MappingWorkers<'ctx>,
+    cancelled: &'a AtomicBool,
 }
 
-impl Drop for StopWorkers<'_, '_> {
+impl Drop for StopWorkers<'_> {
     fn drop(&mut self) {
-        self.window.stop(self.workers.cancelled);
+        self.window.stop(self.cancelled);
     }
 }
 
@@ -521,7 +537,10 @@ fn run_parallel(
     thread::scope(|scope| {
         // A consumer can unwind as well as return an error. Wake both sets
         // of waiters before the scope tries to join the workers.
-        let _stop = StopWorkers { window, workers };
+        let _stop = StopWorkers {
+            window,
+            cancelled: workers.cancelled,
+        };
         // Do not allow any worker to open an input until all have started.
         let start = reader.lock().expect("chunk reader mutex poisoned");
         for worker in 0..worker_count {
@@ -549,14 +568,12 @@ fn run_parallel(
         }
         drop(start);
         drop(result_tx);
-        let result = receive_chunks(&result_rx, window, sink);
-        drop(result_rx);
-        result
+        receive_chunks(result_rx, window, sink)
     })
 }
 
 fn receive_chunks<T>(
-    results: &channel::Receiver<ChunkMessage<T>>,
+    results: channel::Receiver<ChunkMessage<T>>,
     window: &ChunkWindow,
     sink: &mut impl FnMut(T) -> Result<(), RuntimeError>,
 ) -> Result<(), RuntimeError> {
@@ -570,12 +587,9 @@ fn receive_chunks<T>(
             return Err(RuntimeError::WorkerPanic);
         };
         if index != next {
-            if index < next
-                || index - next >= window.limit as u64
-                || pending[slot(index)].replace(chunk).is_some()
-            {
-                return Err(RuntimeError::WorkerPanic);
-            }
+            debug_assert!(index > next && index - next < window.limit as u64);
+            debug_assert!(pending[slot(index)].is_none());
+            pending[slot(index)] = Some(chunk);
             continue;
         }
         loop {
@@ -1144,42 +1158,28 @@ mod tests {
 
     #[test]
     fn sink_panic_wakes_a_full_window() {
-        if super::thread::available_parallelism().map_or(1, usize::from) < 2 {
-            return;
-        }
-        let window = super::ChunkWindow::new(1);
+        let (entered, ready) = super::channel::bounded(1);
+        let mut window = super::ChunkWindow::new(1);
+        window.on_wait = Some(entered);
         let stop = super::AtomicBool::new(false);
-        let memory = super::Capacity::new(64 << 20).unwrap();
-        let pairs = Pairs::new(b"CCAACACCAACCCC");
-        let workers = super::MappingWorkers {
-            context: MapperRunContext {
-                interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),
-                mode: AnalysisMode::Dna,
-                reference: &pairs.reference,
-                index: std::slice::from_ref(&pairs.index),
-            },
-            config: config(64 << 20),
-            capacity: memory,
-            mapper_stats: None,
-            cancelled: &stop,
-        };
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             super::thread::scope(|scope| {
                 let _stop = super::StopWorkers {
                     window: &window,
-                    workers: &workers,
+                    cancelled: &stop,
                 };
-                let (entered, ready) = super::channel::bounded(0);
                 let (waiting_window, stopped) = (&window, &stop);
                 scope.spawn(move || {
-                    entered.send(()).unwrap();
                     assert!(!waiting_window.wait(1, false, stopped));
                 });
-                ready.recv().unwrap();
+                assert_eq!(ready.recv().unwrap(), 1);
                 panic!("sink panic");
             });
         }));
-        assert!(panic.is_err());
+        assert_eq!(
+            panic.unwrap_err().downcast_ref::<&str>(),
+            Some(&"sink panic")
+        );
         assert!(stop.load(super::Ordering::Acquire));
     }
 
@@ -1537,7 +1537,7 @@ mod tests {
         }
         drop(tx);
         let mut seen = Vec::new();
-        super::receive_chunks(&rx, &window, &mut |id| {
+        super::receive_chunks(rx, &window, &mut |id| {
             seen.push(id);
             Ok(())
         })
@@ -1566,7 +1566,7 @@ mod tests {
         }
         drop(result_tx);
         let mut observed = Vec::new();
-        super::receive_chunks(&result_rx, &window, &mut |(ordinal, _slot)| {
+        super::receive_chunks(result_rx, &window, &mut |(ordinal, _slot)| {
             assert_eq!(*window.delivered.lock().unwrap(), observed.len() as u64);
             assert_eq!(std::sync::Arc::strong_count(&owner) - 1, 4 - observed.len());
             observed.push(ordinal);

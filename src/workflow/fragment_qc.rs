@@ -31,20 +31,33 @@ impl<'a> Counts<'a> {
             spans: paired.then(|| vec![0; OUTER_5P_BINS]),
         })
     }
-    pub(super) fn add(&mut self, bins: Bins) -> Result<(), String> {
-        if let Some(score) = bins.mapq {
-            add(&mut self.mapq[usize::from(score)], 1)?;
+    pub(super) fn observe(
+        &mut self,
+        record: &FragmentRecord<impl std::ops::Deref<Target = [u8]>>,
+    ) -> Result<(), String> {
+        if record.state() == MappingState::Unmapped {
+            return Ok(());
         }
-        if let Some(bp) = bins.length {
-            if !bins.resolved
-                && let Some(counts) = &mut self.spans
-            {
+        let count = self.mapq.get_mut(usize::from(record.mapq)).ok_or_else(|| {
+            format!(
+                "fragment {} has MAPQ {} outside 0..={}",
+                record.ordinal,
+                record.mapq,
+                FRAGMENT_MAPQ_BINS - 1
+            )
+        })?;
+        add(count, 1)?;
+        if let Some(bp) = record.physical.fragment_length {
+            self.lengths.observe(0, bp, [1, 1])?;
+        } else if let Some(bp) = outer_span(record) {
+            if let Some(counts) = &mut self.spans {
                 add(&mut counts[usize::from(span_bin(bp))], 1)?;
             }
-            self.lengths.observe(0, bp, [u64::from(bins.resolved), 1])?;
+            self.lengths.observe(0, bp, [0, 1])?;
         }
         Ok(())
     }
+
     pub(super) fn finish(self, report: &mut MappingReport) -> Result<(), String> {
         let [rows] = self.lengths.finish()?;
         report.fragment_lengths = Histogram::new(rows.clone(), 0)?.into();
@@ -52,39 +65,6 @@ impl<'a> Counts<'a> {
         report.fragment_mapq = self.mapq;
         report.outer_5p_spans = self.spans;
         Ok(())
-    }
-}
-
-#[derive(Default)]
-pub(super) struct Bins {
-    mapq: Option<u8>,
-    length: Option<u64>,
-    resolved: bool,
-}
-
-impl Bins {
-    pub(super) fn prepare(
-        record: &FragmentRecord<impl std::ops::Deref<Target = [u8]>>,
-    ) -> Result<Self, String> {
-        if record.state() == MappingState::Unmapped {
-            return Ok(Self::default());
-        }
-        if usize::from(record.mapq) >= FRAGMENT_MAPQ_BINS {
-            return Err(format!(
-                "fragment {} has MAPQ {} outside 0..={}",
-                record.ordinal,
-                record.mapq,
-                FRAGMENT_MAPQ_BINS - 1
-            ));
-        }
-        Ok(Self {
-            mapq: Some(record.mapq),
-            length: record
-                .physical
-                .fragment_length
-                .or_else(|| outer_span(record)),
-            resolved: record.physical.fragment_length.is_some(),
-        })
     }
 }
 
@@ -112,11 +92,18 @@ fn outer_span(record: &FragmentRecord<impl std::ops::Deref<Target = [u8]>>) -> O
         let piece = pieces.next()?;
         pieces.next().is_none().then_some(piece)
     };
-    if single_piece(left)?.last()?.reference_end() > single_piece(right)?.first()?.reference_start {
+    let a = single_piece(left)?;
+    let b = single_piece(right)?;
+    if a.last()?.reference_end() > b.first()?.reference_start {
         return None;
     }
-    let start = record.molecule_endpoint(left)?.unclipped_5p;
-    let end = record.molecule_endpoint(right)?.unclipped_5p;
+    // These runs are contiguous and face each other. Their outermost
+    // matches give the two ends without another search over every source.
+    let start = a.iter().find(|i| i.is_match())?.unclipped_5p(left, false)?;
+    let end = b
+        .iter()
+        .rfind(|i| i.is_match())?
+        .unclipped_5p(right, true)?;
     (start < end).then(|| end.abs_diff(start))
 }
 
@@ -172,7 +159,7 @@ mod tests {
         for length in (20..25).chain([u64::MAX]) {
             let mut record = pair();
             record.physical.fragment_length = Some(length);
-            counts.add(Bins::prepare(&record).unwrap()).unwrap();
+            counts.observe(&record).unwrap();
         }
         assert_eq!(counts.mapq[0], 6);
         let [rows] = counts.lengths.finish().unwrap();
@@ -191,19 +178,19 @@ mod tests {
         let (_dir, config, memory, tracker) = crate::report::qc::test_config();
         let mut counts = Counts::new(true, &config, &memory, &tracker).unwrap();
         let mut record = pair();
-        counts.add(Bins::prepare(&record).unwrap()).unwrap();
+        counts.observe(&record).unwrap();
         record.equal_best_distinct_identity = true;
-        counts.add(Bins::prepare(&record).unwrap()).unwrap();
+        counts.observe(&record).unwrap();
         record.equal_best_distinct_identity = false;
         record.mapq = 60;
         record.sources.push(record.sources[0].clone());
-        counts.add(Bins::prepare(&record).unwrap()).unwrap();
+        counts.observe(&record).unwrap();
         record.mapq = 61;
-        assert!(Bins::prepare(&record).is_err());
+        assert!(counts.observe(&record).is_err());
         record.mapq = 255;
-        assert!(Bins::prepare(&record).is_err());
+        assert!(counts.observe(&record).is_err());
         record.sources.clear();
-        counts.add(Bins::prepare(&record).unwrap()).unwrap();
+        counts.observe(&record).unwrap();
         assert_eq!(counts.mapq.len(), 61);
         assert_eq!(counts.mapq.iter().sum::<u64>(), 3);
         assert_eq!((counts.mapq[0], counts.mapq[60]), (2, 1));
@@ -217,7 +204,7 @@ mod tests {
         single.sources[0].intervals.pop();
         single.mapq = 19;
         let mut counts = Counts::new(false, &config, &memory, &tracker).unwrap();
-        counts.add(Bins::prepare(&single).unwrap()).unwrap();
+        counts.observe(&single).unwrap();
         assert_eq!(counts.mapq[19], 1);
         assert!(counts.spans.is_none());
     }
@@ -233,10 +220,7 @@ mod tests {
         }
         assert_eq!(outer_span(&record), Some(15));
         record.sources[0].intervals[1].reference_start = 1 << 40;
-        assert_eq!(
-            Bins::prepare(&record).unwrap().length.map(span_bin),
-            Some(100)
-        );
+        assert_eq!(outer_span(&record).map(span_bin), Some(100));
     }
 
     #[test]
@@ -244,13 +228,13 @@ mod tests {
         let (_dir, config, memory, tracker) = crate::report::qc::test_config();
         let mut counts = Counts::new(true, &config, &memory, &tracker).unwrap();
         let mut record = pair();
-        counts.add(Bins::prepare(&record).unwrap()).unwrap();
+        counts.observe(&record).unwrap();
         record.sources[0].intervals[1].reference_start += 1;
-        counts.add(Bins::prepare(&record).unwrap()).unwrap();
+        counts.observe(&record).unwrap();
         record.physical.fragment_length = Some(15);
-        counts.add(Bins::prepare(&record).unwrap()).unwrap();
+        counts.observe(&record).unwrap();
         record.sources.clear();
-        counts.add(Bins::prepare(&record).unwrap()).unwrap();
+        counts.observe(&record).unwrap();
         let [rows] = counts.lengths.finish().unwrap();
         assert_eq!(
             serde_json::to_value(Histogram::new(rows.clone(), 1).unwrap()).unwrap(),
@@ -268,12 +252,10 @@ mod tests {
         let (_dir, config, memory, tracker) = crate::report::qc::test_config();
         let mut counts = Counts::new(true, &config, &memory, &tracker).unwrap();
         for bp in (1..=15000).rev().chain([1, 15000]) {
+            let resolved = bp == 1 || bp > 10000;
             counts
-                .add(Bins {
-                    length: Some(bp),
-                    resolved: bp == 1 || bp > 10000,
-                    ..Default::default()
-                })
+                .lengths
+                .observe(0, bp, [u64::from(resolved), 1])
                 .unwrap();
         }
         let [rows] = counts.lengths.finish().unwrap();

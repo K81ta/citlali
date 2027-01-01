@@ -1,5 +1,5 @@
 //! BAM consumer for owned FragmentRecord streams.
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::fragment_record::{AnalysisMode, FragmentRecord, LibraryMetadata, RunSemanticCatalog};
 use crate::output::bgzf::workers_for_background_threads;
@@ -165,8 +165,7 @@ impl<'a> BamConsumer<'a> {
                 validation.advice(&repair)
             )));
         }
-        let index_kind = choose_index_kind(reference)
-            .map_err(|error| BamOutputError::Configuration(error.to_string()))?;
+        let index_kind = choose_index_kind(reference)?;
         let coordinate_sorter =
             ExternalSorter::new(BamRecordCodec, &config.external_sort, memory, spill_tracker)?
                 .in_background(config.output_threads > 1);
@@ -195,12 +194,11 @@ impl<'a> BamConsumer<'a> {
 
     /// Takes the records of each fragment, in the order of the input.
     pub(crate) fn push(&mut self, records: Vec<BamRecord>) -> Result<(), BamOutputError> {
+        // The workflow submits all rows of a single fragment together.
+        if let Some(first) = records.first() {
+            self.fragments = self.fragments.max(first.ordinal + 1);
+        }
         for record in records {
-            self.fragments =
-                self.fragments
-                    .max(record.ordinal.checked_add(1).ok_or_else(|| {
-                        BamOutputError::Projection("BAM fragment ordinal overflow".into())
-                    })?);
             self.coordinate_sorter.push(record)?;
         }
         Ok(())
@@ -228,7 +226,7 @@ impl<'a> BamConsumer<'a> {
     ) -> Result<BamOutputStats, BamOutputError> {
         let output_threads = output_threads.min(self.config.output_threads.max(1)).max(1);
         let bam_path = &self.config.bam_path;
-        let index_path = index_path_for(bam_path, self.index_kind);
+        let index_path = bam_path.with_added_extension(self.index_kind.extension());
         // The workflow owns the staging directory. Exclusive opens arbitrate
         // races and only its owner can discard an unpublished directory.
         for path in [bam_path, &index_path] {
@@ -311,11 +309,4 @@ fn validate_config(config: &BamOutputConfig) -> Result<(), BamOutputError> {
         ));
     }
     Ok(())
-}
-
-fn index_path_for(bam_path: &Path, kind: BamIndexKind) -> PathBuf {
-    let mut name = bam_path.file_name().unwrap_or_default().to_os_string();
-    name.push(".");
-    name.push(kind.extension());
-    bam_path.with_file_name(name)
 }
