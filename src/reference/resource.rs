@@ -38,8 +38,6 @@ pub(super) fn canonical_memory_bytes(contigs: &[ContigRecord]) -> Result<u64> {
     )
 }
 
-/// Components are built sequentially. Keep enough memory for the general
-/// builder as well, in case a shard exceeds the per-worker output credit.
 pub(super) fn plan_reference_resources(
     contigs: &[ContigRecord],
     selected: &[SearchSpace],
@@ -50,6 +48,17 @@ pub(super) fn plan_reference_resources(
         .budget_bytes;
     let available = std::thread::available_parallelism().map_or(1, usize::from);
     let threads = request.threads.unwrap_or(available).min(available);
+    plan_with_limits(contigs, selected, budget, threads)
+}
+
+/// Components are built sequentially. Keep enough memory for the general
+/// builder as well, in case a shard exceeds the per-worker output credit.
+fn plan_with_limits(
+    contigs: &[ContigRecord],
+    selected: &[SearchSpace],
+    budget: u64,
+    threads: usize,
+) -> Result<ReferenceBuildPlan> {
     let genome = canonical_memory_bytes(contigs)?;
     let bases = base_count(contigs);
     // All Format-5 components use the same geometry and are built sequentially.
@@ -101,13 +110,12 @@ mod tests {
     use super::*;
 
     fn plan(base_length: u64, memory_bytes: u64, threads: usize) -> Result<ReferenceBuildPlan> {
-        plan_reference_resources(
+        // Model the effective limits independently of the test host.
+        plan_with_limits(
             &contigs(base_length),
             &SearchSpace::ALL,
-            &PrepareResourceRequest {
-                memory_bytes: Some(memory_bytes),
-                threads: Some(threads),
-            },
+            memory_bytes,
+            threads,
         )
     }
 
@@ -132,7 +140,6 @@ mod tests {
         assert!(plan(bases, 10_000_000_000, 16).unwrap().sharded);
         assert!(!plan(bases, smallest_budget(bases), 16).unwrap().sharded);
         assert!(!plan(100, 512 * MIB, 4).unwrap().sharded);
-        assert!(!plan(1 + (1 << 32), 32 * 1024 * MIB, 4).unwrap().sharded);
         let single = with_reserve(
             canonical_memory_bytes(&contigs(bases)).unwrap()
                 + sharded_memory_bound(bases, 1).unwrap(),
@@ -140,6 +147,13 @@ mod tests {
         let limited = plan(bases, single, 16).unwrap();
         assert!(limited.sharded);
         assert_eq!(limited.threads, 1);
+    }
+
+    #[test]
+    fn wide_coordinates_require_the_general_builder_even_with_memory_to_spare() {
+        let bases = (1_u64 << 32) + 1;
+        assert!(!plan(bases, 32 * 1024 * MIB, 4).unwrap().sharded);
+        assert!(plan(bases, smallest_budget(bases) - 1, 4).is_err());
     }
 
     #[test]
