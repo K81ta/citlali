@@ -695,13 +695,11 @@ impl<'a> MolecularMethylationConsumer<'a> {
             .pat_root
             .as_ref()
             .map(|root| {
-                let mut config = external_sort.clone();
-                config.temp_root.set_file_name("pat-sort");
                 PatOutput::new(
                     reference,
                     root.join("methylation.pat.gz"),
                     coverage.compression_level,
-                    &config,
+                    external_sort,
                     &share,
                     spill_tracker,
                 )

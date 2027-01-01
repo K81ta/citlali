@@ -339,8 +339,9 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
             index: &opened.indexes,
         };
         let mut contig_counts = vec![0; opened.reference.contigs().len()];
+        // Length histograms live across settings until the report is written.
         let mut length_qc = crate::report::qc::GroupSizes::new(
-            &external_sort_config(dir.path().join("length-sort")),
+            &external_sort_config(scratch.to_owned()),
             &length_capacity,
             &spill,
         )?;
@@ -460,6 +461,7 @@ pub(crate) fn execute(request: Request) -> Result<(), String> {
         comparisons,
     };
     report::write(staged.path(), &report)?;
+    drop(report);
     status(format_args!(
         "{actual} {unit}; mapping/diagnostics {:.3}s; quantification/comparison {:.3}s",
         map_elapsed.as_secs_f64(),

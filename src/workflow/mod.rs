@@ -329,7 +329,7 @@ fn make_consumers<'a>(
     // Export has one caller, and its BAM writer may already use a second thread.
     let molecule = if meth.is_some() || policy == MoleculeGroupingPolicy::Coordinate {
         let mut grouping_sort = config.bam_sort.clone();
-        grouping_sort.temp_root = config.temp_root.join("molecule-sort");
+        grouping_sort.temp_root.clone_from(&config.temp_root);
         Some(
             MoleculeConsumer::new(policy, grouping_sort, &plan.unit, spill_tracker)?
                 .in_background(config.output_threads > 2),
@@ -628,6 +628,8 @@ fn run(
 /// Replay an archive into a new or empty output directory with caller-selected budgets.
 /// Like the CLI, this refuses a non-empty directory or non-directory path and publishes all
 /// completed files together. The summary is returned without writing reports.
+/// Keep scratch directories available until all copies of the summary have been
+/// dropped. Scratch paths under the output are redirected to its parent.
 pub fn export(
     artifact: &Path,
     reference: &CanonicalReference,
@@ -639,15 +641,15 @@ pub fn export(
     let output = &config.root;
     let mut staged = command::stage_output(output)?;
     let mut config = config.clone();
-    // A caller may put its scratch directories under the result directory.
-    // Keep those paths inside the stage rather than creating the target early.
+    // A returned summary can hold open QC files. Keep those outside the
+    // directory being renamed even when the caller requested scratch in it.
     for path in [
         &mut config.temp_root,
         &mut config.bam_sort.temp_root,
         &mut config.meth_sort.temp_root,
     ] {
-        if let Ok(relative) = path.strip_prefix(output) {
-            *path = staged.path().join(relative);
+        if path.starts_with(output) {
+            *path = staged.parent().to_owned();
         }
     }
     config.root = staged.path().to_owned();

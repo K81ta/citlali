@@ -458,13 +458,13 @@ fn execute_run_inner(
         threads,
         request.outputs,
         request.save_fragments,
-        |config, spill_tracker, completed_archive| {
+        |config, input_root, spill_tracker, completed_archive| {
             let mut input = super::prepared_run::mapping_input(inputs, runtime)?;
             let mut detector = plan.detector(request.mode);
             if let Some(detector) = &mut detector {
                 input
                     .reader
-                    .sample_prefix(DETECT_MAX_FRAGMENTS, &config.temp_root, |records| {
+                    .sample_prefix(DETECT_MAX_FRAGMENTS, input_root, |records| {
                         detector.observe(records)
                     })?;
             }
@@ -523,21 +523,35 @@ fn publish(
     save_fragments: bool,
     produce: impl FnOnce(
         &super::WorkflowOutputConfig,
+        &Path,
         &SpillDiskTracker,
         &mut Option<PathBuf>,
     ) -> Result<super::WorkflowSummary, String>,
 ) -> Result<super::WorkflowSummary, String> {
     let mut staged = stage_output(output)?;
+    // Each sorter creates and removes its own unique directory. Reduced QC
+    // files stay open in the returned summary, so their parent must outlive
+    // the private input workspace (Windows deletes them on last close).
+    let sort_root = temp_dir.unwrap_or(staged.parent());
     let scratch = tempfile::Builder::new()
-        .prefix(".citlali-sort-")
-        .tempdir_in(temp_dir.unwrap_or(staged.parent()))
+        .prefix(".citlali-input-")
+        .tempdir_in(sort_root)
         .map_err(|e| e.to_string())?;
-    let temp_root = scratch.path().to_owned();
+    // A pre-existing empty output directory must stay empty for publication.
+    let sort_root = if temp_dir.is_some()
+        && output.is_dir()
+        && sort_root.canonicalize().map_err(|e| e.to_string())?
+            == output.canonicalize().map_err(|e| e.to_string())?
+    {
+        staged.parent()
+    } else {
+        sort_root
+    };
     let config = super::WorkflowOutputConfig {
-        bam_sort: external_sort_config(temp_root.join("bam-sort")),
-        meth_sort: external_sort_config(temp_root.join("meth-sort")),
+        bam_sort: external_sort_config(sort_root.to_owned()),
+        meth_sort: external_sort_config(sort_root.to_owned()),
         root: staged.path().to_owned(),
-        temp_root,
+        temp_root: sort_root.to_owned(),
         compression_level: DEFAULT_COMPRESSION_LEVEL,
         output_threads,
         memory_bytes,
@@ -545,16 +559,19 @@ fn publish(
         save_fragments,
     };
     let mut completed_archive = None;
-    let result = produce(&config, &SpillDiskTracker::new(), &mut completed_archive).and_then(
-        |mut summary| {
-            summary.runtime.memory = Some(memory);
-            crate::report::write_reports(staged.path(), &summary)
-                .map_err(|error| error.to_string())?;
-            scratch.close().map_err(|e| e.to_string())?;
-            publish_stage(&mut staged, output)?;
-            Ok(summary)
-        },
-    );
+    let result = produce(
+        &config,
+        scratch.path(),
+        &SpillDiskTracker::new(),
+        &mut completed_archive,
+    )
+    .and_then(|mut summary| {
+        summary.runtime.memory = Some(memory);
+        crate::report::write_reports(staged.path(), &summary).map_err(|error| error.to_string())?;
+        scratch.close().map_err(|e| e.to_string())?;
+        publish_stage(&mut staged, output)?;
+        Ok(summary)
+    });
     result.map_err(|error| {
         if let Some(archive) = completed_archive {
             let message = recover_completed_archive(error, &archive, output, staged.parent());
@@ -650,7 +667,7 @@ pub fn execute_export(
         output_threads,
         outputs,
         false,
-        |config, spill_tracker, _| {
+        |config, _, spill_tracker, _| {
             super::export_staged(artifact, &reference, config, read_group, spill_tracker)
         },
     )
@@ -731,7 +748,7 @@ mod tests {
             mapping.threads,
             OutputRequest::default(),
             true,
-            |config, tracker, complete| {
+            |config, _, tracker, complete| {
                 crate::workflow::run(
                     &mapping.reference,
                     &catalog,

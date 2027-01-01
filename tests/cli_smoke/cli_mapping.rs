@@ -510,6 +510,80 @@ fn long_insert_is_proper_at_the_configured_inner_gap() {
 }
 
 #[test]
+fn file_backed_length_counts_survive_run_export_and_calibration() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let index = root.join("index");
+    let genome = winner_reference(root, None);
+    // A resolved insert beyond the in-memory histogram prefix. Its counts
+    // remain live after sorting, including across calibration settings.
+    let mut insert = genome[100..655].to_vec();
+    for base in &mut insert {
+        if *base == b'C' {
+            *base = b'T';
+        }
+    }
+    let paths = [root.join("r1.fq"), root.join("r2.fq")];
+    let reads = paths.each_ref().map(|p| p.as_path());
+    write_pair(reads, [&insert[..300], &reverse_complement(&insert[255..])]);
+    let scratch = root.join("shared");
+    fs::create_dir(&scratch).unwrap();
+    fs::write(scratch.join("keep"), b"other sample").unwrap();
+    let options = [
+        "-d",
+        "directional",
+        "--adapter",
+        "none",
+        "-T",
+        scratch.to_str().unwrap(),
+    ];
+    let out = root.join("run");
+    cli::assert_success(&run_read("meth", &index, reads, &out, &options));
+    let replay = root.join("replay");
+    fs::create_dir(&replay).unwrap();
+    // The same empty directory may have different spellings for -o and -T.
+    let alias = scratch.join("..").join("replay");
+    cli::assert_success(&export(
+        &index,
+        &out.join("mapping.citlali-fragments"),
+        &replay,
+        &["-T", alias.to_str().unwrap()],
+    ));
+    for (path, action) in [(&out, "run"), (&replay, "export")] {
+        let mapping = &read_report(path, action)["mapping_summary"];
+        assert_eq!(mapping["insert_sizes"]["555"], 1);
+        assert_eq!(mapping["fragment_lengths"]["median_bp"], 555);
+    }
+    assert_same_file("methylation.cov.gz", &out, &replay);
+    let cal = root.join("cal");
+    cli::assert_success(
+        &Command::new(binary())
+            .args(["calibrate", "meth"])
+            .args(options)
+            .args(["--pairs", "1", "--trim-range", "0:1:1", "-t", "1", "-r"])
+            .arg(&index)
+            .arg("-1")
+            .arg(reads[0])
+            .arg("-2")
+            .arg(reads[1])
+            .arg("-o")
+            .arg(&cal)
+            .output()
+            .unwrap(),
+    );
+    let table = fs::read_to_string(cal.join("calibrate-distributions.tsv")).unwrap();
+    assert!(
+        table
+            .lines()
+            .filter(|line| line.ends_with("\tmapped_fragment_length_bp\t\"555\"\t1"))
+            .count()
+            > 1
+    );
+    assert_eq!(fs::read(scratch.join("keep")).unwrap(), b"other sample");
+    assert_eq!(fs::read_dir(scratch).unwrap().count(), 1);
+}
+
+#[test]
 fn raising_mate_gap_does_not_merge_unrelated_contigs() {
     let root = tempfile::tempdir().unwrap();
     run_mate_gap_case(root.path(), 1200, true, &[("raised", Some("5000"), false)]);

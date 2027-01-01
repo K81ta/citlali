@@ -145,9 +145,12 @@ mod tests {
         }
         let reads = counts.into_reads().unwrap();
         assert!(tracker.high_water_bytes() > 0);
-        dir.close().unwrap();
         let data = serde_json::to_value(&reads).unwrap();
-        assert_eq!(data, serde_json::to_value(reads.clone()).unwrap());
+        let replay = reads.clone();
+        drop(reads);
+        assert_eq!(data, serde_json::to_value(replay).unwrap());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        dir.close().unwrap();
         assert_eq!(data["r1"]["raw_bases"].as_array().unwrap().len(), 30000);
         assert_eq!(data["r1"]["phred_sum"][513], 80);
         assert_eq!(data["r1"]["phred_sum"][514], 40);

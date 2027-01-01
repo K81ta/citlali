@@ -1,5 +1,6 @@
 //! Exact counters with a bounded dense prefix. Only the sorted, reduced tail
-//! survives the sorter. Anonymous files stay readable through summary clones.
+//! survives the sorter. Summary clones share temporary files until the last
+//! reader drops them. On Windows their parent must remain in place until then.
 use crate::runtime::external_sort::{
     ExternalSortConfig, ExternalSorter, SortEncoder, SortRecordCodec, SpillDiskTracker,
 };

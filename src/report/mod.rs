@@ -447,13 +447,16 @@ mod tests {
             Some("試料</script>\u{2028}&\u{2029}".into());
         let output = tempfile::tempdir().unwrap();
         write_reports(output.path(), &report).unwrap();
-        scratch.close().unwrap();
+        let replay = report.clone();
+        drop(report);
         let json: serde_json::Value =
             serde_json::from_slice(&std::fs::read(output.path().join("citlali.json")).unwrap())
                 .unwrap();
         let html = std::fs::read_to_string(output.path().join("citlali.html")).unwrap();
         assert_chart_data(&html, &json);
-        assert_eq!(serde_json::to_value(report.clone()).unwrap(), json);
+        assert_eq!(serde_json::to_value(replay).unwrap(), json);
+        assert_eq!(scratch.path().read_dir().unwrap().count(), 0);
+        scratch.close().unwrap();
         assert!(html.contains("500.5 bp"));
         let mapping = &json["mapping_summary"];
         assert_eq!(mapping["fragment_lengths"]["median_bp"], 100);

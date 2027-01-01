@@ -424,7 +424,7 @@ impl Workspace {
     fn create(root: &Path, tracker: &SpillDiskTracker) -> Result<Self, ExternalSortError> {
         fs::create_dir_all(root).map_err(|source| io_error("create temp root", root, source))?;
         let dir = Builder::new()
-            .prefix("citlali-sort-")
+            .prefix(".citlali-sort-")
             .tempdir_in(root)
             .map_err(|source| io_error("create temp workspace", root, source))?;
         let path = dir.path().to_path_buf();
