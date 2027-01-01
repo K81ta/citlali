@@ -8,7 +8,7 @@ Open `citlali.html` for an overview. Keep `citlali.json` for comparisons across 
 
 Inspect the placement counts and the MAPQ distribution together. A large peak below MAPQ 20 can indicate that many fragments have a reported location with limited support.
 
-The search can reach its work limit even on a well-supported placement. Check `mapping_summary.counts.search_limited` in the JSON report to see how often this happened. MAPQ alone cannot tell you whether a search reached a limit. Its values are heuristic and have no empirical error-rate calibration.
+The search can reach its work limit even on a well-supported placement. Check `mapping_summary.counts.search_limited` in the JSON report to see how often this happened. If the mapper discards weak candidates early, fewer fragments can reach a later limit even when the reported placements stay the same. MAPQ alone cannot tell you whether a search reached a limit. Its values are heuristic and have no empirical error-rate calibration.
 
 For analyses that use BAM coordinates directly, check how much your result changes when you vary the MAPQ cutoff. Short inserts, repeats and split alignments deserve particular attention. Even a high MAPQ can accompany a missed alternative. For methylation, use the [molecular counts](../reference/outputs.md) to retain the agreement checks on individual cytosines.
 

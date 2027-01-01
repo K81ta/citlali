@@ -320,6 +320,7 @@ pub(super) fn resolve(
     reference: &CanonicalReference,
     mode: AnalysisMode,
     arms: &[Diagonal<'_>],
+    minimum: i32,
     mut visit: impl FnMut(i32, &[Piece]),
 ) -> bool {
     let Some(first) = arms.first() else {
@@ -335,22 +336,26 @@ pub(super) fn resolve(
         for (d, p) in arms.iter().zip(&profiles) {
             if let Some((score, r)) = p.clip(n)
                 && r.len() < n
+                && score > minimum
             {
                 visit(score, &[piece(d, r.clone(), r)]);
             }
         }
     }
     let global = global_split(mode, reference.base_count());
-    if n >= 2 * MIN_ARM {
+    // A junction costs the same wherever it lies.
+    let split = 2 * n as i32 - global;
+    if n >= 2 * MIN_ARM && split > minimum {
         for (a, pa) in arms.iter().zip(&profiles) {
-            let Some(_) = pa.max_prefix else {
+            let Some(prefix) = pa.max_prefix else {
                 continue;
             };
             for (b, pb) in arms.iter().zip(&profiles) {
-                let Some(_) = pb.max_suffix else {
+                let Some(suffix) = pb.max_suffix else {
                     continue;
                 };
-                if (local && a.local == b.local)
+                if prefix + suffix - global <= minimum
+                    || (local && a.local == b.local)
                     || a.query.arm.original_conversion() != b.query.arm.original_conversion()
                     || (a.query.arm == b.query.arm
                         && a.projected_start == b.projected_start
@@ -393,7 +398,7 @@ pub(super) fn resolve(
     // A strong internal DNA segment can leave two independently seeded
     // flanks. A two-way breakpoint cannot represent that placement. Extend
     // each end of the internal clip, paying for both additional origins.
-    if !local && mode == AnalysisMode::Dna && n >= 3 * MIN_ARM {
+    if !local && mode == AnalysisMode::Dna && n >= 3 * MIN_ARM && split - global > minimum {
         // Budget triple junction evaluations before scoring, independently
         // of the number or score of the already measured two-piece paths.
         let mut triples = crate::mapper::policy::scaled(64, 4);
@@ -445,7 +450,7 @@ mod tests {
         arms: &[Diagonal<'_>],
     ) -> Vec<Resolution> {
         let mut hits = Vec::new();
-        let limited = super::resolve(reference, mode, arms, |score, pieces| {
+        let limited = super::resolve(reference, mode, arms, i32::MIN, |score, pieces| {
             hits.push(Resolution {
                 score,
                 pieces: pieces.to_vec(),

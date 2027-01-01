@@ -410,18 +410,26 @@ struct Choices {
     hits: Vec<Hypothesis>,
     product: Vec<pairs::Product>,
     limited: bool,
+    // Strict lower cutoff in the score units of this observation span.
+    floor: i32,
 }
 
 impl Choices {
     /// Record a path whose construction already makes its identity unique.
     /// Comparing it with every earlier path would cost their product.
     fn add(&mut self, score: i32, sources: Vec<AlignedSource>) {
+        if score <= self.floor {
+            return;
+        }
         let h = Hypothesis::new(score, sources);
         debug_assert!(!self.hits.iter().any(|p| emit::same_identity(p, &h)));
         self.hits.push(h);
     }
 
     fn offer(&mut self, score: i32, sources: Vec<AlignedSource>) {
+        if score <= self.floor {
+            return;
+        }
         let h = Hypothesis::new(score, sources);
         if let Some(same) = self.hits.iter_mut().find(|p| emit::same_identity(p, &h)) {
             same.absorb(h);

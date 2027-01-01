@@ -190,6 +190,7 @@ impl Corridor {
             profile,
             projected_start,
             contig(reference, projected_start.max(0) as u64)?.0,
+            0,
         )
     }
 
@@ -201,6 +202,7 @@ impl Corridor {
         profile: &Profile,
         projected_start: i64,
         id: usize,
+        minimum: i32,
     ) -> Option<Hit> {
         let n = query.bases().len() as i64;
         let end = projected_start.saturating_add(n + W as i64);
@@ -226,7 +228,7 @@ impl Corridor {
         );
         self.dp_calls += 1;
         let score = band.score();
-        if score <= 0 {
+        if score <= minimum.max(0) {
             return None;
         }
         band.finish(score, &mut self.scratch)

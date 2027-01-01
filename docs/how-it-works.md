@@ -36,6 +36,8 @@ For a non-directional library, each possible original conversion has its own sea
 
 The mapper scores the original observations along the proposed fragment path. Both measurements in an overlap inform the score. A shared sequence variant or gap is charged once. When prioritizing candidates for gapped alignment, the mapper considers both the whole fragment and how much sequence each candidate can explain from either end. In directional and PBAT libraries a close ungapped match can skip this step. This saves work but can miss a small insertion, deletion or an alternative alignment near the end of a read.
 
+The mapper uses the best fragment score measured so far to decide which alignment paths to reconstruct and combine. For a path covering just one end, it assumes the mate could match perfectly and the pair could recover the penalty for clipping at the inner edge. Where the reads overlap, it accounts for both observations. Discarding a weak path can remove the starting point for a local split alignment or change the order in which the mapper searches a limited number of nearby regions for the mate.
+
 ## Interpret placement confidence
 
 The search is heuristic. The mapper can skip positions in long lists and limit how many paths it aligns. MAPQ describes support for the selected placement relative to alternatives actually evaluated. An unvisited position supplies no competing score. A high MAPQ can still accompany a missed alternative, especially in repeated sequence. Changing the order of contigs in a reference can change which copies of a frequent key are sampled.

@@ -30,20 +30,30 @@ impl Trial {
     ) -> Diagonal<'a> {
         let query = &job.parts[a.part].arms[self.read];
         let c = &ctx.reference.contigs()[a.contig];
+        let bounds = c.base_offset..c.base_offset + c.base_length;
+        // An overhanging projection has no packed comparison.
+        let evidence = query
+            .verify(ctx.reference, a.start)
+            .filter(|_| bounds.contains(&(a.start as u64)))
+            .unwrap_or_else(|| query.partial(ctx.reference, a.start, bounds));
         Diagonal {
             query,
             projected_start: a.start,
-            evidence: query.partial(
-                ctx.reference,
-                a.start,
-                c.base_offset..c.base_offset + c.base_length,
-            ),
+            evidence,
             local: false,
         }
     }
 }
 
 impl Query {
+    /// The second observation of a column doubles its reward only when
+    /// the whole fragment is scored.
+    fn repeated(&self) -> i32 {
+        self.joint
+            .as_ref()
+            .map_or(0, |j| j.perfect() - self.perfect())
+    }
+
     fn project(
         &self,
         ctx: MapperRunContext<'_>,
@@ -150,6 +160,7 @@ impl Job<'_> {
                         && let Ok(x) = u64::try_from(next.start)
                     {
                         ctx.reference.prefetch(x);
+                        ctx.reference.prefetch(x + n as u64 / 2);
                         ctx.reference.prefetch(x + n as u64 - 1);
                     }
                     let start = a.start;
@@ -290,13 +301,31 @@ impl Job<'_> {
         self.consider_splits(ctx, gap, &mut partners, |i| {
             (anchors[trials[i].anchor], potential(i) as u32)
         });
+        // Do not raise top with a merge of overlapping ends: the flank
+        // heuristic below cannot bound a path that crosses an indel.
+        // For each open end allow a perfect mate and an inner clip refund.
+        // This floor only bounds comparisons between completed placements.
+        // Dropping a clip can remove a local split seed or change the order
+        // in which nearby searches use their limited slots.
+        let margin = crate::mapper::mapq::SATURATING_GAP;
+        let active = &mut found[..self.parts.len()];
+        for choices in active.iter_mut() {
+            choices.floor = top - margin;
+        }
+        if let [left, right] = spans {
+            let offset = active.len() - 2;
+            active[offset].floor -= right.perfect() + residual::CLIP_OPEN;
+            active[offset + 1].floor -= left.perfect() + residual::CLIP_OPEN;
+        }
+        for choices in active {
+            choices.hits.retain(|h| h.score > choices.floor);
+        }
         let full = spans.iter().map(Query::perfect).sum::<i32>().max(
             self.parts
                 .first()
                 .and_then(|q| q.joint.as_ref())
                 .map_or(0, fragment::Joint::perfect),
         );
-        let margin = crate::mapper::mapq::SATURATING_GAP;
         let target = full.saturating_sub(top) + margin;
         let split = residual::global_split(ctx.mode, ctx.reference.base_count());
         let profiles = [const { std::cell::OnceCell::new() }; 12];
@@ -439,9 +468,14 @@ impl Pipeline {
             }
             let query = &q.arms[t.read];
             let profile = profiles[4 * m + t.read].get_or_init(|| banded_sw::Profile::new(query));
-            let h = self
-                .corridor
-                .align_in(ctx.reference, query, profile, a.start, a.contig);
+            let h = self.corridor.align_in(
+                ctx.reference,
+                query,
+                profile,
+                a.start,
+                a.contig,
+                found[m].floor - q.repeated(),
+            );
             if let Some(hit) = &h {
                 let other = banded_sw::alternate_start(
                     ctx.reference,
@@ -487,7 +521,8 @@ impl Pipeline {
         // and only this pass joins sources. A lone clip can still repeat an
         // affine path. A window can also propose the same local arm twice.
         let local = diags.iter().any(|d| d.local);
-        let limited = residual::resolve(ctx.reference, ctx.mode, diags, |score, pieces| {
+        let minimum = result.floor - q.repeated();
+        let visit = |score, pieces: &[residual::Piece]| {
             if score < MIN_PLACEMENT_SCORE {
                 return;
             }
@@ -507,8 +542,8 @@ impl Pipeline {
             } else {
                 result.add(score, sources);
             }
-        });
-        result.limited |= limited;
+        };
+        result.limited |= residual::resolve(ctx.reference, ctx.mode, diags, minimum, visit);
     }
 
     /// An inner clip can be too short to own a syncmer. Vote with just

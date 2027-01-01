@@ -541,10 +541,23 @@ fn a_perfect_representative_cannot_discard_informative_raw_tails() {
             .unwrap();
         let mut events = Events::default();
 
-        let mut short = pipeline.solve(&mut job, ctx, 500, &mut events).unwrap();
-        short
+        let found = pipeline.solve(&mut job, ctx, 500, &mut events).unwrap();
+        assert_eq!(found.hits[0].score, 4 * 115);
+        assert!(found
             .hits
-            .retain(|h| h.overlap_length() == Some(repeat.len()));
+            .iter()
+            .filter(|h| h.overlap_length() == Some(repeat.len()))
+            .all(|h| h.score < found.hits[0].score));
+        // Measure the short projection in isolation. It may already have
+        // fallen outside the competition window of the complete pair.
+        let anchors = job
+            .anchors
+            .iter()
+            .copied()
+            .filter(|a| a.part == 0 && a.contig == 0)
+            .collect::<Vec<_>>();
+        assert!(!anchors.is_empty());
+        let [short, ..] = pipeline.align(&job, &anchors, ctx, 500, &mut Events::default());
         // A placement restricted to the short contig must still pay for
         // the two disagreements and both missing tails. Partial and split
         // placements on the long contig can now explain additional cycles,
@@ -555,7 +568,7 @@ fn a_perfect_representative_cannot_discard_informative_raw_tails() {
             .find(|h| h.sources.len() == 1 && h.sources[0].contig_id == 0)
             .unwrap();
         assert_eq!(restricted.score, 2 * 160 - 2 * 8 - 2 * residual::CLIP_OPEN);
-        assert!(short.hits[0].score < 4 * 115);
+        assert!(short.hits[0].score <= found.hits[0].score - crate::mapper::mapq::SATURATING_GAP);
         let record = pipeline.finish(job, ctx, 500, &mut events).unwrap();
         assert!(events.alternative_geometry);
         assert_eq!(
@@ -1624,4 +1637,71 @@ fn conversion_state_in_either_overhang_cannot_change_spacing_or_template() {
             }
         }
     }
+}
+
+#[test]
+fn an_overlapping_decoy_cannot_screen_out_a_shared_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("idx");
+    let fasta = dir.path().join("ref.fa");
+    let target = [&TEMPLATE[..34], b"AGGTCATA", &TEMPLATE[34..]].concat();
+    let mut decoy = TEMPLATE.to_vec();
+    for i in [20, 65, 106, 135] {
+        decoy[i] = crate::output::complement_base(decoy[i]);
+    }
+    std::fs::write(
+        &fasta,
+        [
+            b">target\n".as_slice(),
+            &target,
+            b"\n>decoy\n",
+            &decoy,
+            b"\n",
+        ]
+        .concat(),
+    )
+    .unwrap();
+    crate::reference::prepare_reference(&fasta, &root).unwrap();
+    let reference = CanonicalReference::open(&root).unwrap();
+    let index = SearchSpace::ALL.map(|s| SearchIndex::open(&root, s, &reference).unwrap());
+    let interpreter = FragmentInterpreter::new([MateAdapter::None; 2]);
+    let ctx = MapperRunContext {
+        reference: &reference,
+        index: &index,
+        mode: AnalysisMode::MethDirectional,
+        interpreter,
+    };
+    let batch = pair(TEMPLATE, 150, &[]);
+    let raw = batch.fragment(0).unwrap();
+    let mut job = Job::new(raw, interpreter.interpret_meth(raw));
+    let mut pipeline = Pipeline::default();
+    pipeline
+        .search(std::slice::from_mut(&mut job), ctx)
+        .unwrap();
+    // Fix the nominations. Only the diagonals before the deletion have
+    // seeds here, so the shift spoils both halves of each projection.
+    let offset = job.parts.len() - 2;
+    let anchor = |contig: usize, part: usize| seeds::Anchor {
+        start: (reference.contigs()[contig].base_offset + (part * (TEMPLATE.len() - 150)) as u64)
+            as i64,
+        part: offset + part,
+        contig,
+        support: 1,
+        arm: Arm {
+            orientation: GenomicOrientation::Forward,
+            chemistry: ChemistryComparison::C2T,
+        },
+        #[cfg(feature = "diagnostics")]
+        seed: None,
+    };
+    let anchors = [anchor(0, 0), anchor(1, 0), anchor(0, 1), anchor(1, 1)];
+    let (found, _) = pipeline.assemble(&job, &anchors, ctx, 500, &mut Events::default());
+    let winner = &found.hits[0];
+    assert_eq!(winner.sources[0].contig_id, 0);
+    assert!(winner.sources[0]
+        .intervals
+        .iter()
+        .any(|r| r.op == AlignedOp::Deletion && r.length == 8));
+    assert!(found.hits.iter().any(|h| h.sources[0].contig_id == 1
+        && h.score >= winner.score - crate::mapper::mapq::SATURATING_GAP));
 }
