@@ -1,7 +1,6 @@
 //! The shared offline report envelope. Only trusted, bundled source is executable.
 use super::escape_html;
 use crate::fragment_record::{AdapterKit, SelectionMode};
-use std::fmt::Write as _;
 
 pub(crate) fn count(value: u64) -> String {
     let digits = value.to_string();
@@ -42,74 +41,171 @@ pub(crate) fn adapter_label(kit: &str) -> String {
 }
 
 /// Rows of a label and a value, both HTML.
-pub(crate) fn table(html: &mut String, rows: &[(String, String)]) {
-    html.push_str("<div class=\"scroll\"><table><tbody>");
+pub(crate) fn table<L: std::fmt::Display, V: std::fmt::Display>(
+    html: &mut impl std::fmt::Write,
+    rows: impl IntoIterator<Item = (L, V)>,
+) -> std::fmt::Result {
+    html.write_str("<div class=\"scroll\"><table><tbody>")?;
     for (label, value) in rows {
         write!(
             html,
             "<tr><th scope=\"row\">{label}</th><td>{value}</td></tr>"
-        )
-        .unwrap();
+        )?;
     }
-    html.push_str("</tbody></table></div>");
+    html.write_str("</tbody></table></div>")
+}
+
+pub(crate) fn files<'a>(
+    html: &mut impl std::fmt::Write,
+    files: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+) -> std::fmt::Result {
+    struct Link<'a>(&'a str);
+    impl std::fmt::Display for Link<'_> {
+        fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let file = escape_html(self.0);
+            write!(out, r#"<a href="{file}"><code>{file}</code></a>"#)
+        }
+    }
+    table(
+        html,
+        files
+            .into_iter()
+            .filter_map(|(label, file)| Some((label, Link(file?)))),
+    )
 }
 
 /// Columns of numbers. The first column holds the row labels.
-pub(crate) fn number_table(html: &mut String, head: &[&str], rows: &[Vec<String>]) {
-    html.push_str("<div class=\"scroll\"><table class=\"num\"><thead><tr>");
+pub(crate) fn number_rows<L: std::fmt::Display, V: IntoIterator>(
+    html: &mut impl std::fmt::Write,
+    head: &[&str],
+    rows: impl IntoIterator<Item = (L, V)>,
+) -> std::fmt::Result
+where
+    V::Item: std::fmt::Display,
+{
+    html.write_str(r#"<div class="scroll"><table class="num"><thead><tr>"#)?;
     for name in head {
-        write!(html, "<th scope=\"col\">{name}</th>").unwrap();
+        write!(html, r#"<th scope="col">{name}</th>"#)?;
     }
-    html.push_str("</tr></thead><tbody>");
-    for row in rows {
-        write!(html, "<tr><th scope=\"row\">{}</th>", row[0]).unwrap();
-        for value in &row[1..] {
-            write!(html, "<td>{value}</td>").unwrap();
+    html.write_str("</tr></thead><tbody>")?;
+    for (label, values) in rows {
+        write!(html, r#"<tr><th scope="row">{label}</th>"#)?;
+        for value in values {
+            write!(html, "<td>{value}</td>")?;
         }
-        html.push_str("</tr>");
+        html.write_str("</tr>")?;
     }
-    html.push_str("</tbody></table></div>");
+    html.write_str("</tbody></table></div>")
 }
 
-fn script_data(value: &impl serde::Serialize) -> String {
-    let json = serde_json::to_string(value).expect("report fields are JSON serializable");
-    let mut out = String::with_capacity(json.len());
-    for c in json.chars() {
-        match c {
-            '<' => out.push_str("\\u003c"),
-            '>' => out.push_str("\\u003e"),
-            '&' => out.push_str("\\u0026"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            other => out.push(other),
-        }
+// Hold only a possible leading E2 or E2 80 between writes. All other UTF-8
+// bytes are copied verbatim, including multibyte scalars split by serde.
+struct ScriptData<'a, W> {
+    out: &'a mut W,
+    pending: usize,
+}
+impl<W: std::io::Write> ScriptData<'_, W> {
+    fn drain_prefix(&mut self) -> std::io::Result<()> {
+        self.out.write_all(&[0xe2, 0x80][..self.pending])?;
+        self.pending = 0;
+        Ok(())
     }
-    out
+}
+impl<W: std::io::Write> std::io::Write for ScriptData<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let mut start = 0;
+        for (i, &b) in bytes.iter().enumerate() {
+            if self.pending != 0 {
+                match (self.pending, b) {
+                    (1, 0x80) => {
+                        self.pending = 2;
+                        start = i + 1;
+                        continue;
+                    }
+                    (2, 0xa8 | 0xa9) => {
+                        self.out
+                            .write_all(if b == 0xa8 { br"\u2028" } else { br"\u2029" })?;
+                        self.pending = 0;
+                        start = i + 1;
+                        continue;
+                    }
+                    _ => self.drain_prefix()?,
+                }
+            }
+            let replacement: &[u8] = match b {
+                b'<' => br"\u003c",
+                b'>' => br"\u003e",
+                b'&' => br"\u0026",
+                0xe2 => {
+                    self.pending = 1;
+                    b""
+                }
+                _ => continue,
+            };
+            self.out.write_all(&bytes[start..i])?;
+            self.out.write_all(replacement)?;
+            start = i + 1;
+        }
+        self.out.write_all(&bytes[start..])?;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
 }
 
-pub(crate) fn render(title: &str, body: &str, data: &impl serde::Serialize, page: &str) -> String {
-    format!(
-        include_str!("web/shell.html"),
-        title = escape_html(title),
-        css = include_str!("web/style.css"),
-        body = body,
-        data = script_data(data),
-        licenses = concat!(
-            include_str!("assets/ECHARTS-NOTICE"),
-            "\n",
-            include_str!("assets/ECHARTS-LICENSE"),
-            "\n",
-            include_str!("assets/D3-LICENSE"),
-            "\n",
-            include_str!("assets/ZRENDER-LICENSE"),
-            "\n",
-            include_str!("assets/TSLIB-LICENSE"),
-        ),
-        engine = include_str!("assets/echarts.min.js"),
-        common = include_str!("web/common.js"),
-        charts = include_str!("web/charts.js"),
-        page = page,
-    )
+fn script_data(
+    out: &mut impl std::io::Write,
+    value: &impl serde::Serialize,
+) -> std::io::Result<()> {
+    let mut escaped = ScriptData { out, pending: 0 };
+    serde_json::to_writer(&mut escaped, value)?;
+    escaped.drain_prefix()
+}
+
+pub(crate) fn write(
+    out: &mut impl std::io::Write,
+    title: &str,
+    body: impl std::fmt::Display,
+    data: &impl serde::Serialize,
+    page: &str,
+) -> std::io::Result<()> {
+    let mut template = include_str!("web/shell.html");
+    let licenses = concat!(
+        include_str!("assets/ECHARTS-NOTICE"),
+        "\n",
+        include_str!("assets/ECHARTS-LICENSE"),
+        "\n",
+        include_str!("assets/D3-LICENSE"),
+        "\n",
+        include_str!("assets/ZRENDER-LICENSE"),
+        "\n",
+        include_str!("assets/TSLIB-LICENSE"),
+    );
+    for (key, value) in [
+        ("{title}", ""),
+        ("{css}", include_str!("web/style.css")),
+        ("{body}", ""),
+        ("{data}", ""),
+        ("{licenses}", licenses),
+        ("{engine}", include_str!("assets/echarts.min.js")),
+        ("{common}", include_str!("web/common.js")),
+        ("{charts}", include_str!("web/charts.js")),
+        ("{page}", page),
+    ] {
+        let (before, rest) = template
+            .split_once(key)
+            .expect("ordered bundled report fields");
+        out.write_all(before.as_bytes())?;
+        match key {
+            "{title}" => write!(out, "{}", escape_html(title))?,
+            "{body}" => write!(out, "{body}")?,
+            "{data}" => script_data(out, data)?,
+            _ => out.write_all(value.as_bytes())?,
+        }
+        template = rest;
+    }
+    out.write_all(template.as_bytes())
 }
 
 #[cfg(test)]
@@ -169,8 +265,33 @@ mod tests {
     #[test]
     fn script_data_round_trips_markup_and_line_separators() {
         let input = "</script><script>alert(1)</script>&\u{2028}\u{2029}";
-        let escaped = super::script_data(&input);
+        let mut bytes = Vec::new();
+        super::script_data(&mut bytes, &input).unwrap();
+        let escaped = String::from_utf8(bytes).unwrap();
         assert!(!escaped.contains(['<', '>', '&', '\u{2028}', '\u{2029}']));
         assert_eq!(serde_json::from_str::<String>(&escaped).unwrap(), input);
+    }
+
+    #[test]
+    fn split_utf8_and_write_failures_are_handled() {
+        use std::io::Write;
+        let input = "日</script>→&\u{2028}…\u{2029}🍀";
+        for size in 1..=input.len() {
+            let mut bytes = Vec::new();
+            let mut escaped = super::ScriptData {
+                out: &mut bytes,
+                pending: 0,
+            };
+            for chunk in input.as_bytes().chunks(size) {
+                escaped.write_all(chunk).unwrap();
+            }
+            escaped.drain_prefix().unwrap();
+            assert_eq!(
+                String::from_utf8(bytes).unwrap(),
+                r"日\u003c/script\u003e→\u0026\u2028…\u2029🍀"
+            );
+        }
+        let mut short = &mut [0; 3][..];
+        assert!(super::script_data(&mut short, &input).is_err());
     }
 }

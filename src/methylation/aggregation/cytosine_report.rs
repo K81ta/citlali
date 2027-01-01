@@ -9,7 +9,7 @@ use crate::fragment_record::GenomicOrientation;
 use crate::methylation::CytosineContext;
 use crate::output::complement_base;
 use crate::reference::{CanonicalReference, ContigRecord};
-use crate::runtime::memory::MemoryBudget;
+use crate::runtime::memory::Capacity;
 
 const WINDOW: u64 = 1 << 16;
 /// Bases needed on either side of a cytosine to read its trinucleotide.
@@ -112,17 +112,10 @@ impl<'a> CxReportWriter<'a> {
         reference: &'a CanonicalReference,
         compression_level: u32,
         thread_budget: usize,
-        memory: &MemoryBudget,
-        headroom_bytes: usize,
+        memory: &Capacity,
     ) -> Result<Self, SiteAggregationError> {
         Ok(Self {
-            output: TableWriter::create(
-                path,
-                compression_level,
-                thread_budget,
-                memory,
-                headroom_bytes,
-            )?,
+            output: TableWriter::create(path, compression_level, thread_budget, memory)?,
             contigs: ContigCursor::new(reference),
             bases: Trinucleotides::new(reference),
         })
@@ -140,9 +133,6 @@ impl<'a> CxReportWriter<'a> {
             CytosineContext::Chh => "CHH",
             CytosineContext::Unresolved => return Ok(()),
         };
-        if methylated + unmethylated == 0 {
-            return Ok(());
-        }
         let contig = self.contigs.get(key.contig_id)?;
         let Some(cytosine) = self.bases.at(contig, key.reference_coordinate)? else {
             return Ok(());
@@ -187,17 +177,10 @@ impl<'a> CpgReportWriter<'a> {
         reference: &'a CanonicalReference,
         compression_level: u32,
         thread_budget: usize,
-        memory: &MemoryBudget,
-        headroom_bytes: usize,
+        memory: &Capacity,
     ) -> Result<Self, SiteAggregationError> {
         Ok(Self {
-            output: TableWriter::create(
-                path,
-                compression_level,
-                thread_budget,
-                memory,
-                headroom_bytes,
-            )?,
+            output: TableWriter::create(path, compression_level, thread_budget, memory)?,
             reference,
             contig: 0,
             position: 0,
@@ -358,11 +341,11 @@ mod tests {
         let root = temp.path().join("ref");
         crate::reference::test_support::prepare_reference_base(&fasta, &root).unwrap();
         let reference = CanonicalReference::open(&root).unwrap();
-        let memory = MemoryBudget::new(4 * 1024 * 1024).unwrap();
+        let memory = Capacity::new(4 * 1024 * 1024).unwrap();
         let cpg_path = temp.path().join("cpg.gz");
         let cx_path = temp.path().join("cx.gz");
-        let mut cpg = CpgReportWriter::create(&cpg_path, &reference, 1, 1, &memory, 0).unwrap();
-        let mut cx = CxReportWriter::create(&cx_path, &reference, 1, 1, &memory, 0).unwrap();
+        let mut cpg = CpgReportWriter::create(&cpg_path, &reference, 1, 1, &memory).unwrap();
+        let mut cx = CxReportWriter::create(&cx_path, &reference, 1, 1, &memory).unwrap();
         let mut expected = String::new();
         use GenomicOrientation::{Forward, Reverse};
         for (id, (seq, reverse)) in cases.into_iter().enumerate() {
@@ -411,7 +394,7 @@ mod tests {
         let root = temp.path().join("ref");
         crate::reference::test_support::prepare_reference_base(&fasta, &root).unwrap();
         let reference = CanonicalReference::open(&root).unwrap();
-        let memory = MemoryBudget::new(1024 * 1024).unwrap();
+        let memory = Capacity::new(1024 * 1024).unwrap();
 
         let site = |contig_id, reference_coordinate, genomic_orientation| MethylationSiteKey {
             contig_id,
@@ -442,7 +425,7 @@ mod tests {
         );
 
         let path = temp.path().join("report.gz");
-        let create = |path: &Path| CpgReportWriter::create(path, &reference, 1, 1, &memory, 0);
+        let create = |path: &Path| CpgReportWriter::create(path, &reference, 1, 1, &memory);
         let mut writer = create(&path).unwrap();
         for (key, [methylated, unmethylated]) in called {
             writer.write_site(key, methylated, unmethylated).unwrap();

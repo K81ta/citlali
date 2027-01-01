@@ -18,8 +18,8 @@ use crate::methylation::context::{reference_context, reference_strand_base, Conv
 use crate::methylation::CytosineContext;
 use crate::reference::CanonicalReference;
 
-const ENDS: [&str; 4] = ["5p", "ordinary-3p", "read-through-3p", "raw-3p"];
-const MATES: [&str; 2] = ["R1", "R2"];
+const ENDS: [&str; 3] = ["5p", "ordinary-3p", "read-through-3p"];
+pub(super) const MATES: [&str; 2] = ["R1", "R2"];
 
 #[derive(Debug, Default, serde::Serialize)]
 pub(super) struct DiagnosticCycle {
@@ -32,9 +32,6 @@ pub(super) struct DiagnosticCycle {
     pub compared: u64,
     pub clipped: u64,
     pub clip_eligible: u64,
-    pub bases: [u64; 5],
-    pub phred_sum: u64,
-    pub raw_bases: u64,
 }
 
 #[derive(Debug, Default, serde::Serialize)]
@@ -44,35 +41,40 @@ pub(super) struct DiagnosticCounts {
     pub mapped: u64,
     pub unmapped: u64,
     pub no_template_reads: u64,
-    pub cycles: Vec<DiagnosticCycle>,
+    #[serde(serialize_with = "cycle_rows")]
+    pub cycles: [[Vec<DiagnosticCycle>; 3]; 2],
     pub lengths: FragmentLengths,
-    pub boundary_support: BTreeMap<String, u64>,
+    #[serde(skip)]
+    pub boundary_support: BTreeMap<(&'static str, &'static str, &'static str), u64>,
     /// A split pair counts once on each contig it hits.
-    pub contigs: BTreeMap<String, u64>,
+    #[serde(skip)]
+    pub contigs: Vec<(String, u64)>,
+}
+
+fn cycle_rows<S: serde::Serializer>(
+    rows: &[[Vec<DiagnosticCycle>; 3]; 2],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(rows.iter().flatten().flatten())
+}
+
+impl DiagnosticCounts {
+    pub(super) fn set_contigs(&mut self, reference: &CanonicalReference, counts: Vec<u64>) {
+        self.contigs = Vec::with_capacity(counts.iter().filter(|&&n| n != 0).count());
+        for (contig, n) in reference.contigs().iter().zip(counts) {
+            if n != 0 {
+                self.contigs.push((contig.name.clone(), n));
+            }
+        }
+        self.contigs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    }
 }
 
 #[derive(Debug, Default, serde::Serialize)]
 pub(super) struct FragmentLengths {
-    pub known: BTreeMap<u64, u64>,
+    pub known: crate::report::Histogram,
     pub separated: u64,
     pub unresolved: u64,
-}
-
-impl FragmentLengths {
-    pub(super) fn rows(&self) -> impl Iterator<Item = (String, u64)> + '_ {
-        self.known
-            .iter()
-            .map(|(length, &count)| (length.to_string(), count))
-            .chain(
-                [
-                    ("separated", self.separated),
-                    ("unresolved", self.unresolved),
-                ]
-                .into_iter()
-                .filter(|(_, count)| *count != 0)
-                .map(|(label, count)| (label.to_owned(), count)),
-            )
-    }
 }
 
 #[derive(Debug, Default, Clone, Copy, serde::Serialize)]
@@ -90,6 +92,7 @@ pub(super) struct PlacementDelta {
 pub(super) struct PlacementProfile {
     pub counts: DiagnosticCounts,
     snapshots: Option<TempPath>,
+    max_snapshot: usize,
 }
 
 // A run of consecutive confident raw-to-reference correspondences. This compact
@@ -209,10 +212,18 @@ impl PlacementProfile {
         fn open(path: &Path) -> Result<BufReader<File>, String> {
             Ok(BufReader::new(File::open(path).map_err(io)?))
         }
-        fn next(reader: &mut BufReader<File>, bytes: &mut Vec<u8>) -> Result<PairSnapshot, String> {
+        fn next(
+            reader: &mut BufReader<File>,
+            bytes: &mut Vec<u8>,
+            maximum: usize,
+        ) -> Result<PairSnapshot, String> {
             let mut size = [0; 8];
             reader.read_exact(&mut size).map_err(io)?;
-            bytes.resize(u64::from_le_bytes(size) as usize, 0);
+            let n = usize::try_from(u64::from_le_bytes(size)).map_err(|e| e.to_string())?;
+            if n > maximum {
+                return Err("invalid calibration snapshot length".into());
+            }
+            bytes.resize(n, 0);
             reader.read_exact(bytes).map_err(io)?;
             postcard::from_bytes(bytes).map_err(|e| e.to_string())
         }
@@ -223,7 +234,10 @@ impl PlacementProfile {
         let mut delta = PlacementDelta::default();
         let mut bytes = Vec::new();
         for _ in 0..self.counts.pairs {
-            delta.compare_pair(&next(&mut a, &mut bytes)?, &next(&mut b, &mut bytes)?);
+            delta.compare_pair(
+                &next(&mut a, &mut bytes, self.max_snapshot)?,
+                &next(&mut b, &mut bytes, newer.max_snapshot)?,
+            );
         }
         Ok(delta)
     }
@@ -233,8 +247,8 @@ pub(super) struct PlacementDiagnostics {
     trim5: [u64; 2],
     trim3: ([u64; 2], End3p),
     counts: DiagnosticCounts,
-    bins: [[Vec<DiagnosticCycle>; 4]; 2],
     journal: Option<BufWriter<NamedTempFile>>,
+    max_snapshot: usize,
 }
 
 fn io(e: std::io::Error) -> String {
@@ -242,7 +256,7 @@ fn io(e: std::io::Error) -> String {
 }
 
 fn bin(
-    bins: &mut [Vec<DiagnosticCycle>; 4],
+    bins: &mut [Vec<DiagnosticCycle>; 3],
     role: ReadRole,
     end: usize,
     bp: usize,
@@ -260,46 +274,52 @@ fn bin(
     &mut v[bp - 1]
 }
 
-/// The raw bases of each mate in the aligned intervals. Insertions belong to
-/// them. Bases outside every interval are soft-clipped.
-fn assigned_intervals(record: &FragmentRecord) -> [Vec<Range<u64>>; 2] {
-    ReadRole::ALL.map(|role| {
-        let ranges = record.sources.iter().flat_map(|s| s.read_ranges(role));
-        ranges.map(|(_, raw)| raw).collect()
-    })
-}
-
-/// The runs of certain bases of a mate, in read order.
-fn certain_runs(
+/// Insertions and uncertain matches count for clipping. Only certain matches
+/// contribute to anchors and calls, in the same raw read order.
+fn aligned_runs(
     record: &FragmentRecord,
     role: ReadRole,
-) -> Vec<(&AlignedSource, AlignedInterval, Range<u64>)> {
-    let mut runs: Vec<_> = (record.sources.iter())
+) -> Vec<(&AlignedSource, &AlignedInterval, Range<u64>)> {
+    let mut runs: Vec<_> = record
+        .sources
+        .iter()
         .flat_map(|source| {
-            (source.read_ranges(role))
-                .filter(|(interval, _)| interval.is_certain())
-                .map(move |(interval, raw)| (source, *interval, raw))
+            source
+                .read_ranges(role)
+                .map(move |(interval, raw)| (source, interval, raw))
         })
         .collect();
     runs.sort_unstable_by_key(|(_, _, raw)| raw.start);
     runs
 }
 
-#[derive(Default)]
-pub(super) struct InputCycles([[Vec<DiagnosticCycle>; 4]; 2]);
+#[derive(Clone, Default, Serialize)]
+pub(super) struct RawCycle {
+    pub bases: [u64; 5],
+    pub phred_sum: u64,
+    pub raw_bases: u64,
+}
+
+#[derive(Default, Serialize)]
+pub(super) struct InputCycles(pub [[Vec<RawCycle>; 2]; 2]);
 
 impl InputCycles {
+    pub(super) const BYTES_PER_BASE: usize = 2 * size_of::<RawCycle>();
+
+    pub(super) fn with_lengths(lengths: [usize; 2]) -> Self {
+        Self(lengths.map(|n| std::array::from_fn(|_| vec![RawCycle::default(); n])))
+    }
+
     pub(super) fn observe(&mut self, record: &FragmentRecord) {
         for (role, read) in [
             (ReadRole::R1, Some(&record.r1)),
             (ReadRole::R2, record.r2.as_ref()),
         ] {
             let Some(read) = read else { continue };
-            let bins = &mut self.0[role.index()];
+            let [five, three] = &mut self.0[role.index()];
             for (raw, (&base, &quality)) in read.sequence.iter().zip(&read.quality).enumerate() {
                 let nucleotide = super::super::read_qc::nucleotide(base);
-                for (end, bp) in [(0, raw + 1), (3, read.sequence.len() - raw)] {
-                    let point = bin(bins, role, end, bp);
+                for point in [&mut five[raw], &mut three[read.sequence.len() - raw - 1]] {
                     point.bases[nucleotide] += 1;
                     point.phred_sum += u64::from(quality - 33);
                     point.raw_bases += 1;
@@ -314,12 +334,24 @@ impl PlacementDiagnostics {
         scratch: &Path,
         ends: FragmentEndIntervals,
         needs_comparison: bool,
+        lengths: [usize; 2],
     ) -> Result<Self, String> {
         Ok(Self {
             trim5: ends.trim.0.map(u64::from),
             trim3: (ends.trim_3p.0.map(u64::from), ends.end_3p),
-            counts: DiagnosticCounts::default(),
-            bins: Default::default(),
+            counts: DiagnosticCounts {
+                cycles: ReadRole::ALL.map(|role| {
+                    let n = lengths[role.index()];
+                    let mut bins = std::array::from_fn(|_| Vec::with_capacity(n));
+                    // Preserve the full 5′ axis even for trimmed or unmapped tails.
+                    if n != 0 {
+                        bin(&mut bins, role, 0, n);
+                    }
+                    bins
+                }),
+                ..Default::default()
+            },
+            max_snapshot: 0,
             journal: needs_comparison
                 .then(|| NamedTempFile::new_in(scratch).map(BufWriter::new))
                 .transpose()
@@ -331,6 +363,8 @@ impl PlacementDiagnostics {
         &mut self,
         record: &FragmentRecord,
         reference: &CanonicalReference,
+        lengths_qc: &mut crate::report::qc::GroupSizes<'_>,
+        contig_counts: &mut [u64],
     ) -> Result<(), String> {
         let mapped = record.state() == MappingState::Mapped;
         if let Some(vote) = super::super::strands::BisulfiteStrand::vote(record) {
@@ -380,22 +414,29 @@ impl PlacementDiagnostics {
             // Mates are only apart if both hold bases of the fragment.
             let both_mates = template_end.iter().all(|&end| end > 0);
             match record.physical.fragment_length {
-                Some(bp) => *lengths.known.entry(bp).or_default() += 1,
+                Some(bp) => lengths_qc.add(bp)?,
                 None if both_mates => lengths.separated += 1,
                 None => lengths.unresolved += 1,
             }
-            let contigs: BTreeSet<_> = record.sources.iter().map(|s| s.contig_id).collect();
-            for id in contigs {
-                let contig = reference
-                    .contig_by_internal_id(id)
-                    .map_err(|e| e.to_string())?;
-                *self.counts.contigs.entry(contig.name.clone()).or_default() += 1;
+            let mut increment = |id: u64| -> Result<(), String> {
+                let id = usize::try_from(id).map_err(|e| e.to_string())?;
+                *contig_counts
+                    .get_mut(id)
+                    .ok_or("invalid calibration contig")? += 1;
+                Ok(())
+            };
+            if let [source] = record.sources.as_slice() {
+                increment(source.contig_id)?;
+            } else {
+                let contigs: BTreeSet<_> = record.sources.iter().map(|s| s.contig_id).collect();
+                for id in contigs {
+                    increment(id)?;
+                }
             }
         }
 
         // Count a soft-clipped raw position only once even when a mate is
         // represented by several supplementary BAM pieces.
-        let aligned = assigned_intervals(record);
         let mask = record.end_mask(self.trim5, &[self.trim3]);
         for (role, read) in [
             (ReadRole::R1, Some(&record.r1)),
@@ -413,14 +454,17 @@ impl PlacementDiagnostics {
             *self
                 .counts
                 .boundary_support
-                .entry(format!("{}:{label}:{support}", MATES[i]))
+                .entry((MATES[i], label, support))
                 .or_default() += 1;
-            let bins = &mut self.bins[i];
-            if !aligned[i].is_empty() {
+            let runs = aligned_runs(record, role);
+            let bins = &mut self.counts.cycles[i];
+            if !runs.is_empty() {
+                let mut ranges = runs.iter().map(|(_, _, range)| range).peekable();
                 let retained = mask.range(role);
                 for raw in retained.start as usize..(retained.end as usize).min(read.sequence.len())
                 {
-                    let clipped = !aligned[i].iter().any(|r| r.contains(&(raw as u64)));
+                    while ranges.next_if(|r| r.end <= raw as u64).is_some() {}
+                    let clipped = ranges.peek().is_none_or(|r| r.start > raw as u64);
                     for (end_id, bp) in [(0, raw + 1)]
                         .into_iter()
                         .chain(three_prime[i].map(|k| (k, end - raw)))
@@ -431,10 +475,11 @@ impl PlacementDiagnostics {
                     }
                 }
             }
-        }
 
-        for role in ReadRole::ALL {
-            for (source, interval, run) in certain_runs(record, role) {
+            for (source, interval, run) in runs {
+                if !interval.is_certain() {
+                    continue;
+                }
                 let orientation = source.orientation;
                 let conv = match source.chemistry {
                     ChemistryComparison::C2T => Some(Conversion::C2T),
@@ -490,13 +535,12 @@ impl PlacementDiagnostics {
                         } else {
                             None
                         };
-                    let i = role.index();
                     let offset = raw.raw_offset;
                     for (end_id, bp) in [(0, offset + 1)]
                         .into_iter()
                         .chain(three_prime[i].map(|k| (k, template_end[i] as usize - offset)))
                     {
-                        let point = bin(&mut self.bins[i], role, end_id, bp);
+                        let point = bin(bins, role, end_id, bp);
                         point.compared += 1;
                         point.mismatches += u64::from(mismatch);
                         if let Some(context) = context {
@@ -509,6 +553,7 @@ impl PlacementDiagnostics {
 
         if let Some((writer, snapshot)) = journal {
             let bytes = postcard::to_allocvec(&snapshot).map_err(|e| e.to_string())?;
+            self.max_snapshot = self.max_snapshot.max(bytes.len());
             writer
                 .write_all(&(bytes.len() as u64).to_le_bytes())
                 .map_err(io)?;
@@ -517,27 +562,16 @@ impl PlacementDiagnostics {
         Ok(())
     }
 
-    pub(super) fn finish(mut self, input: &InputCycles) -> Result<PlacementProfile, String> {
-        for role in ReadRole::ALL {
-            let i = role.index();
-            for end in [0, 3] {
-                for (position, raw) in input.0[i][end].iter().enumerate() {
-                    let point = bin(&mut self.bins[i], role, end, position + 1);
-                    point.raw_bases = raw.raw_bases;
-                    point.bases = raw.bases;
-                    point.phred_sum = raw.phred_sum;
-                }
-            }
-        }
+    pub(super) fn finish(self) -> Result<PlacementProfile, String> {
         let snapshots = self
             .journal
             .map(|writer| writer.into_inner().map(NamedTempFile::into_temp_path))
             .transpose()
             .map_err(|e| io(e.into_error()))?;
-        self.counts.cycles = self.bins.into_iter().flatten().flatten().collect();
         Ok(PlacementProfile {
             counts: self.counts,
             snapshots,
+            max_snapshot: self.max_snapshot,
         })
     }
 }
@@ -614,8 +648,13 @@ mod tests {
         std::fs::write(&fasta, ">c\nACGT\n").unwrap();
         crate::reference::prepare_reference(&fasta, &artifact).unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
-        let mut diagnostics = PlacementDiagnostics::new(temp.path(), ends, false).unwrap();
-        diagnostics.observe(record, &reference).unwrap();
+        let mut diagnostics = PlacementDiagnostics::new(temp.path(), ends, false, [0; 2]).unwrap();
+        let (_tmp, config, capacity, tracker) = crate::report::qc::test_config();
+        let mut lengths = crate::report::qc::GroupSizes::new(&config, &capacity, &tracker).unwrap();
+        diagnostics
+            .observe(record, &reference, &mut lengths, &mut [0])
+            .unwrap();
+        diagnostics.counts.lengths.known = lengths.finish().unwrap();
         diagnostics
     }
 
@@ -624,7 +663,7 @@ mod tests {
         sources: &[&[Raw<'_>]],
         ends: FragmentEndIntervals,
     ) -> [(Vec<usize>, Vec<usize>); 2] {
-        observe(&pair(sources), ends).bins.map(|ends| {
+        observe(&pair(sources), ends).counts.cycles.map(|ends| {
             let offsets = |field: fn(&DiagnosticCycle) -> u64| {
                 ends[0]
                     .iter()
@@ -650,7 +689,7 @@ mod tests {
         source.chemistry = ChemistryComparison::C2T;
         source.acceptance = Some(BaseAcceptance::Shared(vec![1..2, 3..4]));
         let diagnostics = observe(&record, Default::default());
-        let cycles = &diagnostics.bins[0][0];
+        let cycles = &diagnostics.counts.cycles[0][0];
         assert_eq!(cycles[0].compared, 0);
         assert_eq!(cycles[1].methylation[0], [1, 0]);
         assert_eq!(cycles[2].compared, 0);
@@ -663,7 +702,7 @@ mod tests {
         ] {
             record.sources[0].acceptance = acceptance;
             let diagnostics = observe(&record, Default::default());
-            assert!(diagnostics.bins[0][0]
+            assert!(diagnostics.counts.cycles[0][0]
                 .iter()
                 .all(|cycle| cycle.compared == 0));
         }
@@ -674,7 +713,7 @@ mod tests {
         let mut record = pair(&[&[&[(ReadRole::R1, 0..12)]]]);
         let count = |record: &FragmentRecord| {
             let lengths = observe(record, Default::default()).counts.lengths;
-            assert!(lengths.known.is_empty());
+            assert!(lengths.known.iter().next().is_none());
             (lengths.separated, lengths.unresolved)
         };
         assert_eq!(count(&record), (1, 0));
@@ -706,12 +745,28 @@ mod tests {
     }
 
     #[test]
+    fn raw_cycles_count_from_each_reads_own_ends_before_trimming() {
+        let mut input = InputCycles::with_lengths([12, 12]);
+        let mut record = pair(&[]);
+        input.observe(&record);
+        record.r1.sequence = b"AC".to_vec();
+        record.r1.quality = b"!+".to_vec();
+        record.r1.template_end = 1;
+        input.observe(&record);
+        let [five, three] = &input.0[0];
+        assert_eq!(five[0].bases, [2, 0, 0, 0, 0]);
+        assert_eq!(three[0].bases, [1, 1, 0, 0, 0]);
+        assert_eq!(three[0].phred_sum, 50);
+        assert_eq!(three[2].raw_bases, 1);
+    }
+
+    #[test]
     fn creates_snapshot_scratch_only_for_placement_comparisons() {
         let scratch = tempfile::tempdir().unwrap();
         let finish = |compare| {
-            PlacementDiagnostics::new(scratch.path(), Default::default(), compare)
+            PlacementDiagnostics::new(scratch.path(), Default::default(), compare, [0; 2])
                 .unwrap()
-                .finish(&InputCycles::default())
+                .finish()
                 .unwrap()
         };
         let plain = finish(false);
@@ -732,6 +787,11 @@ mod tests {
         assert_eq!(
             clipped(&[&[&[(R1, 2..8)]], &[&[(R1, 9..12)], &[(R2, 2..11)]]]),
             [vec![0, 1, 8], vec![0, 1, 11]]
+        );
+        // Nested and overlapping intervals can arrive out of read order.
+        assert_eq!(
+            clipped(&[&[&[(R1, 7..11)], &[(R1, 3..5)]], &[&[(R1, 1..8)]]]),
+            [vec![0, 11], vec![]]
         );
         // One source with an interval for each mate.
         assert_eq!(

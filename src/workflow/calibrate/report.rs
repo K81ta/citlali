@@ -1,11 +1,13 @@
 //! Publication and browser views of calibration results. All fractions derive from the source counts.
-use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fmt;
+use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use super::calls::CallDifference;
-use super::diagnostics::{DiagnosticCounts, PlacementDelta};
+use super::diagnostics::{
+    DiagnosticCounts, DiagnosticCycle, InputCycles, PlacementDelta, RawCycle, MATES,
+};
 use super::plan::{Condition, TrimPoint};
 use super::Counts;
 use crate::fragment_record::{End3p, MoleculeGroupingPolicy};
@@ -14,7 +16,7 @@ use crate::report::{escape_html, web};
 const AXIS_KEYS: [&str; 4] = ["r1-5p", "r2-5p", "r1-3p", "r2-3p"];
 
 #[derive(serde::Serialize)]
-pub(super) struct Report {
+pub(super) struct Report<'a> {
     pub directionality: &'static str,
     pub adapter_mode: crate::fragment_record::SelectionMode,
     pub adapter_kit: Option<crate::fragment_record::AdapterKit>,
@@ -25,12 +27,13 @@ pub(super) struct Report {
     pub requested_pairs: u64,
     pub actual_pairs: u64,
     pub prefix_id: String,
-    pub conditions: Vec<ConditionRow>,
+    pub conditions: Vec<ConditionRow<'a>>,
     pub sweep: Vec<TrimPoint>,
+    pub input_cycles: InputCycles,
     pub placements: Vec<PlacementRow>,
     pub comparisons: Vec<Comparison>,
 }
-impl Report {
+impl Report<'_> {
     fn units(&self) -> &'static str {
         if self.paired {
             "pairs"
@@ -46,9 +49,9 @@ impl Report {
         }
     }
 }
-#[derive(serde::Serialize)]
-pub(super) struct ConditionRow {
-    pub run_argv: Vec<String>,
+pub(super) struct ConditionRow<'a> {
+    pub common: &'a [String],
+    pub paired: bool,
     pub setting: Condition,
     pub placement: usize,
     pub names: Vec<String>,
@@ -69,7 +72,7 @@ pub(super) struct Comparison {
     pub molecular: CallDifference,
 }
 fn file(root: &Path, name: &str) -> std::io::Result<BufWriter<File>> {
-    File::create(root.join(name)).map(BufWriter::new)
+    File::create_new(root.join(name)).map(BufWriter::new)
 }
 fn table(
     root: &Path,
@@ -80,67 +83,102 @@ fn table(
     let mut out = file(root, name)?;
     writeln!(out, "{header}")?;
     rows(&mut out)?;
-    out.flush()
+    out.flush()?;
+    out.get_ref().sync_all()
 }
-fn text_json<T: serde::Serialize + ?Sized>(s: &T) -> String {
-    serde_json::to_string(s).expect("calibration report fields are strings and integers")
+fn metadata<T: serde::Serialize + ?Sized>(
+    w: &mut impl Write,
+    key: &str,
+    value: &T,
+) -> std::io::Result<()> {
+    write!(w, "{key}\t")?;
+    serde_json::to_writer(&mut *w, value)?;
+    writeln!(w)
 }
-pub(super) fn arguments(common: &[String], condition: &Condition, paired: bool) -> Vec<String> {
-    let mut args = common.to_vec();
-    args.extend(condition.native_args(paired));
-    args
+// The common command is borrowed once. Expand only the current row's
+// four end settings, using the same representation for TSV and script data.
+struct Arguments<'a>(&'a ConditionRow<'a>);
+impl serde::Serialize for Arguments<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let ends = self.0.setting.intervals(End3p::default());
+        let settings = [
+            ("--trim", ends.trim),
+            ("--ignore", ends.ignore),
+            ("--trim-3p", ends.trim_3p),
+            ("--ignore-3p", ends.ignore_3p),
+        ];
+        let mut args = serializer.serialize_seq(Some(self.0.common.len() + 2 * settings.len()))?;
+        for arg in self.0.common {
+            args.serialize_element(arg)?;
+        }
+        for (flag, lengths) in settings {
+            args.serialize_element(flag)?;
+            let value = if self.0.paired {
+                lengths.to_string()
+            } else {
+                lengths.0[0].to_string()
+            };
+            args.serialize_element(&value)?;
+        }
+        args.end()
+    }
 }
-fn end_values(k: [u32; 4]) -> String {
-    format!("{}\t{}\t{}\t{}", k[0], k[1], k[2], k[3])
+impl serde::Serialize for ConditionRow<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut row = serializer.serialize_struct("ConditionRow", 5)?;
+        row.serialize_field("run_argv", &Arguments(self))?;
+        row.serialize_field("setting", &self.setting)?;
+        row.serialize_field("placement", &self.placement)?;
+        row.serialize_field("names", &self.names)?;
+        row.serialize_field("counts", &self.counts)?;
+        row.end()
+    }
+}
+struct EndValues([u32; 4]);
+impl fmt::Display for EndValues {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [a, b, c, d] = self.0;
+        write!(out, "{a}\t{b}\t{c}\t{d}")
+    }
 }
 pub(super) fn write(root: &Path, r: &Report) -> Result<(), String> {
     write_files(root, r).map_err(|e| format!("write calibration report: {e}"))
 }
 fn write_files(root: &Path, r: &Report) -> std::io::Result<()> {
     table(root, "calibrate-metadata.tsv", "key\tvalue_json", |w| {
-        for (key, value) in [
-            ("citlali_version", text_json(env!("CARGO_PKG_VERSION"))),
-            ("directionality", text_json(r.directionality)),
-            ("adapter_kit", text_json(&r.adapter_kit)),
-            ("reference_id", text_json(&r.reference)),
-            (
-                if r.paired {
-                    "prefix_requested_pairs"
-                } else {
-                    "prefix_requested_reads"
-                },
-                r.requested_pairs.to_string(),
-            ),
-            (
-                if r.paired {
-                    "prefix_observed_pairs"
-                } else {
-                    "prefix_observed_reads"
-                },
-                r.actual_pairs.to_string(),
-            ),
-            ("prefix_id", text_json(&r.prefix_id)),
-            (
-                "input_selection",
-                text_json(if r.paired {
-                    "first consecutive paired FASTQ records"
-                } else {
-                    "first consecutive single-end FASTQ records"
-                }),
-            ),
-            ("unique_placements", r.placements.len().to_string()),
-            ("unique_conditions", r.conditions.len().to_string()),
-            ("molecule_grouping", text_json(&r.molecule_grouping)),
-            ("end_3p", text_json(&r.end_3p)),
-        ] {
-            writeln!(w, "{key}\t{value}")?;
-        }
-        Ok(())
+        metadata(w, "citlali_version", env!("CARGO_PKG_VERSION"))?;
+        metadata(w, "directionality", r.directionality)?;
+        metadata(w, "adapter_kit", &r.adapter_kit)?;
+        metadata(w, "reference_id", &r.reference)?;
+        writeln!(w, "prefix_requested_{}\t{}", r.units(), r.requested_pairs)?;
+        writeln!(w, "prefix_observed_{}\t{}", r.units(), r.actual_pairs)?;
+        metadata(w, "prefix_id", &r.prefix_id)?;
+        metadata(
+            w,
+            "input_selection",
+            if r.paired {
+                "first consecutive paired FASTQ records"
+            } else {
+                "first consecutive single-end FASTQ records"
+            },
+        )?;
+        metadata(w, "unique_placements", &r.placements.len())?;
+        metadata(w, "unique_conditions", &r.conditions.len())?;
+        metadata(w, "molecule_grouping", &r.molecule_grouping)?;
+        metadata(w, "end_3p", &r.end_3p)
     })?;
     table(root,"calibrate.tsv",&r.unit_header("condition\tplacement\tnames_json\ttrim_r1_5p\ttrim_r2_5p\ttrim_r1_3p\ttrim_r2_3p\tignore_r1_5p\tignore_r2_5p\tignore_r1_3p\tignore_r2_3p\tmapped_pairs\tcpg_m\tcpg_u\tcpg_no_call\tcpg_sites\trun_argv_json"),|w|{
-        for (id,c) in r.conditions.iter().enumerate(){
-            let n=&c.counts;
-            writeln!(w,"{id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",c.placement,text_json(&c.names),end_values(c.setting.trim),end_values(c.setting.ignore),r.placements[c.placement].diagnostics.mapped,n.methylated,n.unmethylated,n.no_calls,n.sites,text_json(&c.run_argv))?;
+        for (id, c) in r.conditions.iter().enumerate() {
+            let n = &c.counts;
+            write!(w, "{id}\t{}\t", c.placement)?;
+            serde_json::to_writer(&mut *w, &c.names)?;
+            write!(w, "\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t", EndValues(c.setting.trim),
+                EndValues(c.setting.ignore), r.placements[c.placement].diagnostics.mapped,
+                n.methylated, n.unmethylated, n.no_calls, n.sites)?;
+            serde_json::to_writer(&mut *w, &Arguments(c))?;
+            writeln!(w)?;
         }
         Ok(())
     })?;
@@ -164,16 +202,32 @@ fn write_files(root: &Path, r: &Report) -> std::io::Result<()> {
             for (i, p) in r.placements.iter().enumerate() {
                 let d = &p.diagnostics;
                 let s = d.bisulfite_strands;
-                writeln!(w, "{i}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", end_values(p.trim), d.pairs, d.mapped, d.unmapped, d.no_template_reads, s.ot, s.ctot, s.ctob, s.ob, s.unclassified)?;
+                writeln!(w, "{i}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", EndValues(p.trim), d.pairs, d.mapped, d.unmapped, d.no_template_reads, s.ot, s.ctot, s.ctob, s.ob, s.unclassified)?;
             }
             Ok(())
         },
     )?;
     table(root,"calibrate-cycles.tsv","placement\tmate\tend\tdistance_bp\tcpg_m\tcpg_u\tcpg_called\tcompared\tnonconversion_mismatches\tclip_eligible\tclipped\traw_bases\tbase_a\tbase_c\tbase_g\tbase_t\tbase_other\tq_sum\tchg_m\tchg_u\tchg_called\tchh_m\tchh_u\tchh_called",|w|{
-        for (i,p) in r.placements.iter().enumerate(){for c in &p.diagnostics.cycles{
-            let [[cm,cu], [gm,gu], [hm,hu]] = c.methylation;
-            writeln!(w,"{i}\t{}\t{}\t{}\t{cm}\t{cu}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{gm}\t{gu}\t{}\t{hm}\t{hu}\t{}",c.mate,c.end,c.bp,cm+cu,c.compared,c.mismatches,c.clip_eligible,c.clipped,c.raw_bases,c.bases[0],c.bases[1],c.bases[2],c.bases[3],c.bases[4],c.phred_sum,gm+gu,hm+hu)?;
-        }}
+        let empty = RawCycle::default();
+        for (i, p) in r.placements.iter().enumerate() {
+            for (j, [five, ordinary, through]) in p.diagnostics.cycles.iter().enumerate() {
+                let [raw_five, raw_three] = &r.input_cycles.0[j];
+                let mut row = |c: &DiagnosticCycle, raw: &RawCycle| {
+                    let [[cm,cu], [gm,gu], [hm,hu]] = c.methylation;
+                    let [a, c_base, g, t, other] = raw.bases;
+                    writeln!(w,"{i}\t{}\t{}\t{}\t{cm}\t{cu}\t{}\t{}\t{}\t{}\t{}\t{}\t{a}\t{c_base}\t{g}\t{t}\t{other}\t{}\t{gm}\t{gu}\t{}\t{hm}\t{hu}\t{}",c.mate,c.end,c.bp,cm+cu,c.compared,c.mismatches,c.clip_eligible,c.clipped,raw.raw_bases,raw.phred_sum,gm+gu,hm+hu)
+                };
+                for (c, raw) in five.iter().zip(raw_five) {
+                    row(c, raw)?;
+                }
+                for c in ordinary.iter().chain(through) {
+                    row(c, &empty)?;
+                }
+                for (k, raw) in raw_three.iter().enumerate() {
+                    row(&DiagnosticCycle { mate: MATES[j], end: "raw-3p", bp: k as u64 + 1, ..Default::default() }, raw)?;
+                }
+            }
+        }
         Ok(())
     })?;
     table(
@@ -183,20 +237,26 @@ fn write_files(root: &Path, r: &Report) -> std::io::Result<()> {
         |w| {
             for (i, p) in r.placements.iter().enumerate() {
                 let d = &p.diagnostics;
-                for (category, n) in d.lengths.rows() {
-                    writeln!(
-                        w,
-                        "{i}\tmapped_fragment_length_bp\t{}\t{n}",
-                        text_json(&category)
-                    )?;
+                for row in d.lengths.known.iter() {
+                    let (length, n) = row.map_err(std::io::Error::other)?;
+                    writeln!(w, "{i}\tmapped_fragment_length_bp\t\"{length}\"\t{n}")?;
                 }
-                for (m, counts) in [
-                    ("boundary_support", &d.boundary_support),
-                    ("contig", &d.contigs),
+                for (label, n) in [
+                    ("separated", d.lengths.separated),
+                    ("unresolved", d.lengths.unresolved),
                 ] {
-                    for (category, n) in counts {
-                        writeln!(w, "{i}\t{m}\t{}\t{n}", text_json(category))?;
+                    if n != 0 {
+                        writeln!(w, "{i}\tmapped_fragment_length_bp\t\"{label}\"\t{n}")?;
                     }
+                }
+                // All three labels are fixed ASCII literals from the diagnostics.
+                for ((mate, end, support), n) in &d.boundary_support {
+                    writeln!(w, "{i}\tboundary_support\t\"{mate}:{end}:{support}\"\t{n}")?;
+                }
+                for (category, n) in &d.contigs {
+                    write!(w, "{i}\tcontig\t")?;
+                    serde_json::to_writer(&mut *w, category)?;
+                    writeln!(w, "\t{n}")?;
                 }
             }
             Ok(())
@@ -207,12 +267,12 @@ fn write_files(root: &Path, r: &Report) -> std::io::Result<()> {
         let mut header = r.unit_header(core);
         for a in ["m", "u", "n"] {
             for b in ["m", "u", "n"] {
-                write!(header, "\t{a}_to_{b}").unwrap();
+                header.extend(["\t", a, "_to_", b]);
             }
         }
         for field in ["lost", "gained", "left_unmatched", "right_unmatched"] {
             for call in ["m", "u", "n"] {
-                write!(header, "\t{field}_{call}").unwrap();
+                header.extend(["\t", field, "_", call]);
             }
         }
         table(root, "calibrate-changes.tsv", &header, |w| {
@@ -277,12 +337,53 @@ fn write_files(root: &Path, r: &Report) -> std::io::Result<()> {
             Ok(())
         })?;
     }
-    fs::write(root.join("calibrate.html"), render(r))
+    let mut out = file(root, "calibrate.html")?;
+    write_html(&mut out, r)?;
+    out.flush()?;
+    out.get_ref().sync_all()
 }
 
+#[cfg(test)]
 fn render(r: &Report) -> String {
+    let mut bytes = Vec::new();
+    write_html(&mut bytes, r).unwrap();
+    String::from_utf8(bytes).unwrap()
+}
+
+fn write_html(out: &mut impl Write, r: &Report) -> std::io::Result<()> {
+    web::write(
+        out,
+        TITLE,
+        Body(r),
+        r,
+        concat!(
+            include_str!("../../report/web/strands.js"),
+            include_str!("report/calibrate.js")
+        ),
+    )
+}
+
+const TITLE: &str = "Methylation end calibration";
+struct Setting<'a>(usize, &'a [String]);
+impl fmt::Display for Setting<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "C{}", self.0)?;
+        for name in self.1 {
+            write!(out, " · {}", escape_html(name))?;
+        }
+        Ok(())
+    }
+}
+
+struct Body<'a>(&'a Report<'a>);
+impl fmt::Display for Body<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_body(out, self.0)
+    }
+}
+
+fn write_body(out: &mut fmt::Formatter<'_>, r: &Report) -> fmt::Result {
     use web::count;
-    let title = "Methylation end calibration";
     let layout = if r.paired { "Paired-end" } else { "Single-end" };
     let grouping = match r.molecule_grouping {
         MoleculeGroupingPolicy::Coordinate => "By fragment coordinates",
@@ -311,8 +412,9 @@ fn render(r: &Report) -> String {
             format!("{a} / {c}")
         }
     };
-    let mut html = format!(
-        r#"<header id="overview" data-nav="Overview"><h1>{title}</h1>
+    write!(
+        out,
+        r#"<header id="overview" data-nav="Overview"><h1>{TITLE}</h1>
 <p class="meta">{direction} · {layout} · {adapters} · first {} {unit} · {}, {} · CITLALI {}</p></header>
 <section class="interactive" id="diagnostics" data-nav="Read ends"><div class="head"><h2>Read ends</h2></div></section>
 <section id="settings" data-nav="Measured settings"><h2>Measured settings</h2><p class="note"></p>"#,
@@ -320,29 +422,22 @@ fn render(r: &Report) -> String {
         quantity(r.conditions.len(), "setting"),
         quantity(r.placements.len(), "placement"),
         env!("CARGO_PKG_VERSION")
-    );
-    let rows: Vec<_> = r
-        .conditions
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let mut name = format!("C{i}");
-            for case in &c.names {
-                write!(name, " · {}", escape_html(case)).unwrap();
-            }
-            let calls = c.counts.methylated + c.counts.unmethylated;
-            vec![
-                name,
+    )?;
+    let rows = r.conditions.iter().enumerate().map(|(i, c)| {
+        let calls = c.counts.methylated + c.counts.unmethylated;
+        (
+            Setting(i, &c.names),
+            [
                 lengths(c.setting.trim),
                 lengths(c.setting.ignore),
                 count(r.placements[c.placement].diagnostics.mapped),
                 count(calls),
                 web::percent(c.counts.methylated, calls, 2),
-            ]
-        })
-        .collect();
-    web::number_table(
-        &mut html,
+            ],
+        )
+    });
+    web::number_rows(
+        out,
         &[
             "Setting",
             "Trim 5′ / 3′",
@@ -351,22 +446,19 @@ fn render(r: &Report) -> String {
             "CpG calls",
             "Methylation",
         ],
-        &rows,
-    );
-    html.push_str(r#"</section><section class="interactive" id="compare" data-nav="Comparison"><div class="head"><h2>Comparison</h2></div></section>"#);
+        rows,
+    )?;
+    out.write_str(r#"</section><section class="interactive" id="compare" data-nav="Comparison"><div class="head"><h2>Comparison</h2></div></section>"#)?;
     if r.comparisons.iter().any(|c| c.axis.is_some()) {
-        html.push_str(r#"<section class="interactive" id="effect" data-nav="Trimming"><div class="head"><h2>Effect of trimming</h2></div></section>"#);
+        out.write_str(r#"<section class="interactive" id="effect" data-nav="Trimming"><div class="head"><h2>Effect of trimming</h2></div></section>"#)?;
     }
-    html.push_str(r#"<section id="placements" data-nav="Placements"><h2>Placements</h2>"#);
-    let rows: Vec<_> = r
-        .placements
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let d = &p.diagnostics;
-            let s = d.bisulfite_strands;
-            vec![
-                format!("P{i}"),
+    out.write_str(r#"<section id="placements" data-nav="Placements"><h2>Placements</h2>"#)?;
+    let rows = r.placements.iter().enumerate().map(|(i, p)| {
+        let d = &p.diagnostics;
+        let s = d.bisulfite_strands;
+        (
+            format!("P{i}"),
+            [
                 lengths(p.trim),
                 count(d.mapped),
                 count(d.unmapped),
@@ -375,11 +467,11 @@ fn render(r: &Report) -> String {
                 count(s.ctob),
                 count(s.ob),
                 count(s.unclassified),
-            ]
-        })
-        .collect();
-    web::number_table(
-        &mut html,
+            ],
+        )
+    });
+    web::number_rows(
+        out,
         &[
             "Placement",
             "Trim 5′ / 3′",
@@ -391,38 +483,31 @@ fn render(r: &Report) -> String {
             "OB",
             "Unclassified",
         ],
-        &rows,
-    );
-    html.push_str(r#"</section><section id="files" data-nav="Files and settings"><h2>Files and settings</h2><div class="pair"><div><h3>Files</h3>"#);
-    let files: Vec<_> = [
-        ("Measured settings", Some("calibrate.tsv")),
-        ("Metadata", Some("calibrate-metadata.tsv")),
-        ("Placements", Some("calibrate-placements.tsv")),
-        ("Read ends", Some("calibrate-cycles.tsv")),
-        ("Distributions", Some("calibrate-distributions.tsv")),
-        (
-            "Trimming",
-            (!r.sweep.is_empty()).then_some("calibrate-sweep.tsv"),
-        ),
-        (
-            "Changes",
-            (!r.comparisons.is_empty()).then_some("calibrate-changes.tsv"),
-        ),
-    ]
-    .into_iter()
-    .filter_map(|(label, file)| {
-        let file = file?;
-        Some((
-            label.to_owned(),
-            format!(r#"<a href="{file}"><code>{file}</code></a>"#),
-        ))
-    })
-    .collect();
-    web::table(&mut html, &files);
-    html.push_str("</div><div><h3>Settings</h3>");
+        rows,
+    )?;
+    out.write_str(r#"</section><section id="files" data-nav="Files and settings"><h2>Files and settings</h2><div class="pair"><div><h3>Files</h3>"#)?;
+    web::files(
+        out,
+        [
+            ("Measured settings", Some("calibrate.tsv")),
+            ("Metadata", Some("calibrate-metadata.tsv")),
+            ("Placements", Some("calibrate-placements.tsv")),
+            ("Read ends", Some("calibrate-cycles.tsv")),
+            ("Distributions", Some("calibrate-distributions.tsv")),
+            (
+                "Trimming",
+                (!r.sweep.is_empty()).then_some("calibrate-sweep.tsv"),
+            ),
+            (
+                "Changes",
+                (!r.comparisons.is_empty()).then_some("calibrate-changes.tsv"),
+            ),
+        ],
+    )?;
+    out.write_str("</div><div><h3>Settings</h3>")?;
     web::table(
-        &mut html,
-        &[
+        out,
+        [
             (format!("Requested {}", r.units()), count(r.requested_pairs)),
             (
                 "3′ lengths count from".into(),
@@ -438,29 +523,46 @@ fn render(r: &Report) -> String {
                 format!("<code>{}</code>", escape_html(&r.prefix_id)),
             ),
         ],
-    );
-    html.push_str("</div></div></section>");
-    web::render(
-        title,
-        &html,
-        r,
-        concat!(
-            include_str!("../../report/web/strands.js"),
-            include_str!("report/calibrate.js")
-        ),
-    )
+    )?;
+    out.write_str("</div></div></section>")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::diagnostics::{DiagnosticCycle, FragmentLengths};
+    use super::super::diagnostics::FragmentLengths;
     use super::*;
+    use std::fmt::Write as _;
+
+    #[test]
+    fn long_quoted_alias_is_escaped_in_place_and_propagates_write_errors() {
+        struct Sink(usize);
+        impl fmt::Write for Sink {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                // No complete escaped copy should reach this sink.
+                assert!(s.len() <= 6);
+                self.0 = self.0.checked_sub(s.len()).ok_or(fmt::Error)?;
+                Ok(())
+            }
+        }
+        let names = ["\"".repeat(128 * 1024)];
+        let size = "C0 · ".len() + names[0].len() * "&quot;".len();
+        let mut exact = Sink(size);
+        write!(exact, "{}", Setting(0, &names)).unwrap();
+        assert_eq!(exact.0, 0);
+        assert!(write!(Sink(size - 1), "{}", Setting(0, &names)).is_err());
+        assert_eq!(
+            Setting(2, &["α<&'\">β".into()]).to_string(),
+            "C2 · α&lt;&amp;&#39;&quot;&gt;β"
+        );
+    }
 
     #[test]
     fn source_counts_and_offline_figures_share_measured_values() {
         let cases = vec!["</script><test>".to_owned()];
+        let common = ["citlali".into(), "run".into(), "meth".into()];
         let mk = |t: u32, m, u, names| ConditionRow {
-            run_argv: vec!["citlali".into(), "run".into(), "meth".into()],
+            common: &common,
+            paired: true,
             setting: Condition {
                 trim: [t, 0, 0, 0],
                 ignore: [0; 4],
@@ -481,24 +583,41 @@ mod tests {
                 pairs: 3,
                 unmapped: 1,
                 lengths: FragmentLengths {
-                    known: [(1000, 1), (100, 2), (48, 3)].into(),
+                    known: {
+                        let (_tmp, config, capacity, tracker) = crate::report::qc::test_config();
+                        let mut lengths =
+                            crate::report::qc::GroupSizes::new(&config, &capacity, &tracker)
+                                .unwrap();
+                        for length in [1000, 100, 100, 48, 48, 48] {
+                            lengths.add(length).unwrap();
+                        }
+                        lengths.finish().unwrap()
+                    },
                     separated: 4,
                     unresolved: 5,
                 },
-                cycles: vec![
-                    DiagnosticCycle {
-                        mate: "R1",
-                        end: "read-through-3p",
-                        bp: 1,
-                        methylation: [[m, u], [0, 0], [0, 0]],
-                        ..Default::default()
-                    },
-                    DiagnosticCycle {
-                        mate: "R2",
-                        end: "ordinary-3p",
-                        bp: 1,
-                        ..Default::default()
-                    },
+                cycles: [
+                    [
+                        vec![],
+                        vec![],
+                        vec![DiagnosticCycle {
+                            mate: "R1",
+                            end: "read-through-3p",
+                            bp: 1,
+                            methylation: [[m, u], [0, 0], [0, 0]],
+                            ..Default::default()
+                        }],
+                    ],
+                    [
+                        vec![],
+                        vec![DiagnosticCycle {
+                            mate: "R2",
+                            end: "ordinary-3p",
+                            bp: 1,
+                            ..Default::default()
+                        }],
+                        vec![],
+                    ],
                 ],
                 ..Default::default()
             },
@@ -515,6 +634,7 @@ mod tests {
             actual_pairs: 3,
             prefix_id: "00".repeat(32),
             conditions: vec![mk(0, 1, 3, cases), mk(2, 3, 1, vec![])],
+            input_cycles: InputCycles::default(),
             placements: vec![placement(0, 1, 3), placement(2, 3, 1)],
             sweep: vec![
                 TrimPoint {
@@ -546,7 +666,7 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), &r).unwrap();
-        let read = |name| fs::read_to_string(dir.path().join(name)).unwrap();
+        let read = |name| std::fs::read_to_string(dir.path().join(name)).unwrap();
         let rows = read("calibrate.tsv");
         let columns = |s: &str| s.split('\t').count();
         assert!(rows
@@ -588,6 +708,13 @@ mod tests {
         assert!(!html.contains("</script><test>"));
         let data = web::check_document(&html);
         assert_eq!(data["conditions"][0]["names"][0], "</script><test>");
+        for (i, line) in rows.lines().skip(1).enumerate() {
+            let cells: Vec<_> = line.split('\t').collect();
+            for (index, field) in [(2, "names"), (cells.len() - 1, "run_argv")] {
+                let value: serde_json::Value = serde_json::from_str(cells[index]).unwrap();
+                assert_eq!(value, data["conditions"][i][field]);
+            }
+        }
         assert_eq!(
             data["placements"][0]["diagnostics"]["cycles"][0]["methylation"][0][1],
             3

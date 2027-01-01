@@ -1,5 +1,5 @@
 //! Conversion alone must not decide which molecules contribute methylation calls.
-use crate::support::{cli, cli_workflow as workflow, sequence};
+use crate::support::{bam, cli, cli_workflow as workflow, sequence};
 use std::{fs, io::Read, path::Path, process::Command};
 
 fn run(root: &Path, args: &[&str]) {
@@ -234,11 +234,7 @@ fn paired_non_cpg_retention_does_not_resolve_a_converted_tie() {
             &out,
             &["-d", "directional", "-e", "bam,cx-report"],
         ));
-        let mut bam = noodles_bam::io::reader::Builder
-            .build_from_path(out.join("alignments.bam"))
-            .unwrap();
-        bam.read_header().unwrap();
-        let records: Vec<_> = bam.records().map(Result::unwrap).collect();
+        let records = bam::pair(&out.join("alignments.bam"));
         let qualities: Vec<_> = records
             .iter()
             .map(|r| r.mapping_quality().unwrap().get())
@@ -308,11 +304,7 @@ fn single_end_directional_retention_does_not_move_a_tied_bam_record() {
                 "bam,cx-report",
             ],
         );
-        let mut bam = noodles_bam::io::reader::Builder
-            .build_from_path(out.join("alignments.bam"))
-            .unwrap();
-        bam.read_header().unwrap();
-        let records: Vec<_> = bam.records().map(Result::unwrap).collect();
+        let records = bam::records(&out.join("alignments.bam"));
         assert_eq!(records.len(), 1, "{name}");
         assert_eq!(records[0].mapping_quality().unwrap().get(), 0, "{name}");
         placements.push((
@@ -503,14 +495,14 @@ fn a_conversion_rival_beyond_four_decoys_withholds_methylation_calls() {
             &root.join("out"),
             &["-d", "directional", "-e", "bam,coverage,cx-report"],
         ));
-        let mut bam = noodles_bam::io::reader::Builder
-            .build_from_path(root.join("out/alignments.bam"))
-            .unwrap();
-        bam.read_header().unwrap();
-        let mut records = bam.records();
-        for _ in 0..2 {
-            let record = records.next().unwrap().unwrap();
-            assert_eq!(record.reference_sequence_id().unwrap().unwrap(), 0);
+        for record in bam::pair(&root.join("out/alignments.bam")) {
+            assert_eq!(record.flags().is_unmapped(), with_rival);
+            assert_eq!(record.flags().is_mate_unmapped(), with_rival);
+            assert_eq!(
+                record.reference_sequence_id().transpose().unwrap(),
+                (!with_rival).then_some(0)
+            );
+            assert_eq!(record.cigar().is_empty(), with_rival);
             // The first four decoys carry genuine mismatches. Only the
             // CpG/TpG rival ties with the original under C2T.
             let mapq = record.mapping_quality().unwrap().get();
@@ -520,7 +512,6 @@ fn a_conversion_rival_beyond_four_decoys_withholds_methylation_calls() {
                 assert!(mapq >= 20);
             }
         }
-        assert!(records.next().is_none());
         for file in ["methylation.cov.gz", "methylation.CX_report.txt.gz"] {
             let mut report = String::new();
             flate2::read::MultiGzDecoder::new(fs::File::open(root.join("out").join(file)).unwrap())
@@ -567,6 +558,55 @@ fn paired_coverage(reference: &[u8], left: &[u8], right: &[u8]) -> Vec<(usize, u
     let root = temp.path();
     run_pair(root, reference, left, &convert(right, true));
     on_original(read_coverage(root))
+}
+
+#[test]
+fn repeated_ends_identify_one_fragment_without_observing_its_middle() {
+    let temp = tempfile::tempdir().unwrap();
+    let left = with_cpgs(11072, 85, &[25]);
+    let right = with_cpgs(20764, 79, &[50]);
+    // Each end has hundreds of identical placements. Only the last contig
+    // contains both. Nothing in either read supports the CpGs between them.
+    let middle = b"CG".repeat(500);
+    let template = [left.as_slice(), &middle, &right].concat();
+    let reference = temp.path().join("ref");
+    prepare_reference(
+        temp.path(),
+        &[
+            ("left", &left.repeat(512)),
+            ("right", &right.repeat(512)),
+            ("original", &template),
+        ],
+    );
+    for direction in ["directional", "pbat", "non-directional"] {
+        for m in [false, true] {
+            let dir = temp.path().join(format!("{direction}-{m}"));
+            fs::create_dir(&dir).unwrap();
+            let paths = [dir.join("r1.fq"), dir.join("r2.fq")];
+            let paths = paths.each_ref().map(|path| path.as_path());
+            let a = convert(&left, m);
+            let b = sequence::reverse_complement(&convert(&right, m));
+            let mut reads = [a.as_slice(), b.as_slice()];
+            if direction == "pbat" {
+                reads.reverse();
+            }
+            workflow::write_pair(paths, reads);
+            cli::assert_success(&workflow::run_read(
+                "meth",
+                &reference,
+                paths,
+                &dir.join("out"),
+                &["-d", direction, "--adapter", "none"],
+            ));
+            let expected =
+                [25, left.len() + middle.len() + 50].map(|i| (i, u64::from(m), u64::from(!m)));
+            assert_eq!(
+                on_original(read_coverage(&dir)),
+                expected,
+                "{direction}, M={m}"
+            );
+        }
+    }
 }
 
 fn run_pair(root: &Path, reference: &[u8], left: &[u8], right_read: &[u8]) {
@@ -730,15 +770,14 @@ fn mate_rescue_keeps_nearby_conversion_equivalent_r2_copies() {
 }
 
 #[test]
-fn single_snp_in_a_large_repeat_leaves_search_limited() {
+fn a_distinguishing_snp_in_a_repeat_can_win_despite_the_search_budget() {
     use citlali::{
         fragment_record::artifact::ArtifactReader, reference::CanonicalReference,
-        runtime::memory::MemoryBudget,
+        runtime::memory::Capacity,
     };
 
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    // Keys starting at offsets 30 and 50 both span the SNP at offset 50.
+    // The variant is informative in either methylation state. Other keys have
+    // many identical hits, but the unvisited copies supply no measured rival.
     let mut repeat = with_cpgs(98312351, 100, &[23, 72]);
     repeat[50] = b'A';
     let mut target = repeat.clone();
@@ -749,27 +788,81 @@ fn single_snp_in_a_large_repeat_leaves_search_limited() {
         .map(|name| (name.as_str(), repeat.as_slice()))
         .collect();
     contigs.push(("T", &target));
-    run_single(root, &contigs, &convert(&target, true));
-    let reference = CanonicalReference::open(&root.join("ref")).unwrap();
-    let memory = MemoryBudget::new(16 << 20).unwrap();
-    let mut reader = ArtifactReader::open(
-        &root.join("out/mapping.citlali-fragments"),
-        &reference,
-        &memory,
-    )
-    .unwrap();
-    let record = reader.next_record().unwrap().unwrap();
-    assert!(!record.sources.is_empty());
-    assert!(record.mapq < 20, "MAPQ {}", record.mapq);
-    assert!(record.search_limited);
-    assert!(read_coverage(root).is_empty());
+    for methylated in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        run_single(root, &contigs, &convert(&target, methylated));
+        let reference = CanonicalReference::open(&root.join("ref")).unwrap();
+        let memory = Capacity::new(16 << 20).unwrap();
+        let mut reader = ArtifactReader::open(
+            &root.join("out/mapping.citlali-fragments"),
+            &reference,
+            &memory,
+        )
+        .unwrap();
+        let record = reader.next_record().unwrap().unwrap();
+        assert_eq!(record.sources.len(), 1);
+        // One high-quality substitution separates these placements by four
+        // nats. Both CpGs remain outside the disputed score window.
+        assert_eq!(record.mapq, 17);
+        assert_eq!(record.sources[0].mapq, record.mapq);
+        assert!(record.search_limited);
+        let (m, u) = if methylated { (1, 0) } else { (0, 1) };
+        assert_eq!(
+            read_coverage(root),
+            [("T".into(), 23, m, u), ("T".into(), 72, m, u)]
+        );
+    }
+}
+
+#[test]
+fn copies_with_two_differences_remain_rivals_beyond_the_posting_budget() {
+    use citlali::{
+        fragment_record::artifact::ArtifactReader, reference::CanonicalReference,
+        runtime::memory::Capacity,
+    };
+
+    // Both differences can fall inside the rarest disjoint keys. The
+    // copies are then found only through a third region of the read.
+    for sites in [[14, 72], [20, 66], [27, 80], [35, 62]] {
+        let mut repeat = with_cpgs(98312351, 100, &[50]);
+        let mut target = repeat.clone();
+        for i in sites {
+            repeat[i] = b'G';
+            target[i] = b'A';
+        }
+        let names: Vec<_> = (0..300).map(|i| format!("repeat{i}")).collect();
+        let mut contigs: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), repeat.as_slice()))
+            .collect();
+        contigs.push(("T", &target));
+        for methylated in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            run_single(root, &contigs, &convert(&target, methylated));
+            let reference = CanonicalReference::open(&root.join("ref")).unwrap();
+            let memory = Capacity::new(16 << 20).unwrap();
+            let mut reader = ArtifactReader::open(
+                &root.join("out/mapping.citlali-fragments"),
+                &reference,
+                &memory,
+            )
+            .unwrap();
+            let record = reader.next_record().unwrap().unwrap();
+            assert_eq!(record.sources.len(), 1);
+            // Two high-quality substitutions, not an unrivaled placement.
+            assert_eq!(record.mapq, 34, "sites {sites:?}, methylated {methylated}");
+            let (m, u) = if methylated { (1, 0) } else { (0, 1) };
+            assert_eq!(read_coverage(root), [("T".into(), 50, m, u)]);
+        }
+    }
 }
 
 fn rescued_r2(
     read: &[u8],
     copies: &[&[u8]],
-    expected: usize,
-    expected_mapq: u8,
+    expected: Option<(usize, u8)>,
 ) -> Vec<(usize, u64, u64)> {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -782,20 +875,29 @@ fn rescued_r2(
         reference[start..start + copy.len()].copy_from_slice(copy);
     }
     run_pair(root, &reference, &left, read);
-    let mut bam = noodles_bam::io::reader::Builder
-        .build_from_path(root.join("out/alignments.bam"))
-        .unwrap();
-    bam.read_header().unwrap();
-    let r2 = bam
-        .records()
-        .map(Result::unwrap)
-        .find(|r| r.flags().is_last_segment())
-        .unwrap();
-    assert_eq!(
-        r2.alignment_start().unwrap().unwrap().get(),
-        161 + expected * 70
-    );
-    assert_eq!(r2.mapping_quality().unwrap().get(), expected_mapq);
+    let records = bam::pair(&root.join("out/alignments.bam"));
+    let [r1, r2] = if records[0].flags().is_first_segment() {
+        [&records[0], &records[1]]
+    } else {
+        [&records[1], &records[0]]
+    };
+    assert!(!r1.flags().is_unmapped() && !r2.flags().is_mate_unmapped());
+    assert_eq!(r1.alignment_start().unwrap().unwrap().get(), 1);
+    assert_eq!(r1.flags().is_mate_unmapped(), expected.is_none());
+    assert_eq!(r2.flags().is_unmapped(), expected.is_none());
+    if let Some((copy, mapq)) = expected {
+        assert_eq!(
+            r2.alignment_start().unwrap().unwrap().get(),
+            161 + copy * 70
+        );
+        assert_eq!(r2.mapping_quality().unwrap().get(), mapq);
+    } else {
+        // SAM carries the mapped mate's coordinate for sorting only.
+        assert_eq!(r2.alignment_start().unwrap().unwrap().get(), 1);
+        assert!(r2.cigar().is_empty());
+        assert_eq!(r2.mapping_quality().unwrap().get(), 0);
+        assert!(records.iter().all(|r| !r.flags().is_properly_segmented()));
+    }
     on_original(read_coverage(root))
 }
 
@@ -815,18 +917,22 @@ fn symmetric_rescue_preserves_the_converted_leader_in_either_order() {
         .filter_map(|(i, (a, b))| (a != b).then_some(i))
         .collect();
     assert_eq!(differences, [10, 19]);
+    // Both copies are measured. Two high-quality substitutions give a
+    // score lead of 16 (eight nats), so the observed competitor limits MAPQ to 34.
     for molecule in [read, exact] {
-        assert!(rescued_r2(molecule, &[exact, rival], 0, 60).is_empty());
-        assert!(rescued_r2(molecule, &[rival, exact], 1, 60).is_empty());
+        assert!(rescued_r2(molecule, &[exact, rival], Some((0, 34))).is_empty());
+        assert!(rescued_r2(molecule, &[rival, exact], Some((1, 34))).is_empty());
     }
 }
 
 #[test]
-fn symmetric_rescue_keeps_the_canonical_copy_and_withholds_ambiguous_calls() {
+fn symmetric_rescue_leaves_the_tied_mate_unplaced_in_either_order() {
     let read = b"AGTACGAGATCGGAGTA";
     let decoy = convert(read, false);
-    assert!(rescued_r2(read, &[&decoy, &decoy, read], 0, 0).is_empty());
-    assert!(rescued_r2(read, &[read, &decoy, &decoy], 0, 0).is_empty());
+    for molecule in [read.as_slice(), &decoy] {
+        assert!(rescued_r2(molecule, &[&decoy, &decoy, read], None).is_empty());
+        assert!(rescued_r2(molecule, &[read, &decoy, &decoy], None).is_empty());
+    }
 }
 
 #[test]

@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -38,8 +39,8 @@ pub struct Options {
 #[derive(Default)]
 struct Session {
     enlarge: bool,
-    truth: HashMap<Vec<u8>, Truth>,
-    contigs: OnceLock<Vec<String>>,
+    truth_path: Option<PathBuf>,
+    reference: OnceLock<TraceReference>,
     collected: Mutex<Collected>,
 }
 
@@ -55,7 +56,7 @@ struct Collected {
 static SESSION: OnceLock<Session> = OnceLock::new();
 
 thread_local! {
-    static MAPPING: RefCell<Option<Box<MappingTrace>>> = const { RefCell::new(None) };
+    static MAPPING: RefCell<Option<MappingTrace>> = const { RefCell::new(None) };
 }
 
 fn collected() -> Option<MutexGuard<'static, Collected>> {
@@ -92,7 +93,11 @@ thread_local! {
 }
 
 pub(crate) fn active() -> bool {
-    SESSION.get().is_some() || enlarged()
+    #[cfg(test)]
+    if TEST_ENLARGE.get() {
+        return true;
+    }
+    SESSION.get().is_some()
 }
 
 pub(crate) fn enlarged() -> bool {
@@ -103,19 +108,31 @@ pub(crate) fn enlarged() -> bool {
     SESSION.get().is_some_and(|s| s.enlarge)
 }
 
-pub(crate) fn set_contigs(reference: &CanonicalReference) {
-    if let Some(session) = SESSION.get() {
-        session
-            .contigs
-            .get_or_init(|| reference.contigs().iter().map(|c| c.name.clone()).collect());
-    }
+struct TraceReference {
+    names: Vec<String>,
+    truth: HashMap<Vec<u8>, TrueFragment>,
+}
+
+pub(crate) fn set_contigs(reference: &CanonicalReference) -> Result<(), String> {
+    let Some(session) = SESSION.get() else {
+        return Ok(());
+    };
+    let names: Vec<_> = reference.contigs().iter().map(|c| c.name.clone()).collect();
+    let truth = match session.truth_path.as_deref() {
+        Some(path) => load_truth(path, &names)?,
+        None => HashMap::new(),
+    };
+    session
+        .reference
+        .set(TraceReference { names, truth })
+        .map_err(|_| "a diagnostic session must use one reference".to_owned())
 }
 
 pub(crate) fn contig_name(id: u64) -> &'static str {
     SESSION
         .get()
-        .and_then(|s| s.contigs.get())
-        .and_then(|names| names.get(id as usize))
+        .and_then(|s| s.reference.get())
+        .and_then(|r| r.names.get(id as usize))
         .map_or("", String::as_str)
 }
 
@@ -125,7 +142,7 @@ pub(crate) fn contig_name(id: u64) -> &'static str {
 struct FragmentTrace {
     ordinal: u64,
     name: String,
-    mapping: Box<MappingTrace>,
+    mapping: MappingTrace,
     report: Option<ReportTrace>,
     quantification: QuantificationTrace,
 }
@@ -133,13 +150,8 @@ struct FragmentTrace {
 #[derive(Default, Serialize)]
 struct MappingTrace {
     primary_words: WordCounts,
-    /// Hits of repeated words left out by per-word thinning, without a limit flag.
-    thinned_hits: u64,
     seed_limit_reached: bool,
     anchor_budget_reached: bool,
-    rescued_anchors: usize,
-    /// A raw overlap was questioned and the separated mates were searched too.
-    separated_fallback: bool,
     anchors: Vec<AnchorTrace>,
     placement: Option<PlacementTrace>,
     masked_atoms: MaskCounts,
@@ -149,37 +161,31 @@ struct MappingTrace {
 struct WordCounts {
     words: u64,
     occurrences: u64,
-    /// Located by no one: available after the flank search but not examined.
-    true_truncation_occurrences: u64,
-    /// Outside the exact right-flank range used to narrow the list.
-    flank_rejected_occurrences: u64,
-    /// Examined but below the highest or minimum flank score.
-    maximal_flank_dropped_hits: u64,
-    /// The part of the dropped hits below the minimum flank score.
-    below_minimum_flank_hits: u64,
+    /// Distinct (seed, position) nominations before grouping by projection.
+    nominated: u64,
+    /// Index coordinate reads, including repeated reads and unsuccessful probes.
+    probes: u64,
 }
 
 impl WordCounts {
     fn add(&mut self, other: &Self) {
         self.words += other.words;
         self.occurrences += other.occurrences;
-        self.true_truncation_occurrences += other.true_truncation_occurrences;
-        self.flank_rejected_occurrences += other.flank_rejected_occurrences;
-        self.maximal_flank_dropped_hits += other.maximal_flank_dropped_hits;
-        self.below_minimum_flank_hits += other.below_minimum_flank_hits;
+        self.nominated += other.nominated;
+        self.probes += other.probes;
     }
 }
 
-/// Record one arm's syncmer probes, including runs omitted at the repeat cap.
-pub(crate) fn words([words, occurrences, examined]: [usize; 3], overflow: bool) {
+/// Joint discovery can skip whole ranges without inspecting every row.
+pub(crate) fn words([words, occurrences, nominated, probes]: [usize; 4], limited: bool) {
     mapping(|trace| {
         trace.primary_words.add(&WordCounts {
             words: words as u64,
             occurrences: occurrences as u64,
-            true_truncation_occurrences: (occurrences - examined) as u64,
-            ..Default::default()
+            nominated: nominated as u64,
+            probes: probes as u64,
         });
-        trace.seed_limit_reached |= overflow;
+        trace.seed_limit_reached |= limited;
     });
 }
 
@@ -201,16 +207,17 @@ pub(crate) struct AnchorTrace {
     pub(crate) contig: &'static str,
     pub(crate) support_reference_start: u64,
     pub(crate) support_reference_end: u64,
-    pub(crate) physical_start: usize,
-    pub(crate) physical_end: usize,
-    pub(crate) mate: u8,
+    pub(crate) reads: [Option<Range<u64>>; 2],
     pub(crate) orientation: char,
     pub(crate) comparison: &'static str,
-    pub(crate) subsampled: bool,
 }
 
 pub(crate) fn anchors(anchors: Vec<AnchorTrace>) {
-    mapping(|trace| trace.anchors.extend(anchors));
+    // Pipeline::solve reports nominations once, before assembly adds rescues.
+    mapping(|trace| {
+        debug_assert!(trace.anchors.is_empty());
+        trace.anchors = anchors;
+    });
 }
 
 /// Only a new placement beside a mapped mate counts as mate rescue.
@@ -222,18 +229,14 @@ pub(crate) fn rescued(source: &AlignedSource, role: ReadRole) {
             return;
         };
         let span = ranges.fold(first, |a, b| a.start.min(b.start)..a.end.max(b.end));
-        trace.rescued_anchors += 1;
         trace.anchors.push(AnchorTrace {
             origin: AnchorOrigin::Rescue,
             contig: contig_name(source.contig_id),
             support_reference_start: source.intervals[0].reference_start,
             support_reference_end: source.intervals.last().unwrap().reference_end(),
-            physical_start: span.start as usize,
-            physical_end: span.end as usize,
-            mate: role.index() as u8 + 1,
+            reads: ReadRole::ALL.map(|r| (r == role).then(|| span.clone())),
             orientation: strand(source.orientation),
             comparison: chemistry_name(source.chemistry),
-            subsampled: false,
         });
     });
 }
@@ -264,8 +267,6 @@ pub(crate) struct PlacementTrace {
     pub(crate) scheduled_relations: usize,
     pub(crate) selected_relation: Option<String>,
     pub(crate) witnesses: Vec<WitnessTrace>,
-    /// Per selected source, in fragment order.
-    pub(crate) components: Vec<ComponentTrace>,
 }
 
 #[derive(Serialize)]
@@ -282,52 +283,25 @@ pub(crate) struct SpanTrace {
     end: u64,
     orientation: char,
     comparison: &'static str,
-    /// Physical query length and the affine bounds on total inserted/deleted bases.
-    query_length: usize,
-    gap_band: [usize; 2],
-    /// Raw query intervals in R1, R2 order for this witness's physical relation.
-    reads: [Option<WitnessReadTrace>; 2],
-}
-
-#[derive(Serialize)]
-pub(crate) struct WitnessReadTrace {
-    pub(crate) start: usize,
-    pub(crate) end: usize,
-    /// Offset of the first raw base in the component, in this mate's read direction.
-    pub(crate) component_offset: usize,
+    /// Raw cycles covered by this ungapped run, in R1 and R2 order.
+    reads: [Option<Range<u64>>; 2],
 }
 
 impl SpanTrace {
-    pub(crate) fn new(
-        source: &AlignedSource,
-        query_length: usize,
-        gap_band: [usize; 2],
-        reads: [Option<WitnessReadTrace>; 2],
-    ) -> Self {
+    pub(crate) fn new(source: &AlignedSource, run: &AlignedInterval) -> Self {
         Self {
             contig: contig_name(source.contig_id),
-            start: source.intervals[0].reference_start,
-            end: source.intervals.last().unwrap().reference_end(),
+            start: run.reference_start,
+            end: run.reference_end(),
             orientation: strand(source.orientation),
             comparison: chemistry_name(source.chemistry),
-            query_length,
-            gap_band,
-            reads,
+            reads: ReadRole::ALL.map(|r| run.read_range(r, source.orientation.reverses(r))),
         }
     }
 }
 
-#[derive(Serialize)]
-pub(crate) struct ComponentTrace {
-    pub(crate) unresolved_competitor: bool,
-    /// Immediate discovery limits on the retained anchors supporting this source.
-    pub(crate) marked_anchor_reasons: Vec<&'static str>,
-    pub(crate) unmarked_anchor_support: bool,
-    pub(crate) periodic_competitor: bool,
-}
-
-/// Search sizes of one physical interpretation. A fragment searched again
-/// with its mates separated adds them up.
+/// Number of retained projections, those on a shared span, and the
+/// physical interpretations considered for this fragment.
 pub(crate) fn searched([domains, overlap_domains, scheduled_relations]: [usize; 3]) {
     mapping(|trace| {
         let placement = trace.placement.get_or_insert_default();
@@ -337,7 +311,7 @@ pub(crate) fn searched([domains, overlap_domains, scheduled_relations]: [usize; 
     });
 }
 
-/// The witnesses that all searches of the fragment left.
+/// Selected placement and the competing placements used to compute MAPQ.
 pub(crate) fn placement(build: impl FnOnce() -> PlacementTrace) {
     mapping(|trace| {
         let value = build();
@@ -347,23 +321,8 @@ pub(crate) fn placement(build: impl FnOnce() -> PlacementTrace) {
     });
 }
 
-pub(crate) fn separated_fallback() {
-    mapping(|trace| trace.separated_fallback = true);
-}
-
-pub(crate) fn components(value: Vec<ComponentTrace>) {
-    mapping(|trace| {
-        if let Some(placement) = &mut trace.placement {
-            placement.components = value;
-        }
-    });
-}
-
 #[derive(Default, Clone, Copy, Serialize)]
 struct MaskCounts {
-    microhomology_shift: u64,
-    uncertain_extension: u64,
-    unanchored_tail: u64,
     state_dependent: u64,
 }
 
@@ -372,7 +331,7 @@ pub(crate) struct MappingGuard(u64);
 /// Always drain this worker's trace, including on a mapping error.
 pub(crate) fn begin_mapping(ordinal: u64) -> MappingGuard {
     if active() {
-        MAPPING.set(Some(Box::default()));
+        MAPPING.set(Some(MappingTrace::default()));
     }
     MappingGuard(ordinal)
 }
@@ -448,20 +407,22 @@ pub(crate) fn record(captured: &CapturedFragmentRecord<impl std::ops::Deref<Targ
         mapq_evidence: evidence.fragment,
         segments: (record.sources.iter())
             .zip(&evidence.sources)
-            .map(|(source, component)| SegmentTrace {
-                contig: contig_name(source.contig_id),
-                start: (source.intervals.iter())
-                    .map(|interval| interval.reference_start)
-                    .min()
-                    .expect("a source has intervals"),
-                end: (source.intervals.iter())
-                    .map(AlignedInterval::reference_end)
-                    .max()
-                    .expect("a source has intervals"),
-                orientation: strand(source.orientation),
-                comparison: chemistry_name(source.chemistry),
-                mapq: source.mapq,
-                evidence: *component,
+            .map(|(source, component)| {
+                let (start, end) = source
+                    .intervals
+                    .iter()
+                    .map(|interval| (interval.reference_start, interval.reference_end()))
+                    .reduce(|(lo, hi), (start, end)| (lo.min(start), hi.max(end)))
+                    .expect("a source has intervals");
+                SegmentTrace {
+                    contig: contig_name(source.contig_id),
+                    start,
+                    end,
+                    orientation: strand(source.orientation),
+                    comparison: chemistry_name(source.chemistry),
+                    mapq: source.mapq,
+                    evidence: *component,
+                }
             })
             .collect(),
         transitions: (evidence.transitions.iter())
@@ -596,7 +557,6 @@ pub(crate) fn cpg_call(
 struct TruthBlock {
     first: usize,
     length: usize,
-    contig: String,
     start: u64,
     forward: bool,
     comparison: &'static str,
@@ -605,12 +565,12 @@ struct TruthBlock {
 /// Parse `contig:start-end:strand:chemistry:CIGAR` segments joined by `;`,
 /// with `ins:N` for bases without a genomic source. The CIGAR ascends the
 /// reference; segments follow R1.
-fn parse_segments(text: &str) -> Option<Vec<TruthBlock>> {
+fn parse_segments(text: &str, fragment_len: usize) -> Option<Vec<(&str, TruthBlock)>> {
     let mut blocks = Vec::new();
     let mut query = 0_usize;
     for segment in text.split(';') {
         if let Some(length) = segment.strip_prefix("ins:") {
-            query += length.parse::<usize>().ok()?;
+            query = query.checked_add(length.parse::<usize>().ok()?)?;
             continue;
         }
         let mut fields = segment.rsplitn(5, ':');
@@ -621,54 +581,67 @@ fn parse_segments(text: &str) -> Option<Vec<TruthBlock>> {
             "DNA" => "DNA",
             _ => return None,
         };
-        let forward = fields.next()? == "+";
-        let (start, _) = fields.next()?.split_once('-')?;
-        let contig = fields.next()?;
+        let forward = match fields.next()? {
+            "+" => true,
+            "-" => false,
+            _ => return None,
+        };
+        let (start, end) = fields.next()?.split_once('-')?;
+        let contig = fields.next().filter(|name| !name.is_empty())?;
+        if !cigar.ends_with(['=', 'X', 'I', 'D']) {
+            return None;
+        }
         let mut reference = start.parse::<u64>().ok()?;
         let mut length = 0_u64;
         let mut pieces = Vec::new();
         for op in cigar.bytes() {
             match op {
                 b'0'..=b'9' => {
-                    length = length * 10 + u64::from(op - b'0');
+                    length = length.checked_mul(10)?.checked_add(u64::from(op - b'0'))?;
                     continue;
                 }
+                _ if length == 0 => return None,
                 b'=' | b'X' => {
-                    pieces.push((length as usize, Some(reference)));
-                    reference += length;
+                    pieces.push((usize::try_from(length).ok()?, Some(reference)));
+                    reference = reference.checked_add(length)?;
                 }
-                b'I' => pieces.push((length as usize, None)),
-                b'D' => reference += length,
+                b'I' => pieces.push((usize::try_from(length).ok()?, None)),
+                b'D' => reference = reference.checked_add(length)?,
                 _ => return None,
             }
             length = 0;
+        }
+        if reference != end.parse::<u64>().ok()? {
+            return None;
         }
         if !forward {
             pieces.reverse();
         }
         for (length, reference) in pieces {
             if let Some(start) = reference {
-                blocks.push(TruthBlock {
-                    first: query,
-                    length,
-                    contig: contig.to_owned(),
-                    start,
-                    forward,
-                    comparison,
-                });
+                blocks.push((
+                    contig,
+                    TruthBlock {
+                        first: query,
+                        length,
+                        start,
+                        forward,
+                        comparison,
+                    },
+                ));
             }
-            query += length;
+            query = query.checked_add(length)?;
         }
     }
-    Some(blocks)
+    (query == fragment_len).then_some(blocks)
 }
 
-struct Truth {
-    length: usize,
-    blocks: Vec<TruthBlock>,
-}
-
-fn load_truth(path: &Path) -> Result<HashMap<Vec<u8>, Truth>, String> {
+fn load_truth(path: &Path, names: &[String]) -> Result<HashMap<Vec<u8>, TrueFragment>, String> {
+    let ids: HashMap<_, _> = names
+        .iter()
+        .enumerate()
+        .map(|(id, name)| (name.as_str(), id as u64))
+        .collect();
     let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut lines = BufReader::new(MultiGzDecoder::new(file)).lines();
     let mut next = || {
@@ -689,16 +662,38 @@ fn load_truth(path: &Path) -> Result<HashMap<Vec<u8>, Truth>, String> {
     let mut truth = HashMap::new();
     while let Some(line) = next()? {
         let fields: Vec<_> = line.split('\t').collect();
-        let row = fields
+        let invalid = || format!("invalid truth row: {line}");
+        let key = fields.get(name).ok_or_else(invalid)?;
+        let length = fields
             .get(length)
-            .and_then(|n| {
-                Some(Truth {
-                    length: n.parse().ok()?,
-                    blocks: parse_segments(fields.get(segments)?)?,
-                })
-            })
-            .ok_or_else(|| format!("invalid truth row: {line}"))?;
-        truth.insert(fields[name].as_bytes().to_vec(), row);
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(invalid)?;
+        let blocks = fields
+            .get(segments)
+            .and_then(|s| parse_segments(s, length))
+            .ok_or_else(invalid)?;
+        // A missing source disqualifies the whole fragment, including
+        // otherwise usable prefixes. Resolve names once, before mapping.
+        let Some(blocks) = blocks
+            .into_iter()
+            .map(|(name, block)| Some((block, *ids.get(name)?)))
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        if !blocks.is_empty()
+            && truth
+                .insert(key.as_bytes().to_vec(), TrueFragment { length, blocks })
+                .is_some()
+        {
+            return Err(format!("duplicate read_name in truth table: {key}"));
+        }
+    }
+    if truth.is_empty() {
+        return Err(format!(
+            "no complete fragment in {} matches the reference contig names",
+            path.display()
+        ));
     }
     Ok(truth)
 }
@@ -706,24 +701,12 @@ fn load_truth(path: &Path) -> Result<HashMap<Vec<u8>, Truth>, String> {
 /// True coordinates of one fragment by position from the 5′ end of R1.
 pub(crate) struct TrueFragment {
     pub(crate) length: usize,
-    blocks: &'static [TruthBlock],
-    contigs: &'static [String],
+    blocks: Vec<(TruthBlock, u64)>,
 }
 
 impl TrueFragment {
-    pub(crate) fn find(name: &[u8]) -> Option<Self> {
-        let session = SESSION.get()?;
-        let truth = session.truth.get(name)?;
-        let contigs = session.contigs.get()?;
-        truth
-            .blocks
-            .iter()
-            .all(|b| contigs.contains(&b.contig))
-            .then_some(Self {
-                length: truth.length,
-                blocks: &truth.blocks,
-                contigs,
-            })
+    pub(crate) fn find(name: &[u8]) -> Option<&'static Self> {
+        SESSION.get()?.reference.get()?.truth.get(name)
     }
 
     /// The contig and position, if this route could observe the base there.
@@ -733,10 +716,10 @@ impl TrueFragment {
         orientation: GenomicOrientation,
         comparison: ComparisonPolicy,
     ) -> Option<(u64, u64)> {
-        let block = self
+        let (block, contig) = self
             .blocks
             .iter()
-            .find(|b| (b.first..b.first + b.length).contains(&query))?;
+            .find(|(b, _)| (b.first..b.first + b.length).contains(&query))?;
         if block.forward != (orientation == GenomicOrientation::Forward)
             || block.comparison != comparison_name(comparison)
         {
@@ -748,10 +731,7 @@ impl TrueFragment {
         } else {
             block.start + block.length as u64 - 1 - offset
         };
-        Some((
-            self.contigs.iter().position(|n| *n == block.contig)? as u64,
-            position,
-        ))
+        Some((*contig, position))
     }
 }
 
@@ -760,16 +740,10 @@ impl TrueFragment {
 /// Run `citlali` with these arguments through the production command, then add
 /// the diagnostic files to its output directory. One session per process.
 pub fn run(arguments: &[String], output: &Path, options: &Options) -> Result<(), String> {
-    let truth = options
-        .inject_truth
-        .as_deref()
-        .map(load_truth)
-        .transpose()?
-        .unwrap_or_default();
     SESSION
         .set(Session {
             enlarge: options.enlarge_budget,
-            truth,
+            truth_path: options.inject_truth.clone(),
             ..Session::default()
         })
         .map_err(|_| "a process can hold one diagnostic session")?;
@@ -790,73 +764,71 @@ fn close(writer: BufWriter<GzEncoder<File>>) -> std::io::Result<()> {
     Ok(())
 }
 
-type SiteTotals = BTreeMap<(String, u64), [u64; 2]>;
+type SiteTotals = BTreeMap<&'static str, BTreeMap<u64, [u64; 2]>>;
 
-fn read_coverage(path: &Path) -> Result<SiteTotals, String> {
+/// The coverage writer emits one row per site. Consume matching calls as we
+/// read, leaving just the sites that were absent from the coverage file.
+fn coverage_parity(path: &Path, mut calls: SiteTotals) -> Result<Value, String> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Value::Null),
+        Err(e) => return Err(format!("open {}: {e}", path.display())),
+    };
     let invalid = || format!("unexpected row in {}", path.display());
-    let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    let mut totals = SiteTotals::new();
+    let mut sites = 0_usize;
+    let mut mismatched = 0_usize;
+    let mut coverage_mu = [0_u64; 2];
+    let molecule_calls_mu = calls
+        .values()
+        .flat_map(|positions| positions.values())
+        .fold([0, 0], |a, b| [a[0] + b[0], a[1] + b[1]]);
     for line in BufReader::new(MultiGzDecoder::new(file)).lines() {
         let line = line.map_err(|e| format!("read {}: {e}", path.display()))?;
-        let fields: Vec<_> = line.split('\t').collect();
-        let [contig, start, _, _, m, u] = fields[..] else {
+        let mut fields = line.split('\t');
+        let row: [_; 7] = std::array::from_fn(|_| fields.next());
+        let [Some(contig), Some(start), Some(_), Some(_), Some(m), Some(u), None] = row else {
             return Err(invalid());
         };
         let number = |s: &str| s.parse::<u64>().map_err(|_| invalid());
-        totals.insert(
-            (contig.to_owned(), number(start)? - 1),
-            [number(m)?, number(u)?],
-        );
+        let position = number(start)?.checked_sub(1).ok_or_else(invalid)?;
+        let counts = [number(m)?, number(u)?];
+        sites += 1;
+        for (total, count) in coverage_mu.iter_mut().zip(counts) {
+            *total = total.checked_add(count).ok_or_else(invalid)?;
+        }
+        let expected = calls
+            .get_mut(contig)
+            .and_then(|positions| positions.remove(&position));
+        mismatched += usize::from(expected != Some(counts));
     }
-    Ok(totals)
-}
-
-fn coverage_parity(path: &Path, calls: &SiteTotals) -> Result<Value, String> {
-    if !path.exists() {
-        return Ok(Value::Null);
-    }
-    let coverage = read_coverage(path)?;
-    let sum = |t: &SiteTotals| {
-        t.values()
-            .fold([0, 0], |a, b| [a[0] + b[0], a[1] + b[1]])
-            .to_vec()
-    };
-    let mismatched = calls
-        .keys()
-        .chain(coverage.keys())
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .filter(|key| calls.get(*key) != coverage.get(*key))
-        .count();
+    mismatched += calls.values().map(BTreeMap::len).sum::<usize>();
     Ok(json!({
         "identical": mismatched == 0,
-        "sites": coverage.len(),
+        "sites": sites,
         "mismatched_sites": mismatched,
-        "molecule_calls_mu": sum(calls),
-        "coverage_mu": sum(&coverage),
+        "molecule_calls_mu": molecule_calls_mu,
+        "coverage_mu": coverage_mu,
     }))
 }
 
 fn write(output: &Path, options: &Options) -> Result<(), String> {
     let io = |e: std::io::Error| format!("write diagnostics in {}: {e}", output.display());
-    let mut all = collected().expect("open session");
+    // run_arguments has joined the workers. Release the collector lock before I/O
+    // and let the accumulated traces go when writing finishes or fails.
     let Collected {
-        fragments,
+        mut fragments,
         representatives,
-        calls,
+        mut calls,
         no_calls,
-    } = &mut *all;
+    } = std::mem::take(&mut *collected().expect("open session"));
     let owner = |group: u64| representatives.get(&group).copied().unwrap_or(group);
+    let mut trace = gzip(&output.join("stage_trace.jsonl.gz"))?;
     for (ordinal, f) in fragments.iter_mut() {
         f.quantification.duplicate_of = f
             .quantification
             .group
             .map(owner)
             .filter(|representative| representative != ordinal);
-    }
-
-    let mut trace = gzip(&output.join("stage_trace.jsonl.gz"))?;
-    for f in fragments.values() {
         serde_json::to_writer(&mut trace, f).map_err(|e| e.to_string())?;
         trace.write_all(b"\n").map_err(io)?;
     }
@@ -872,7 +844,8 @@ fn write(output: &Path, options: &Options) -> Result<(), String> {
     )
     .map_err(io)?;
     let mut totals = SiteTotals::new();
-    for c in calls.iter() {
+    let call_count = calls.len();
+    for c in calls {
         let ordinal = owner(c.group);
         let contig = contig_name(c.contig);
         writeln!(
@@ -886,23 +859,29 @@ fn write(output: &Path, options: &Options) -> Result<(), String> {
         )
         .map_err(io)?;
         let state = usize::from(!c.methylated);
-        totals.entry((contig.to_owned(), c.position)).or_default()[state] += 1;
+        totals
+            .entry(contig)
+            .or_default()
+            .entry(c.position)
+            .or_default()[state] += 1;
     }
     close(table).map_err(io)?;
 
-    let parity = coverage_parity(&output.join("methylation.cov.gz"), &totals)?;
     let mut summary = summarize(fragments.values());
+    drop(fragments);
+    let parity = coverage_parity(&output.join("methylation.cov.gz"), totals)?;
     summary["options"] = json!({
         "enlarge_budget": options.enlarge_budget,
         "inject_truth": options.inject_truth.is_some(),
     });
     summary["cpg_calls"] = json!({
-        "calls": calls.len(),
+        "calls": call_count,
         "no_calls": no_calls,
     });
-    summary["cov_gz_parity"] = parity.clone();
+    summary["cov_gz_parity"] = parity;
     let text = serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?;
     std::fs::write(output.join("summary.json"), text + "\n").map_err(io)?;
+    let parity = &summary["cov_gz_parity"];
     if parity["identical"] == false {
         return Err(format!(
             "molecule calls do not add up to methylation.cov.gz: {parity}"
@@ -922,8 +901,6 @@ fn summarize<'a>(fragments: impl Iterator<Item = &'a FragmentTrace>) -> Value {
     for f in fragments {
         let m = &f.mapping;
         words.add(&m.primary_words);
-        let truncated = m.primary_words.true_truncation_occurrences > 0;
-        let dropped = m.primary_words.maximal_flank_dropped_hits > 0;
         let report = f.report.as_ref();
         let limited = report.is_some_and(|r| r.search_limited);
         for (name, yes) in [
@@ -934,11 +911,12 @@ fn summarize<'a>(fragments: impl Iterator<Item = &'a FragmentTrace>) -> Value {
                 report.is_some_and(|r| r.equal_best_distinct_identity),
             ),
             ("search_limited", limited),
-            ("limited_with_true_truncation", limited && truncated),
             ("limited_by_anchor_budget", m.anchor_budget_reached),
-            ("unflagged_maximal_flank_drop", !limited && dropped),
             ("seed_limit_reached", m.seed_limit_reached),
-            ("rescue_added_anchors", m.rescued_anchors > 0),
+            (
+                "rescue_added_anchors",
+                m.anchors.iter().any(|a| a.origin == AnchorOrigin::Rescue),
+            ),
             (
                 "injected_anchors",
                 m.anchors.iter().any(|a| a.origin == AnchorOrigin::Injected),
@@ -952,9 +930,6 @@ fn summarize<'a>(fragments: impl Iterator<Item = &'a FragmentTrace>) -> Value {
         *routes
             .entry(f.quantification.route.unwrap_or("none"))
             .or_default() += 1;
-        masks.microhomology_shift += m.masked_atoms.microhomology_shift;
-        masks.uncertain_extension += m.masked_atoms.uncertain_extension;
-        masks.unanchored_tail += m.masked_atoms.unanchored_tail;
         masks.state_dependent += m.masked_atoms.state_dependent;
         let a = &f.quantification.acceptance;
         acceptance.no_close_competitor += a.no_close_competitor;
@@ -977,17 +952,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parity_distinguishes_missing_extra_and_swapped_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("methylation.cov.gz");
+        assert_eq!(
+            coverage_parity(&path, SiteTotals::new()).unwrap(),
+            Value::Null
+        );
+        let mut writer = gzip(&path).unwrap();
+        writer
+            .write_all(b"a\t1\t1\t100\t1\t0\na\t2\t2\t0\t0\t1\nb\t1\t1\t100\t1\t0\n")
+            .unwrap();
+        close(writer).unwrap();
+        // One match, one reversed state, one extra row on b, one absent on c.
+        // Equal grand totals must not conceal a discrepancy at individual sites.
+        let calls = SiteTotals::from([
+            ("a", BTreeMap::from([(0, [1, 0]), (1, [1, 0])])),
+            ("c", BTreeMap::from([(0, [0, 1])])),
+        ]);
+        assert_eq!(
+            coverage_parity(&path, calls).unwrap(),
+            json!({
+                "identical": false, "sites": 3, "mismatched_sites": 3,
+                "molecule_calls_mu": [2, 1], "coverage_mu": [2, 1],
+            })
+        );
+
+        let mut writer = gzip(&path).unwrap();
+        writer.write_all(b"a\t0\t0\t100\t1\t0\n").unwrap();
+        close(writer).unwrap();
+        assert!(coverage_parity(&path, SiteTotals::new()).is_err());
+    }
+
+    #[test]
+    fn truncated_truth_row_with_the_name_last_is_an_input_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("truth.tsv.gz");
+        let mut writer = gzip(&path).unwrap();
+        writer
+            .write_all(b"segments\ttrue_fragment_len\tread_name\nc:1-2:+:DNA:1=\t1\n")
+            .unwrap();
+        close(writer).unwrap();
+        assert!(matches!(load_truth(&path, &[]), Err(e) if e.contains("invalid truth row")));
+    }
+
+    #[test]
     fn segments_follow_the_fragment_and_cigars_follow_the_reference() {
-        let block = |first, length, start, forward, comparison| TruthBlock {
-            first,
-            length,
-            contig: "c:1".to_owned(),
-            start,
-            forward,
-            comparison,
+        let block = |first, length, start, forward, comparison| {
+            (
+                "c:1",
+                TruthBlock {
+                    first,
+                    length,
+                    start,
+                    forward,
+                    comparison,
+                },
+            )
         };
         assert_eq!(
-            parse_segments("c:1:10-20:+:C2T:4=2D3=1X2I;ins:3;c:1:50-60:-:G2A:6=1I4=").unwrap(),
+            parse_segments(
+                "c:1:10-20:+:C2T:4=2D3=1X2I;ins:3;c:1:50-60:-:G2A:6=1I4=",
+                24
+            )
+            .unwrap(),
             [
                 block(0, 4, 10, true, "C2T"),
                 block(4, 3, 16, true, "C2T"),
@@ -996,6 +1024,18 @@ mod tests {
                 block(18, 6, 50, false, "G2A"),
             ]
         );
-        assert!(parse_segments("c:1-2:+:C2T:1Z").is_none());
+        for invalid in [
+            "c:1-2:+:C2T:1Z",
+            "c:1-2:?:C2T:1=",
+            "c:1-2:+:C2T:1=5",
+            "c:1-2:+:C2T:1=0",
+            "c:1-3:+:C2T:1=",
+            "c:1-2:+:C2T:1=2I",
+            "c:1-2:+:DNA:18446744073709551616=",
+            "c:1-2:+:DNA:18446744073709551615D",
+        ] {
+            assert!(parse_segments(invalid, 1).is_none(), "{invalid}");
+        }
+        assert!(parse_segments(&format!("ins:{};c:1-2:+:DNA:1=", usize::MAX), 1).is_none());
     }
 }

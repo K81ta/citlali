@@ -22,11 +22,19 @@ The interactive HTML reports embed Apache ECharts and the data they display. Ope
 
 With the same inputs, analysis settings and CITLALI version, changing the thread count, memory budget, or output directory leaves `citlali.json` and `citlali.html` byte-for-byte identical. The CLI prints elapsed time to standard error. The reports omit runtime and memory measurements, output checksums and internal file format versions.
 
+For automated analysis, read the complete summaries in `citlali.json`. The HTML report embeds only the data its charts use. The structure of that embedded data can change between releases.
+
 In `citlali.json`, `execution_summary` names output files relative to the report directory. For `export`, `artifact` gives only the input archive’s filename. The archive stays in its original directory. The reference identity appears in `mapping_summary.reference_identity` and under **Settings** in the HTML report.
 
 ## BAM tags
 
+The BAM MAPQ describes the genomic source of that record. The JSON histogram `mapping_summary.fragment_mapq` describes complete fragments. The two can differ when alternative placements agree on only part of a molecule. The count `mapping_summary.counts.search_limited` records fragments whose search reached a work limit, irrespective of MAPQ. A search limit alone does not withhold a methylation call.
+
+MAPQ is a heuristic estimate. CITLALI checks agreement on individual cytosines separately. MAPQ 20 is used when choosing a duplicate representative and classifying strands for QC. See [placement confidence](../how-it-works.md#interpret-placement-confidence) for the scoring and counting rules.
+
 BAM uses standard SAM flags, including `0x400` for duplicates and `0x800` for supplementary alignments. Split reads can have several records. **CITLALI does not write Bismark's `XM` tag.** Use the molecular tables for methylation calls.
+
+When close alternatives disagree at a fragment end, the BAM can show a shorter alignment or an unmapped mate. If no supported stretch remains, the whole fragment is unmapped. The archive then stores no selected placement, and the fragment contributes no duplicate endpoints or methylation calls.
 
 | Tag and SAM type | Meaning |
 | --- | --- |
@@ -38,7 +46,7 @@ BAM uses standard SAM flags, including `0x400` for duplicates and `0x800` for su
 | `MD:Z` | Reference matches, mismatches and deletions for the mapped sequence |
 | `MC:Z` | CIGAR of the mapped mate's primary alignment, when available |
 | `SA:Z` | Other alignments of the same split read in SAM supplementary alignment format |
-| `ZT:i` | 1 if distinct fragment placements tied for best, otherwise 0 |
+| `ZT:i` | 1 if the reported fragment retains a supported span despite a tie between distinct best placements, otherwise 0 |
 | `ZD:Z` | Duplicate grouping status, `singleton`, `resolved_group` or `unresolved`. Use flag `0x400` to identify copies. |
 | `ZK:Z` | `component=N` on mapped records from fragments with multiple genomic sources, numbered from zero |
 

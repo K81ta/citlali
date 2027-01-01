@@ -39,23 +39,19 @@ fn gunzip(p: &Path) -> String {
     s
 }
 fn read_bam(p: &Path) -> Vec<noodles_bam::Record> {
-    let mut reader = noodles_bam::io::Reader::new(fs::File::open(p).unwrap());
-    reader.read_header().unwrap();
-    reader
-        .records()
-        .map(Result::unwrap)
-        .inspect(|r| {
-            // SAM: PAIRED, PROPER_PAIR, MUNMAP, MREVERSE, READ1, READ2
-            assert_eq!(r.flags().bits() & 0xeb, 0);
-            assert!(r.mate_reference_sequence_id().is_none());
-            assert!(r.mate_alignment_start().is_none());
-            assert_eq!(r.template_length(), 0);
-            assert!(r
-                .data()
-                .get(&noodles_sam::alignment::record::data::field::Tag::MATE_CIGAR)
-                .is_none());
-        })
-        .collect()
+    let records = bam::records(p);
+    for r in &records {
+        // SAM: PAIRED, PROPER_PAIR, MUNMAP, MREVERSE, READ1, READ2
+        assert_eq!(r.flags().bits() & 0xeb, 0);
+        assert!(r.mate_reference_sequence_id().is_none());
+        assert!(r.mate_alignment_start().is_none());
+        assert_eq!(r.template_length(), 0);
+        assert!(r
+            .data()
+            .get(&noodles_sam::alignment::record::data::field::Tag::MATE_CIGAR)
+            .is_none());
+    }
+    records
 }
 fn report(root: &Path, dir: &str) -> serde_json::Value {
     serde_json::from_slice(&fs::read(root.join(dir).join("citlali.json")).unwrap()).unwrap()
@@ -767,8 +763,16 @@ fn retained_non_cpg_cannot_resolve_a_paralog_for_methylation() {
         assert_eq!(records.len(), 3);
         for name in ["first", "short", "next"] {
             let record = records.iter().find(|r| r.name().unwrap() == name).unwrap();
-            assert_eq!(record.reference_sequence_id().transpose().unwrap(), Some(0));
-            assert_eq!(record.flags().is_reverse_complemented(), reverse);
+            assert_eq!(record.flags().is_unmapped(), paralog);
+            assert_eq!(
+                record.reference_sequence_id().transpose().unwrap(),
+                (!paralog).then_some(0)
+            );
+            assert_eq!(
+                record.flags().is_reverse_complemented(),
+                !paralog && reverse
+            );
+            assert_eq!(record.cigar().is_empty(), paralog);
             assert_eq!(
                 record.mapping_quality().unwrap().get(),
                 if paralog { 0 } else { 60 }

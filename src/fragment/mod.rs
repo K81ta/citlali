@@ -17,20 +17,6 @@ use adapters::MateAdapter;
 
 pub(super) const ADAPTER_MIN_ALIGNED_BASES: usize = 6;
 
-/// Raw observations for a position in fragment order. For separated mates
-/// the placement query concatenates the two observed spans, without padding.
-pub(crate) fn observation_offsets(
-    position: usize,
-    length: usize,
-    [first, second]: [usize; 2],
-) -> [Option<usize>; 2] {
-    let opposed = length - 1 - position;
-    [
-        (position < first).then_some(position),
-        (opposed < second).then_some(opposed),
-    ]
-}
-
 /// Where 3′ lengths start.
 #[derive(
     Debug,
@@ -54,7 +40,7 @@ pub enum End3p {
 
 /// The bases of each read that its own two end settings keep. A base of the
 /// other mate at the same place of the fragment has its own settings.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(crate) struct FragmentEndMask([(u64, u64); 2]);
 
 impl FragmentEndMask {
@@ -129,8 +115,8 @@ pub(crate) struct FragmentInterpretation {
 }
 
 impl FragmentInterpretation {
-    /// The DNA mapper verifies this overlap before accepting it.
-    /// The original open geometry remains available for fallback.
+    /// Evaluate this possible DNA overlap alongside placements for which
+    /// the physical length is still unknown.
     pub(crate) fn take_provisional_dna(&mut self) -> Option<usize> {
         self.provisional_dna.take()
     }
@@ -147,6 +133,27 @@ impl FragmentInterpretation {
 
     pub(crate) fn length(self) -> Option<usize> {
         self.extent.length()
+    }
+
+    /// The overlap measures the spacing of the supplied 5′ origins. Either
+    /// origin can be internal after preprocessing. Open the ends only for
+    /// distinct flanks on both sides. A single tail or uncalled padding is
+    /// consistent with read-through. Compare in sequencing orientation,
+    /// using only differences that survive both C/T and G/A conversion.
+    /// An independently detected adapter always takes precedence.
+    pub(crate) fn resolve_ends(mut self, raw: FragmentView<'_>) -> Self {
+        let purine = |base| definite_base(base).map(|b| matches!(b, b'A' | b'G'));
+        if let FragmentExtent::Direct(n) | FragmentExtent::Reference(n) = self.extent
+            && let Some(r2) = raw.read(ReadRole::R2)
+            && let [Some(a), Some(b)] = [raw.r1(), r2].map(|r| r.sequence().get(n..))
+            && a.iter()
+                .zip(b)
+                .take(ADAPTER_MIN_ALIGNED_BASES)
+                .any(|(&x, &y)| matches!((purine(x), purine(y)), (Some(i), Some(j)) if i != j))
+        {
+            self.extent = FragmentExtent::Open;
+        }
+        self
     }
 
     /// Only a direct overlap can be withdrawn: a repeat shared by both inner
@@ -206,14 +213,7 @@ impl<'a> FragmentInterpreter<'a> {
         fragment: FragmentView<'_>,
         scratch: &mut OverlapScratch,
     ) -> FragmentInterpretation {
-        let (extent, provisional_dna) = physical::infer::<true>(fragment, self.adapters, scratch);
-        FragmentInterpretation {
-            extent,
-            provisional_dna,
-            primer_lengths: self.primer_lengths,
-            trim_lengths_3p: self.trim_lengths_3p,
-            end_3p: self.end_3p,
-        }
+        self.interpret_mode::<true>(fragment, scratch)
     }
 
     #[cfg(test)]
@@ -226,7 +226,15 @@ impl<'a> FragmentInterpreter<'a> {
         fragment: FragmentView<'_>,
         scratch: &mut OverlapScratch,
     ) -> FragmentInterpretation {
-        let (extent, provisional_dna) = physical::infer::<false>(fragment, self.adapters, scratch);
+        self.interpret_mode::<false>(fragment, scratch)
+    }
+
+    fn interpret_mode<const METH: bool>(
+        &self,
+        fragment: FragmentView<'_>,
+        scratch: &mut OverlapScratch,
+    ) -> FragmentInterpretation {
+        let (extent, provisional_dna) = physical::infer::<METH>(fragment, self.adapters, scratch);
         FragmentInterpretation {
             extent,
             provisional_dna,

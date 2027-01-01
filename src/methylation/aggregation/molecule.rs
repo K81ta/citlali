@@ -1,6 +1,8 @@
 //! Direct FragmentRecord methylation evidence and site reduction.
 mod non_conversion;
+use crate::report::{qc::GroupSizes, Histogram};
 pub(crate) use non_conversion::NonConversion;
+#[cfg(test)]
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -16,17 +18,17 @@ use crate::methylation::{
 };
 use crate::reference::CanonicalReference;
 use crate::runtime::external_sort::{
-    ExternalSortConfig, ExternalSortError, ExternalSorter, SortEncoder, SortRecordCodec,
-    SpillDiskTracker,
+    ExternalSortConfig, ExternalSorter, SortEncoder, SortRecordCodec, SpillDiskTracker,
 };
-use crate::runtime::memory::{vec_bytes, MemoryAccount, MemoryBudget, MemoryCredit, MemoryError};
+use crate::runtime::memory::{vec_bytes, Capacity, MemoryError};
 
 use super::call_records::{CallRecords, GroupCalls, Item, Locus};
 use super::coverage::{CoverageWriter, TableStats};
 use super::cpg_counts::{canonical_cpg, CpgCounts};
+use super::decode::RowDecoder;
 use super::fragment_length::{LengthBin, LengthCpg};
 use super::mbias::{MbiasAccumulator, MbiasData};
-use super::pat::{PatOutput, PatStats};
+use super::pat::{PatOutput, PatStats, Pattern};
 use super::{BismarkCoverageConfig, ContigCursor, MethylationSiteKey};
 
 // ln(19) in Q32: a provisional equal-prior 95% odds threshold.
@@ -208,6 +210,7 @@ pub struct ChemistryEvidenceCounts {
     pub g2a_u: u64,
 }
 
+#[cfg(test)]
 impl ChemistryEvidenceCounts {
     fn add(&mut self, chemistry: Conversion, direction: EvidenceDirection) {
         let count = match (chemistry, direction) {
@@ -227,25 +230,13 @@ pub struct RawCycleEvidence {
     pub r2: [ChemistryEvidenceCounts; 3],
 }
 
-impl RawCycleEvidence {
-    pub(super) fn add(&mut self, other: Self) {
-        let totals = self.r1.iter_mut().chain(&mut self.r2);
-        for (total, counts) in totals.zip(other.r1.into_iter().chain(other.r2)) {
-            total.c2t_m += counts.c2t_m;
-            total.c2t_u += counts.c2t_u;
-            total.g2a_m += counts.g2a_m;
-            total.g2a_u += counts.g2a_u;
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct MethylationDetails {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub non_conversion: Option<NonConversion>,
     pub context_calls: ContextBreakdown,
     /// CpG cytosines by molecule depth. The strands count separately.
-    pub site_depth_histogram: BTreeMap<u64, u64>,
+    pub site_depth_histogram: Histogram,
     pub cpg_coverage: CpgCoverage,
 }
 
@@ -281,18 +272,13 @@ impl CpgCoverage {
 /// The calls on each contig, in reference order.
 pub(crate) struct ContigCalls {
     pub(crate) calls: Vec<ContextBreakdown>,
-    _credit: MemoryCredit,
 }
 
 impl ContigCalls {
-    fn new(contigs: usize, all_sites: bool, memory: &MemoryBudget) -> Result<Self, String> {
-        let credit = memory
-            .reserve_now(contigs.saturating_mul(size_of::<ContextBreakdown>()))
-            .map_err(|error| error.to_string())?;
-        Ok(Self {
+    fn new(contigs: usize, all_sites: bool) -> Self {
+        Self {
             calls: vec![ContextBreakdown::counting_sites(all_sites); contigs],
-            _credit: credit,
-        })
+        }
     }
 }
 
@@ -332,6 +318,7 @@ pub(super) enum EvidenceDirection {
     Unmethylated,
 }
 
+#[cfg(test)]
 pub(super) fn add_cycle_evidence(
     table: &mut BTreeMap<u64, RawCycleEvidence>,
     raw: RawObservationKey,
@@ -369,23 +356,12 @@ fn observation_direction(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RawMethylationEvidence {
-    quality: u8,
-    direction: EvidenceDirection,
-}
-
-fn signed_weight(observations: impl Iterator<Item = RawMethylationEvidence>) -> i128 {
-    observations
-        .map(|observation| {
-            let weight = i128::from(PHRED_WEIGHT_Q32[usize::from(observation.quality)]);
-            if observation.direction == EvidenceDirection::Methylated {
-                weight
-            } else {
-                -weight
-            }
-        })
-        .sum()
+fn signed_weight(quality: u8, direction: EvidenceDirection) -> i128 {
+    let weight = i128::from(PHRED_WEIGHT_Q32[usize::from(quality)]);
+    match direction {
+        EvidenceDirection::Methylated => weight,
+        EvidenceDirection::Unmethylated => -weight,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -430,6 +406,14 @@ pub(super) enum MolecularState {
 }
 
 impl MolecularState {
+    fn pat_base(self) -> Option<u8> {
+        match self {
+            Self::Methylated => Some(b'C'),
+            Self::Unmethylated => Some(b'T'),
+            Self::NoCall => None,
+        }
+    }
+
     fn from_weight(weight: i128) -> Self {
         if weight >= CALL_THRESHOLD_Q32 {
             Self::Methylated
@@ -462,6 +446,15 @@ impl MolecularState {
 struct TileCalls {
     tile: Tile,
     calls: Vec<(Site, MolecularState)>,
+}
+
+impl TileCalls {
+    fn read(row: &mut RowDecoder<'_>) -> Result<Self, String> {
+        Ok(Self {
+            tile: row.take()?,
+            calls: row.list(|r| r.take())?,
+        })
+    }
 }
 
 /// Numbers of calls, in the order of `MolecularState`.
@@ -500,45 +493,98 @@ impl MolecularEvidence {
         }
     }
 
+    pub(crate) fn decode(bytes: &[u8], capacity: Capacity) -> Result<Self, String> {
+        let mut row = RowDecoder::new(bytes, capacity.limit_bytes());
+        let result = Self {
+            totals: row.list(|r| r.take())?,
+            tiles: row.list(TileCalls::read)?,
+            length_bin: row.take()?,
+            pat_contig: row.take()?,
+        };
+        row.finish()?;
+        Ok(result)
+    }
+
+    #[cfg(test)]
     fn new(weights: &mut [WeightedSite], all_sites: bool) -> Self {
+        Self::reduce(weights, all_sites, usize::MAX).unwrap()
+    }
+
+    fn reduce(
+        weights: &mut [WeightedSite],
+        all_sites: bool,
+        available: usize,
+    ) -> Result<Self, String> {
         // Molecules can be scored before duplicate selection. Multiple
         // correspondences to a single cytosine always belong in the same call.
         weights.sort_unstable_by_key(|row| (row.tile, row.site));
-        let mut totals = Vec::<ContigTotals>::with_capacity(usize::from(!weights.is_empty()));
-        let mut tiles = Vec::new();
+        // Size the outer vectors together, then charge each tile before
+        // allocating its calls. No per-tile size table or second site count.
+        let keep = |site: Site| all_sites || site.context == CytosineContext::Cg;
+        let mut contigs = 0usize;
+        let mut batches = 0usize;
+        let mut previous = None;
         for chunk in weights.chunk_by(|a, b| a.tile == b.tile) {
-            let tile = chunk[0].tile;
-            if totals.last().is_none_or(|last| last.contig != tile.contig) {
-                totals.push(ContigTotals {
-                    contig: tile.contig,
-                    contexts: Default::default(),
-                    cpy: [0; 2],
-                });
+            let contig = Some(chunk[0].tile.contig);
+            contigs += usize::from(previous != contig);
+            previous = contig;
+            batches += usize::from(chunk.iter().any(|row| keep(row.site)));
+        }
+        let mut required = contigs
+            .saturating_mul(size_of::<ContigTotals>())
+            .saturating_add(batches.saturating_mul(size_of::<TileCalls>()));
+        let check = |requested_bytes| {
+            if requested_bytes > available {
+                return Err(MemoryError::MemoryRequestTooLarge {
+                    requested_bytes,
+                    limit_bytes: available,
+                }
+                .to_string());
             }
-            let counts = totals.last_mut().expect("just pushed");
-            let mut calls = Vec::new();
-            for rows in chunk.chunk_by(|a, b| a.site == b.site) {
-                let weight = rows.iter().map(|row| row.weight).sum();
-                let (site, call) = (rows[0].site, MolecularState::from_weight(weight));
-                counts.contexts[site.context as usize][call as usize] += 1;
-                let cpy = rows[0].is_cpy;
-                counts.cpy[0] += u32::from(cpy && call == MolecularState::Methylated);
-                counts.cpy[1] += u32::from(cpy && call == MolecularState::Unmethylated);
-                if all_sites || site.context == CytosineContext::Cg {
-                    calls.push((site, call));
+            Ok(())
+        };
+        check(required)?;
+        let mut totals = Vec::with_capacity(contigs);
+        let mut tiles = Vec::with_capacity(batches);
+        for contig in weights.chunk_by(|a, b| a.tile.contig == b.tile.contig) {
+            let mut counts = ContigTotals {
+                contig: contig[0].tile.contig,
+                contexts: Default::default(),
+                cpy: [0; 2],
+            };
+            for chunk in contig.chunk_by(|a, b| a.tile == b.tile) {
+                let sites = || chunk.chunk_by(|a, b| a.site == b.site);
+                let n = sites().filter(|rows| keep(rows[0].site)).count();
+                required =
+                    required.saturating_add(n.saturating_mul(size_of::<(Site, MolecularState)>()));
+                check(required)?;
+                let mut calls = Vec::with_capacity(n);
+                for rows in sites() {
+                    let weight = rows.iter().map(|row| row.weight).sum();
+                    let (site, call) = (rows[0].site, MolecularState::from_weight(weight));
+                    counts.contexts[site.context as usize][call as usize] += 1;
+                    if rows[0].is_cpy && call != MolecularState::NoCall {
+                        counts.cpy[call as usize] += 1;
+                    }
+                    if keep(site) {
+                        calls.push((site, call));
+                    }
+                }
+                if !calls.is_empty() {
+                    tiles.push(TileCalls {
+                        tile: chunk[0].tile,
+                        calls,
+                    });
                 }
             }
-            if calls.is_empty() {
-                continue;
-            }
-            tiles.push(TileCalls { tile, calls });
+            totals.push(counts);
         }
-        Self {
+        Ok(Self {
             totals,
             tiles,
             length_bin: None,
             pat_contig: None,
-        }
+        })
     }
 
     fn pat_calls(&self) -> impl Iterator<Item = (u64, u8)> {
@@ -549,11 +595,7 @@ impl MolecularEvidence {
                 if site.context != CytosineContext::Cg {
                     return None;
                 }
-                let base = match call {
-                    MolecularState::Methylated => b'C',
-                    MolecularState::Unmethylated => b'T',
-                    MolecularState::NoCall => return None,
-                };
+                let base = call.pat_base()?;
                 let pos =
                     canonical_cpg(batch.tile.start + u64::from(site.offset), site.orientation);
                 Some((pos, base))
@@ -580,52 +622,9 @@ impl SortRecordCodec<TileCalls> for EvidenceCodec {
         calls: &TileCalls,
         out: &mut SortEncoder<'_>,
     ) -> Result<(), postcard::Error> {
-        out.postcard(calls)
+        // The tile is already encoded in the sort key.
+        out.postcard(&calls.calls)
     }
-
-    fn decode_record(&self, encoded: &[u8]) -> Result<TileCalls, String> {
-        postcard::from_bytes(encoded).map_err(|error| error.to_string())
-    }
-}
-
-#[derive(Debug)]
-pub(crate) enum EvidenceError {
-    Invalid(String),
-    Resource(MemoryError),
-}
-
-impl From<EvidenceError> for String {
-    fn from(error: EvidenceError) -> Self {
-        match error {
-            EvidenceError::Invalid(message) => message,
-            EvidenceError::Resource(error) => error.to_string(),
-        }
-    }
-}
-
-impl From<EvidenceError> for crate::fragment_record::artifact::ArtifactError {
-    fn from(error: EvidenceError) -> Self {
-        match error {
-            EvidenceError::Invalid(message) => Self::Invalid(message),
-            EvidenceError::Resource(error) => Self::Resource(error),
-        }
-    }
-}
-
-/// Turns one record at a time into evidence, away from the ordered consumer.
-pub(crate) struct EvidenceBuilder<'a> {
-    reference: &'a CanonicalReference,
-    settings: MethylationSettings,
-    /// The 3′ lengths of trim and then of ignore.
-    three_prime: [([u64; 2], End3p); 2],
-    cpg_only: bool,
-    all_sites: bool,
-    pat: bool,
-    length_bins: bool,
-    confidence_rejected_fragments: u64,
-    mbias: Option<MbiasAccumulator>,
-    weights: Vec<WeightedSite>,
-    weights_credit: MemoryAccount,
 }
 
 /// Where the site calls are added up.
@@ -639,17 +638,24 @@ enum CpgStore<'a> {
 pub struct MolecularMethylationConsumer<'a> {
     reference: &'a CanonicalReference,
     coverage: BismarkCoverageConfig,
-    builder: EvidenceBuilder<'a>,
+    settings: MethylationSettings,
+    /// The 3′ lengths of trim and then of ignore.
+    three_prime: [([u64; 2], End3p); 2],
+    confidence_rejected_fragments: u64,
+    mbias: Option<MbiasAccumulator<'a>>,
+    weights: Vec<WeightedSite>,
     non_conversion: Option<NonConversion>,
     contig_calls: ContigCalls,
     cpgs: CpgStore<'a>,
     /// The site calls that do not go to the CpG array.
     sorter: ExternalSorter<'a, TileCalls, EvidenceCodec>,
-    memory: &'a MemoryBudget,
+    /// Equal, independent shares for evidence, site storage and each QC sort.
+    column: Capacity,
+    extra_output_bytes: usize,
+    depths: GroupSizes<'a>,
     calibration: Option<CallRecords<'a>>,
     pat: Option<PatOutput<'a>>,
     length_cpg: Option<Box<LengthCpg>>,
-    _length_cpg_credit: Option<MemoryCredit>,
 }
 
 impl<'a> MolecularMethylationConsumer<'a> {
@@ -659,23 +665,42 @@ impl<'a> MolecularMethylationConsumer<'a> {
         ends: FragmentEndIntervals,
         ignore_end_3p: End3p,
         external_sort: &ExternalSortConfig,
-        memory: &'a MemoryBudget,
+        memory: &Capacity,
         spill_tracker: &'a SpillDiskTracker,
     ) -> Result<Self, String> {
-        let sorter = ExternalSorter::new(EvidenceCodec, external_sort, memory, spill_tracker)
+        // The array and sorted tiles are alternative representations. The
+        // rank for PAT is shared with the array and is included only once.
+        let fixed = reference
+            .contigs()
+            .len()
+            .checked_mul(size_of::<ContextBreakdown>())
+            .and_then(|bytes| {
+                bytes.checked_add(if coverage.fragment_length_methylation_path.is_some() {
+                    size_of::<LengthCpg>()
+                } else {
+                    0
+                })
+            })
+            .ok_or("methylation counter size overflow")?;
+        let available = memory.after(fixed)?;
+        let columns = 3
+            + usize::from(coverage.mbias_report)
+            + usize::from(coverage.pat_root.is_some())
+            + usize::from(coverage.calibration_calls.is_some());
+        let share = available.share(columns)?;
+        let depths = GroupSizes::new(external_sort, &share, spill_tracker)?;
+        let sorter = ExternalSorter::new(EvidenceCodec, external_sort, &share, spill_tracker)
             .map_err(|error| error.to_string())?;
         let pat = coverage
             .pat_root
             .as_ref()
             .map(|root| {
-                let mut config = external_sort.clone();
-                config.temp_root.set_file_name("pat-sort");
                 PatOutput::new(
                     reference,
                     root.join("methylation.pat.gz"),
                     coverage.compression_level,
-                    &config,
-                    memory,
+                    external_sort,
+                    &share,
                     spill_tracker,
                 )
             })
@@ -683,24 +708,22 @@ impl<'a> MolecularMethylationConsumer<'a> {
         let calibration = coverage
             .calibration_calls
             .as_ref()
-            .map(|_| CallRecords::new(external_sort, memory, spill_tracker))
+            .map(|_| CallRecords::new(external_sort, &share, spill_tracker))
             .transpose()?;
         let mbias = coverage
             .mbias_report
-            .then(|| MbiasAccumulator::new(memory, 0));
-        let length_cpg_credit = coverage
+            .then(|| MbiasAccumulator::new(external_sort, &share, spill_tracker))
+            .transpose()?;
+        let length_cpg = coverage
             .fragment_length_methylation_path
             .as_ref()
-            .map(|_| memory.reserve_now(std::mem::size_of::<LengthCpg>()))
-            .transpose()
-            .map_err(|error| error.to_string())?;
-        let length_cpg = length_cpg_credit.as_ref().map(|_| Box::default());
+            .map(|_| Box::default());
         let all_sites = coverage.cx_report_path.is_some();
         Ok(Self {
             reference,
             non_conversion: (!coverage.cpg_only)
                 .then(|| NonConversion::new(coverage.non_conversion_filter)),
-            contig_calls: ContigCalls::new(reference.contigs().len(), all_sites, memory)?,
+            contig_calls: ContigCalls::new(reference.contigs().len(), all_sites),
             // A calibration quantifies a small sample many times, which is
             // cheaper to sort than to look up in all CpGs of the reference.
             cpgs: if all_sites || coverage.cpg_only {
@@ -708,48 +731,47 @@ impl<'a> MolecularMethylationConsumer<'a> {
             } else {
                 CpgStore::Undecided
             },
-            builder: EvidenceBuilder {
-                reference,
-                settings: MethylationSettings {
-                    ignore: ends.ignore,
-                    ignore_3p: ends.ignore_3p,
-                    end_3p: ignore_end_3p,
-                    end_excluded_bases: ends.methylation_exclusion(),
-                    end_excluded_bases_3p: ends.methylation_exclusion_3p(),
-                },
-                three_prime: [
-                    (ends.trim_3p.0.map(u64::from), ends.end_3p),
-                    (ends.ignore_3p.0.map(u64::from), ignore_end_3p),
-                ],
-                cpg_only: coverage.cpg_only,
-                all_sites,
-                pat: pat.is_some(),
-                length_bins: length_cpg.is_some(),
-                confidence_rejected_fragments: 0,
-                mbias,
-                weights: Vec::new(),
-                weights_credit: MemoryAccount::new(memory, 0),
+            settings: MethylationSettings {
+                ignore: ends.ignore,
+                ignore_3p: ends.ignore_3p,
+                end_3p: ignore_end_3p,
+                end_excluded_bases: ends.methylation_exclusion(),
+                end_excluded_bases_3p: ends.methylation_exclusion_3p(),
             },
+            three_prime: [
+                (ends.trim_3p.0.map(u64::from), ends.end_3p),
+                (ends.ignore_3p.0.map(u64::from), ignore_end_3p),
+            ],
+            confidence_rejected_fragments: 0,
+            mbias,
+            weights: Vec::new(),
             coverage,
             sorter,
-            memory,
+            column: share,
+            extra_output_bytes: 0,
+            depths,
             calibration,
             pat,
             length_cpg,
-            _length_cpg_credit: length_cpg_credit,
         })
     }
 
     pub(crate) fn settings(&self) -> MethylationSettings {
-        self.builder.settings
+        self.settings
     }
 
-    pub(crate) fn fork_builder(&self) -> EvidenceBuilder<'a> {
-        self.builder.fork(self.memory)
+    // The input and search workspaces have closed before opening any
+    // table writers. PAT and coverage write in sequence.
+    pub(crate) fn output_capacity(&mut self, capacity: Capacity) {
+        self.extra_output_bytes = capacity.limit_bytes();
     }
 
-    pub(crate) fn builder(&mut self) -> &mut EvidenceBuilder<'a> {
-        &mut self.builder
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let array = match &self.cpgs {
+            CpgStore::Array(counts) => counts.retained_bytes(),
+            _ => 0,
+        };
+        array + vec_bytes(&self.contig_calls.calls) + vec_bytes(&self.weights)
     }
 }
 
@@ -768,37 +790,11 @@ fn mate_keys(
     })
 }
 
-impl EvidenceBuilder<'_> {
-    /// A builder with the same settings and its own counts, charged to `memory`.
-    pub(crate) fn fork(&self, memory: &MemoryBudget) -> Self {
-        self.fork_with_reserve(memory, 0)
-    }
-
-    pub(crate) fn fork_with_reserve(&self, memory: &MemoryBudget, reserve: usize) -> Self {
-        let mbias = self.mbias.as_ref();
-        Self {
-            confidence_rejected_fragments: 0,
-            mbias: mbias.map(|_| MbiasAccumulator::new(memory, reserve)),
-            weights: Vec::new(),
-            weights_credit: MemoryAccount::new(memory, reserve),
-            ..*self
-        }
-    }
-
-    /// Adds the counts of a fork.
-    pub(crate) fn join(&mut self, fork: Self) -> Result<(), String> {
-        self.confidence_rejected_fragments += fork.confidence_rejected_fragments;
-        match (&mut self.mbias, fork.mbias) {
-            (Some(total), Some(counts)) => total.append(counts).map_err(|e| e.to_string()),
-            _ => Ok(()),
-        }
-    }
-
+impl MolecularMethylationConsumer<'_> {
     pub(crate) fn prepare<B: std::ops::Deref<Target = [u8]>>(
         &mut self,
         record: &FragmentRecord<B>,
-    ) -> Result<MolecularEvidence, EvidenceError> {
-        let mut mbias = self.mbias.as_mut();
+    ) -> Result<MolecularEvidence, String> {
         let weights = &mut self.weights;
         weights.clear();
         // The bases of one source without a close competitor all count, even if
@@ -810,17 +806,24 @@ impl EvidenceBuilder<'_> {
         #[cfg(feature = "diagnostics")]
         let mut acceptance = crate::diagnostics::AcceptanceTally::new(record);
         let end_mask = record.end_mask(self.settings.end_excluded_bases, &self.three_prime);
-        // The fragment length, for each read that reaches the far end of the fragment.
-        let reached_length = ReadRole::ALL.map(|role| {
-            let read = record.raw_read(role)?;
-            let length = record.physical.fragment_length?;
-            (length <= read.sequence.len() as u64).then_some(length)
+        // M-bias also counts excluded bases, from either end of a read
+        // that reached the far end of the fragment.
+        let mut mbias = self.mbias.as_mut().map(|report| {
+            (
+                report,
+                ReadRole::ALL.map(|role| {
+                    let length = record.physical.fragment_length?;
+                    (length <= record.raw_read(role)?.sequence.len() as u64).then_some(length)
+                }),
+            )
         });
         let mut contigs = ContigCursor::new(self.reference);
 
         // A whole pattern represents one independent source.
         let pat_contig = match &record.sources[..] {
-            [source] if self.pat && !record.equal_best_distinct_identity => Some(source.contig_id),
+            [source] if self.pat.is_some() && !record.equal_best_distinct_identity => {
+                Some(source.contig_id)
+            }
             _ => None,
         };
         for source in &record.sources {
@@ -834,9 +837,7 @@ impl EvidenceBuilder<'_> {
                 ChemistryComparison::G2A => Conversion::G2A,
                 ChemistryComparison::Dna => continue,
             };
-            let contig = contigs
-                .get(source.contig_id)
-                .map_err(EvidenceError::Invalid)?;
+            let contig = contigs.get(source.contig_id)?;
             let steps = ReadRole::ALL.map(|role| if orientation.reverses(role) { -1 } else { 1 });
             let certain = source.intervals.iter().filter(|i| i.is_certain());
             for (interval, index) in certain
@@ -861,49 +862,39 @@ impl EvidenceBuilder<'_> {
                 }
                 let Some(ClassifiedContext { context, is_cpy }) =
                     classified_context(self.reference, contig, reference_coordinate, chemistry)
-                        .map_err(|error| EvidenceError::Invalid(error.to_string()))?
+                        .map_err(|error| error.to_string())?
                 else {
                     continue;
                 };
 
                 // A calibration reports native CpG calls only.
-                if self.cpg_only && context != CytosineContext::Cg {
+                if self.coverage.cpg_only && context != CytosineContext::Cg {
                     continue;
                 }
 
-                let observed = keys.map(|key| {
-                    let key = key?;
-                    let raw = record.raw_observation(key)?;
-                    let direction = observation_direction(&raw, orientation, chemistry)?;
+                let mut weight = 0;
+                for key in keys.into_iter().flatten() {
+                    let mate = key.role.index();
+                    if !retained[mate] && mbias.is_none() {
+                        continue;
+                    }
+                    let Some(raw) = record.raw_observation(key) else {
+                        continue;
+                    };
+                    let Some(direction) = observation_direction(&raw, orientation, chemistry)
+                    else {
+                        continue;
+                    };
                     // FASTQ input and artifact decoding both validate the range.
                     debug_assert!((33..=126).contains(&raw.quality));
-                    let quality = raw.quality - 33;
-                    Some((key, RawMethylationEvidence { quality, direction }))
-                });
-
-                if let Some(report) = &mut mbias {
-                    for &(key, RawMethylationEvidence { direction, quality }) in
-                        observed.iter().flatten()
+                    let signed = signed_weight(raw.quality - 33, direction);
+                    if retained[mate] {
+                        weight += signed;
+                    }
+                    if let Some((report, lengths)) = &mut mbias
+                        && signed.abs() >= CALL_THRESHOLD_Q32
                     {
-                        if !observation_can_call(quality) {
-                            continue;
-                        }
-                        report
-                            .observe(key, context, chemistry, direction)
-                            .map_err(EvidenceError::Resource)?;
-                        if let Some(length) = reached_length[key.role.index()]
-                            && let Some(far_offset) = length
-                                .checked_sub(1)
-                                .and_then(|end| end.checked_sub(key.raw_offset))
-                        {
-                            let position = RawObservationKey {
-                                raw_offset: far_offset,
-                                ..key
-                            };
-                            report
-                                .observe_far_end(position, context, chemistry, direction)
-                                .map_err(EvidenceError::Resource)?;
-                        }
+                        report.observe(key, context, chemistry, direction, lengths[mate])?;
                     }
                 }
                 if terminal_excluded {
@@ -925,16 +916,28 @@ impl EvidenceBuilder<'_> {
                     },
                     context,
                 };
-                let kept = observed
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|(key, observation)| {
-                        retained[key.role.index()].then_some(observation)
-                    });
+                if weights.len() == weights.capacity() {
+                    // The old allocation can remain live until the new one is filled.
+                    let old = vec_bytes(weights);
+                    let max = (self.column.limit_bytes() - old) / size_of::<WeightedSite>();
+                    let next = weights.len().saturating_mul(2).max(4).min(max);
+                    if next <= weights.len() {
+                        return Err(MemoryError::MemoryRequestTooLarge {
+                            requested_bytes: old.saturating_add(
+                                (weights.len() + 1).saturating_mul(size_of::<WeightedSite>()),
+                            ),
+                            limit_bytes: self.column.limit_bytes(),
+                        }
+                        .to_string());
+                    }
+                    weights
+                        .try_reserve_exact(next - weights.len())
+                        .map_err(|e| e.to_string())?;
+                }
                 weights.push(WeightedSite {
                     tile,
                     site,
-                    weight: signed_weight(kept),
+                    weight,
                     is_cpy,
                 });
             }
@@ -945,17 +948,13 @@ impl EvidenceBuilder<'_> {
             self.confidence_rejected_fragments += 1;
         }
         // Reduction can only decrease the number of calls in any u32 counter.
-        u32::try_from(weights.len()).map_err(|_| {
-            EvidenceError::Invalid("too many weighted observations in one fragment".into())
-        })?;
-        let mut molecular = MolecularEvidence::new(weights, self.all_sites);
-        // Keep scratch between records only when the worker has room for it.
-        if self.weights_credit.ensure(vec_bytes(weights)).is_err() {
-            *weights = Vec::new();
-            self.weights_credit.ensure(0).expect("release scratch");
-        }
+        u32::try_from(weights.len())
+            .map_err(|_| "too many weighted observations in one fragment".to_owned())?;
+        let available = self.column.limit_bytes() - vec_bytes(weights);
+        let mut molecular =
+            MolecularEvidence::reduce(weights, self.coverage.cx_report_path.is_some(), available)?;
         molecular.pat_contig = pat_contig;
-        if self.length_bins {
+        if self.length_cpg.is_some() {
             molecular.length_bin = Some(LengthBin::of(record.physical.fragment_length));
         }
         Ok(molecular)
@@ -963,9 +962,16 @@ impl EvidenceBuilder<'_> {
 }
 
 impl<'a> MolecularMethylationConsumer<'a> {
+    pub(crate) fn evidence_capacity(&self) -> Capacity {
+        self.column
+    }
+
     /// Coordinate grouping knows this upper bound before it emits any winners.
     /// Ungrouped records stream directly to push_group without a hint.
     pub(crate) fn set_eligible_fragments(&mut self, count: u64) -> Result<(), String> {
+        // The grouped pass decodes one representative in the space used by
+        // weights and reduced evidence during ordered projection.
+        self.weights = Vec::new();
         // A complete CpG report already visits every reference CpG. Otherwise
         // sort the observed tiles below one eligible fragment per ten CpGs.
         if matches!(self.cpgs, CpgStore::Undecided)
@@ -990,26 +996,30 @@ impl<'a> MolecularMethylationConsumer<'a> {
         };
         let item = match representative {
             Some(evidence) => {
-                let sites = evidence
-                    .tiles
-                    .iter()
-                    .flat_map(|batch| {
-                        batch
-                            .calls
-                            .iter()
-                            .filter(|(site, _)| site.context == CytosineContext::Cg)
-                            .map(move |(site, state)| {
-                                (
-                                    Locus(
-                                        batch.tile.contig,
-                                        batch.tile.start + u64::from(site.offset),
-                                        site.orientation,
-                                    ),
-                                    *state as u8,
-                                )
-                            })
-                    })
-                    .collect();
+                let calls = evidence.tiles.iter().flat_map(|batch| {
+                    batch
+                        .calls
+                        .iter()
+                        .filter(|(site, _)| site.context == CytosineContext::Cg)
+                        .map(move |(site, state)| {
+                            (
+                                Locus(
+                                    batch.tile.contig,
+                                    batch.tile.start + u64::from(site.offset),
+                                    site.orientation,
+                                ),
+                                *state as u8,
+                            )
+                        })
+                });
+                let count = calls.clone().count();
+                let live = vec_bytes(&self.weights)
+                    .saturating_add(evidence.heap_bytes())
+                    .saturating_add(key.len())
+                    .saturating_add(count.saturating_mul(size_of::<(Locus, u8)>()));
+                self.column.check(live).map_err(|e| e.to_string())?;
+                let mut sites = Vec::with_capacity(count);
+                sites.extend(calls);
                 Item::Calls(GroupCalls {
                     representative: ordinal,
                     sites,
@@ -1030,11 +1040,6 @@ impl<'a> MolecularMethylationConsumer<'a> {
             && qc.exclude(&evidence.totals)?
         {
             return Ok(());
-        }
-        if let Some(pat) = &mut self.pat
-            && let Some(contig) = evidence.pat_contig
-        {
-            pat.push_molecule(contig, evidence.pat_calls())?;
         }
         // Calls are already reduced once per CpG after mate overlap and
         // representative selection. The site reducer only adds their finalized states.
@@ -1059,11 +1064,21 @@ impl<'a> MolecularMethylationConsumer<'a> {
         }
         if let CpgStore::Undecided = self.cpgs {
             let rank = self.pat.as_ref().map(|pat| &pat.rank);
-            self.cpgs = match CpgCounts::new(self.reference, rank, self.memory)? {
+            self.cpgs = match CpgCounts::new(self.reference, rank, &self.column)? {
                 Some(counts) => CpgStore::Array(counts),
                 None => CpgStore::Sorter,
             };
         }
+        let mut pattern = match (self.pat.as_mut(), evidence.pat_contig) {
+            (Some(pat), Some(contig)) if matches!(self.cpgs, CpgStore::Array(_)) => {
+                Some((pat, contig, Pattern::default()))
+            }
+            (Some(pat), Some(contig)) => {
+                pat.push_molecule(contig, evidence.pat_calls())?;
+                None
+            }
+            _ => None,
+        };
         for batch in evidence.tiles {
             #[cfg(feature = "diagnostics")]
             for &(site, call) in &batch.calls {
@@ -1072,27 +1087,23 @@ impl<'a> MolecularMethylationConsumer<'a> {
             if let CpgStore::Array(counts) = &mut self.cpgs {
                 for (site, call) in batch.calls {
                     let position = batch.tile.start + u64::from(site.offset);
-                    counts.add(batch.tile.contig, position, site.orientation, call)?;
+                    let canonical = canonical_cpg(position, site.orientation);
+                    let ordinal =
+                        counts.add(batch.tile.contig, canonical, site.orientation, call)?;
+                    if let Some((_, _, pattern)) = &mut pattern
+                        && let Some(base) = call.pat_base()
+                    {
+                        pattern.add(canonical, ordinal, base)?;
+                    }
                 }
                 continue;
             }
             self.sorter.push(batch).map_err(|error| error.to_string())?;
         }
+        if let Some((pat, contig, pattern)) = pattern {
+            pat.push_pattern(contig, pattern)?;
+        }
         Ok(())
-    }
-
-    pub(crate) fn spill(&mut self) -> Result<(), ExternalSortError> {
-        self.sorter.spill()
-    }
-
-    /// The optional gzip encoders keep compressor states and buffers of their own.
-    fn report_writer_bytes(&self) -> usize {
-        const WRITER_BYTES: usize = 512 * 1024;
-        let reports = [
-            &self.coverage.cx_report_path,
-            &self.coverage.cpg_report_path,
-        ];
-        reports.into_iter().flatten().count() * WRITER_BYTES
     }
 
     pub fn finish(self) -> Result<MolecularMethylationMetrics, String> {
@@ -1105,59 +1116,77 @@ impl<'a> MolecularMethylationConsumer<'a> {
         output_threads: usize,
     ) -> Result<MolecularMethylationMetrics, String> {
         let output_threads = output_threads.max(1);
-        let report_writers = match self.report_writer_bytes() {
-            0 => None,
-            bytes => Some(
-                self.sorter
-                    .reserve_for_sink(bytes)
-                    .map_err(|error| error.to_string())?,
-            ),
-        };
         let coverage = self.coverage;
-        let sort_headroom = self.sorter.spilled_finish_headroom_bytes();
-        let writer = CoverageWriter::create(
-            self.reference,
-            &coverage,
-            output_threads,
-            self.memory,
-            sort_headroom,
-        )
-        .map_err(|error| error.to_string())?;
-        let mut reducer = Reducer::new(writer, &mut self.contig_calls.calls);
-        let result = match self.cpgs {
-            CpgStore::Array(counts) => counts.finish(|key, calls| reducer.publish(key, calls)),
+        self.weights = Vec::new();
+        // Each completed QC column retains at most its dense quarter.
+        // The evidence vector is gone, then the site store and depth sort
+        // close before deferred table compression and PAT begin.
+        let column = self.column.limit_bytes();
+        let freed_qc = column - column / 4;
+        let mbias = self
+            .mbias
+            .take()
+            .map(MbiasAccumulator::into_data)
+            .transpose()?;
+        let during = self
+            .extra_output_bytes
+            .checked_add(column)
+            .and_then(|n| n.checked_add(usize::from(mbias.is_some()) * freed_qc))
+            .ok_or("table workspace overflow")?;
+        let after = during
+            .checked_add(column)
+            .and_then(|n| n.checked_add(freed_qc))
+            .ok_or("table workspace overflow")?;
+        let during = Capacity::new(during).map_err(|e| e.to_string())?;
+        // Only sorted calls need a tile accumulator. It coexists with one
+        // borrowed sort row and the table streams until the last site is sent.
+        let (during, counts) = if matches!(self.cpgs, CpgStore::Sorter) {
+            (during.after(TileCounts::BYTES)?, TileCounts::new())
+        } else {
+            (during, TileCounts::default())
+        };
+        let after = Capacity::new(after).map_err(|e| e.to_string())?;
+        if let Some(pat) = &mut self.pat {
+            pat.set_output_capacity(after);
+        }
+        let writer =
+            CoverageWriter::create(self.reference, &coverage, output_threads, &during, &after)
+                .map_err(|error| error.to_string())?;
+        let mut reducer = Reducer::new(writer, &mut self.contig_calls.calls, self.depths, counts);
+        match self.cpgs {
+            CpgStore::Array(counts) => {
+                drop(self.sorter);
+                counts.finish(|key, calls| reducer.publish(key, calls))
+            }
             CpgStore::Undecided | CpgStore::Sorter => self
                 .sorter
-                .finish(|batch| reducer.push_calls(batch))
+                .finish_borrowed(|key, _, payload| reducer.push_calls(key, payload))
                 .map_err(|error| error.to_string()),
-        };
-        if let Err(error) = result {
-            // Dropping `reducer` drops all open `TableWriter`s (joining their
-            // background threads and removing their `.partial` files).
-            drop(reducer);
-            return Err(error);
-        }
+        }?;
         reducer.finish()?;
         let Reducer {
             writer,
             site_depth_histogram,
             covered_cpgs,
+            counts,
             ..
         } = reducer;
-        let mut context_calls = ContextBreakdown::counting_sites(self.builder.all_sites);
+        drop(counts);
+        let mut context_calls = ContextBreakdown::counting_sites(coverage.cx_report_path.is_some());
         for calls in &self.contig_calls.calls {
             context_calls.add(*calls);
         }
         // A calibration does not report coverage.
-        let cpg_coverage = if self.builder.cpg_only {
+        let cpg_coverage = if coverage.cpg_only {
             CpgCoverage::default()
         } else {
             let reference_cpgs = self.reference.cpg_count().map_err(|e| e.to_string())?;
             CpgCoverage::new(reference_cpgs, covered_cpgs)
         };
+        let site_depth_histogram = site_depth_histogram.finish()?;
         let coverage_stats = writer.finish().map_err(|error| error.to_string())?;
         let mut metrics = MolecularMethylationMetrics {
-            confidence_rejected_fragments: self.builder.confidence_rejected_fragments,
+            confidence_rejected_fragments: self.confidence_rejected_fragments,
             ..Default::default()
         };
         if let Some(report) = self.length_cpg {
@@ -1170,7 +1199,6 @@ impl<'a> MolecularMethylationConsumer<'a> {
             )?;
             metrics.fragment_length_methylation = Some(path);
         }
-        drop(report_writers);
         metrics.cx_report = coverage_stats.cx_report;
         metrics.cpg_report = coverage_stats.cpg_report;
         metrics.merged_coverage = coverage_stats.merged_coverage;
@@ -1190,7 +1218,7 @@ impl<'a> MolecularMethylationConsumer<'a> {
         metrics.details.cpg_coverage = cpg_coverage;
         metrics.contig_calls = Some(self.contig_calls);
         metrics.pat = self.pat.map(|pat| pat.finish(output_threads)).transpose()?;
-        metrics.mbias = self.builder.mbias.map(MbiasAccumulator::into_data);
+        metrics.mbias = mbias;
         Ok(metrics)
     }
 }
@@ -1200,13 +1228,15 @@ impl<'a> MolecularMethylationConsumer<'a> {
 #[derive(Default)]
 struct TileCounts {
     slots: Box<[u16]>,
-    rows: Vec<(Site, [u64; 3])>,
+    rows: Vec<(Site, [u64; 2])>,
 }
 
 impl TileCounts {
     const ORIENTATIONS: usize = 2;
     const CONTEXTS: usize = 4;
     const KEYS: usize = TILE_SIZE as usize * Self::ORIENTATIONS * Self::CONTEXTS;
+
+    const BYTES: usize = Self::KEYS * (size_of::<u16>() + size_of::<(Site, [u64; 2])>());
 
     fn slot(site: Site) -> usize {
         let (strand, context) = (site.orientation as usize, site.context as usize);
@@ -1216,7 +1246,7 @@ impl TileCounts {
     fn new() -> Self {
         Self {
             slots: vec![0; Self::KEYS].into_boxed_slice(),
-            rows: Vec::new(),
+            rows: Vec::with_capacity(Self::KEYS),
         }
     }
 
@@ -1224,18 +1254,18 @@ impl TileCounts {
         const { assert!(TileCounts::KEYS <= u16::MAX as usize + 1) };
         let slot = &mut self.slots[Self::slot(site)];
         let i = usize::from(*slot);
-        if i < self.rows.len() && self.rows[i].0 == site {
-            self.rows[i].1[call as usize] += 1;
-        } else {
-            // Every tile has at most 1,024 offsets x 2 orientations x 4 contexts.
+        // The row itself records that a molecule reached this site. NoCall
+        // must create a row (depth zero), but its multiplicity is in the totals.
+        if i >= self.rows.len() || self.rows[i].0 != site {
             *slot = self.rows.len() as u16;
-            let mut counts = [0; 3];
-            counts[call as usize] = 1;
-            self.rows.push((site, counts));
+            self.rows.push((site, [0; 2]));
+        }
+        if call != MolecularState::NoCall {
+            self.rows[usize::from(*slot)].1[call as usize] += 1;
         }
     }
 
-    fn drain(&mut self) -> impl Iterator<Item = (Site, [u64; 3])> {
+    fn drain(&mut self) -> impl Iterator<Item = (Site, [u64; 2])> {
         self.rows.sort_unstable_by_key(|row| row.0);
         self.rows.drain(..)
     }
@@ -1247,36 +1277,57 @@ struct Reducer<'a, 'stats> {
     writer: CoverageWriter<'a>,
     tile: Option<Tile>,
     counts: TileCounts,
-    site_depth_histogram: BTreeMap<u64, u64>,
+    site_depth_histogram: GroupSizes<'a>,
     /// CpGs with a methylated or unmethylated call on each strand.
     covered_cpgs: [u64; 2],
 }
 impl<'a, 'stats> Reducer<'a, 'stats> {
-    fn new(writer: CoverageWriter<'a>, contig_calls: &'stats mut [ContextBreakdown]) -> Self {
+    fn new(
+        writer: CoverageWriter<'a>,
+        contig_calls: &'stats mut [ContextBreakdown],
+        site_depth_histogram: GroupSizes<'a>,
+        counts: TileCounts,
+    ) -> Self {
         Self {
             contig_calls,
             writer,
             tile: None,
-            counts: TileCounts::new(),
-            site_depth_histogram: BTreeMap::new(),
+            counts,
+            site_depth_histogram,
             covered_cpgs: [0; 2],
         }
     }
 
-    fn select_tile(&mut self, tile: Tile) -> Result<(), String> {
+    fn push_calls(&mut self, key: &[u8], payload: &[u8]) -> Result<(), String> {
+        let ([contig, start], []) = key.as_chunks::<8>() else {
+            return Err("invalid methylation tile key".into());
+        };
+        let tile = Tile {
+            contig: u64::from_be_bytes(*contig),
+            start: u64::from_be_bytes(*start),
+        };
+        if tile.contig >= self.contig_calls.len() as u64 || !tile.start.is_multiple_of(TILE_SIZE) {
+            return Err("invalid methylation tile".into());
+        }
         if self.tile != Some(tile) {
             self.finish()?;
             self.tile = Some(tile);
         }
-        Ok(())
-    }
-
-    fn push_calls(&mut self, batch: TileCalls) -> Result<(), String> {
-        self.select_tile(batch.tile)?;
-        for (site, call) in batch.calls {
+        // Decode straight into the accumulator. A reduced molecule has
+        // at most one call for each distinct site in this tile.
+        let mut row = RowDecoder::new(payload, 0);
+        let count: usize = row.take()?;
+        if count > TileCounts::KEYS {
+            return Err("too many calls in methylation tile".into());
+        }
+        for _ in 0..count {
+            let (site, call): (Site, MolecularState) = row.take()?;
+            if u64::from(site.offset) >= TILE_SIZE {
+                return Err("invalid methylation site offset".into());
+            }
             self.counts.add(site, call);
         }
-        Ok(())
+        row.finish()
     }
 
     fn finish(&mut self) -> Result<(), String> {
@@ -1287,9 +1338,7 @@ impl<'a, 'stats> Reducer<'a, 'stats> {
         let mut counts = std::mem::take(&mut self.counts);
         let result = counts
             .drain()
-            .try_for_each(|(site, [methylated, unmethylated, _])| {
-                self.publish(tile.key(site), [methylated, unmethylated])
-            });
+            .try_for_each(|(site, calls)| self.publish(tile.key(site), calls));
         self.counts = counts;
         result
     }
@@ -1301,17 +1350,23 @@ impl<'a, 'stats> Reducer<'a, 'stats> {
         [methylated, unmethylated]: [u64; 2],
     ) -> Result<(), String> {
         let depth = methylated + unmethylated;
-        let covered = u64::from(depth != 0);
-        let calls = self.contig_calls[key.contig_id as usize].get_mut(key.context);
-        *calls.callable_sites.as_mut().expect("counted context") += covered;
         if key.context == CytosineContext::Cg {
-            *self.site_depth_histogram.entry(depth).or_default() += 1;
-            self.covered_cpgs[key.genomic_orientation as usize] += covered;
+            self.site_depth_histogram.add(depth)?;
+        }
+        // The complete CpG table supplies its own zero rows from the
+        // reference. No other table emits a site without an M or U call.
+        let Some(depth) = std::num::NonZeroU64::new(depth) else {
+            return Ok(());
+        };
+        let calls = self.contig_calls[key.contig_id as usize].get_mut(key.context);
+        *calls.callable_sites.as_mut().expect("counted context") += 1;
+        if key.context == CytosineContext::Cg {
+            self.covered_cpgs[key.genomic_orientation as usize] += 1;
         }
         if key.context == CytosineContext::Unresolved {
             return Ok(());
         }
-        self.writer.write_site(key, methylated, unmethylated)
+        self.writer.write_site(key, methylated, unmethylated, depth)
     }
 }
 
@@ -1356,6 +1411,18 @@ mod tests {
             row(0, 2, q),
             row(0, 2, -q),
         ];
+        let expected = size_of::<ContigTotals>()
+            + size_of::<TileCalls>()
+            + 3 * size_of::<(Site, MolecularState)>();
+        assert!(MolecularEvidence::reduce(&mut rows, true, expected - 1).is_err());
+        let full = MolecularEvidence::reduce(&mut rows, true, expected).unwrap();
+        assert_eq!(full.heap_bytes(), expected);
+        let bytes = postcard::to_allocvec(&full).unwrap();
+        assert_eq!(
+            MolecularEvidence::decode(&bytes, Capacity::new(expected).unwrap()).unwrap(),
+            full
+        );
+        assert!(MolecularEvidence::decode(&bytes, Capacity::new(expected - 1).unwrap()).is_err());
         let single = MolecularEvidence::new(&mut rows, false);
         assert_eq!(single.totals[0].cpy, [1, 1]);
         assert_eq!(single.totals[0].contexts[2], [1, 1, 1]);
@@ -1392,6 +1459,10 @@ mod tests {
         use GenomicOrientation::{Forward, Reverse};
         use MolecularState::{Methylated, NoCall, Unmethylated};
         let mut dense = TileCounts::new();
+        assert_eq!(
+            std::mem::size_of_val(&*dense.slots) + vec_bytes(&dense.rows),
+            TileCounts::BYTES
+        );
         for tile in 0..12 {
             let mut oracle = BTreeMap::<Site, [u64; 3]>::new();
             let offsets: Vec<u16> = match tile % 4 {
@@ -1422,7 +1493,10 @@ mod tests {
             }
             assert_eq!(
                 dense.drain().collect::<Vec<_>>(),
-                oracle.into_iter().collect::<Vec<_>>()
+                oracle
+                    .into_iter()
+                    .map(|(site, [m, u, _])| (site, [m, u]))
+                    .collect::<Vec<_>>()
             );
         }
     }
@@ -1448,20 +1522,17 @@ mod tests {
     fn two_subthreshold_observations_can_support_one_call() {
         assert!(!observation_can_call(8));
         assert!(observation_can_call(9));
-        let observation = Some(RawMethylationEvidence {
-            quality: 8,
-            direction: EvidenceDirection::Methylated,
-        });
-        assert_eq!(
-            MolecularState::from_weight(signed_weight(observation.into_iter())),
-            MolecularState::NoCall
-        );
-        assert_eq!(
-            MolecularState::from_weight(signed_weight(
-                [observation, observation].into_iter().flatten()
-            )),
-            MolecularState::Methylated
-        );
+        for (direction, expected) in [
+            (EvidenceDirection::Methylated, MolecularState::Methylated),
+            (
+                EvidenceDirection::Unmethylated,
+                MolecularState::Unmethylated,
+            ),
+        ] {
+            let weight = signed_weight(8, direction);
+            assert_eq!(MolecularState::from_weight(weight), MolecularState::NoCall);
+            assert_eq!(MolecularState::from_weight(weight + weight), expected);
+        }
     }
 
     #[test]
@@ -1475,7 +1546,7 @@ mod tests {
         assert!(reference.cpg_count().is_err());
 
         let run = |config| {
-            let memory = MemoryBudget::new(64 * 1024 * 1024).unwrap();
+            let memory = Capacity::new(64 * 1024 * 1024).unwrap();
             let spill = SpillDiskTracker::new();
             let sort = ExternalSortConfig {
                 temp_root: temp.path().join("sort"),
@@ -1522,7 +1593,7 @@ mod tests {
         std::fs::write(&fasta, ">first\nCGA\n>last\nACG\n").unwrap();
         crate::reference::test_support::prepare_reference_base(&fasta, &root).unwrap();
         let reference = CanonicalReference::open(&root).unwrap();
-        let memory = MemoryBudget::new(64 * 1024 * 1024).unwrap();
+        let memory = Capacity::new(64 * 1024 * 1024).unwrap();
         let spill = SpillDiskTracker::new();
         let sort = ExternalSortConfig {
             temp_root: temp.path().join("sort"),
@@ -1595,7 +1666,7 @@ mod tests {
         let reference = CanonicalReference::open(&root).unwrap();
         let cpgs = reference.cpg_count().unwrap();
         assert_eq!(cpgs, 4 * 10_010 + 6);
-        assert!(cpgs as usize * 16 > SMALL / 3);
+        assert!(cpgs as usize * 32 > SMALL / 3);
 
         // Cytosines in reference order.
         let mut cytosines = Vec::new();
@@ -1649,7 +1720,7 @@ mod tests {
             config.pat_root = (bytes != SMALL).then(|| out.clone());
             config.cx_report_path = cx.then(|| temp.path().join("cx.gz"));
             config.compression_level = 1;
-            let memory = MemoryBudget::new(bytes).unwrap();
+            let memory = Capacity::new(bytes).unwrap();
             let spill = SpillDiskTracker::new();
             let sort = ExternalSortConfig {
                 temp_root: temp.path().join("sort"),
@@ -1711,7 +1782,7 @@ mod tests {
             assert_eq!(matches!(consumer.cpgs, CpgStore::Sorter), !array, "{name}");
             // The report writer has no room next to the small sorter.
             if bytes == SMALL {
-                memory.grow_to(2 * SMALL);
+                consumer.output_capacity(Capacity::new(SMALL).unwrap());
             }
             let metrics = consumer.finish().unwrap();
             assert_eq!(spill.high_water_bytes() > 0, bytes == SMALL, "{name}");
@@ -1722,7 +1793,7 @@ mod tests {
                 .map(|file| (file.file_name(), std::fs::read(file.path()).unwrap()))
                 .collect();
             drop(metrics.contig_calls);
-            assert_eq!(memory.snapshot().current_bytes, 0);
+            assert_eq!(spill.live_bytes(), 0);
             let details = serde_json::to_value(&metrics.details).unwrap();
             (files, details, serde_json::to_value(per_contig).unwrap())
         };
@@ -1797,11 +1868,18 @@ mod tests {
         let reference = CanonicalReference::open(&root).unwrap();
         let path = temp.path().join("calls.gz");
         let config = BismarkCoverageConfig::cpg(Some(path.clone()));
-        let memory = MemoryBudget::new(1024 * 1024).unwrap();
-        let writer = CoverageWriter::create(&reference, &config, 1, &memory, 0).unwrap();
+        let memory = Capacity::new(1024 * 1024).unwrap();
+        let writer = CoverageWriter::create(&reference, &config, 1, &memory, &memory).unwrap();
         let mut per_contig = [ContextBreakdown::counting_sites(true)];
         let mut totals = StateCounts::default();
-        let mut reducer = Reducer::new(writer, &mut per_contig);
+        let spill = SpillDiskTracker::new();
+        let config = ExternalSortConfig {
+            temp_root: temp.path().to_owned(),
+            merge_fan_in: 2,
+            run_budget_divisor: 4,
+        };
+        let sizes = GroupSizes::new(&config, &memory, &spill).unwrap();
+        let mut reducer = Reducer::new(writer, &mut per_contig, sizes, TileCounts::new());
         // Two molecules independently contribute a completed call at the
         // same coordinate as the molecules below.
         let tile = Tile {
@@ -1813,6 +1891,21 @@ mod tests {
             orientation: GenomicOrientation::Forward,
             context: CytosineContext::Cg,
         };
+        // A malformed sort row must fail before an invalid offset can
+        // index the accumulator. None of these rows contributes a call.
+        let key = [0; 16];
+        assert!(reducer.push_calls(&key[..15], &[0]).is_err());
+        assert!(reducer.push_calls(&key, &[1]).is_err());
+        assert!(reducer.push_calls(&key, &[0, 0]).is_err());
+        let oversized = postcard::to_allocvec(&(TileCounts::KEYS + 1)).unwrap();
+        assert!(reducer.push_calls(&key, &oversized).is_err());
+        let invalid = Site {
+            offset: TILE_SIZE as u16,
+            ..site
+        };
+        let outside = postcard::to_allocvec(&vec![(invalid, MolecularState::Methylated)]).unwrap();
+        assert!(reducer.push_calls(&key, &outside).is_err());
+
         // The same site is reached twice in the first molecule. Its
         // observations cross the threshold together and count only once.
         let next = Tile {
@@ -1837,9 +1930,10 @@ mod tests {
         };
         add(&packed);
         let mut batches = packed.tiles.into_iter();
-        reducer.push_calls(batches.next().unwrap()).unwrap();
-        reducer
-            .push_calls(TileCalls {
+        let mut sorter = ExternalSorter::new(EvidenceCodec, &config, &memory, &spill).unwrap();
+        sorter.push(batches.next().unwrap()).unwrap();
+        sorter
+            .push(TileCalls {
                 tile,
                 calls: vec![(site, MolecularState::Unmethylated)],
             })
@@ -1854,20 +1948,25 @@ mod tests {
             &[(40, Methylated), (40, Unmethylated)],
         ] {
             let weights = molecule.iter().map(|&(quality, direction)| {
-                let observation = RawMethylationEvidence { quality, direction };
-                weighted(tile, site, signed_weight(std::iter::once(observation)))
+                weighted(tile, site, signed_weight(quality, direction))
             });
             let evidence = MolecularEvidence::new(&mut weights.collect::<Vec<_>>(), false);
             add(&evidence);
-            reducer
-                .push_calls(evidence.tiles.into_iter().next().unwrap())
+            sorter
+                .push(evidence.tiles.into_iter().next().unwrap())
                 .unwrap();
         }
-        reducer.push_calls(batches.next().unwrap()).unwrap();
+        sorter.push(batches.next().unwrap()).unwrap();
         assert!(batches.next().is_none());
+        sorter
+            .finish_borrowed(|key, _, payload| reducer.push_calls(key, payload))
+            .unwrap();
         reducer.finish().unwrap();
-        let depths = std::mem::take(&mut reducer.site_depth_histogram);
-        assert_eq!(depths, BTreeMap::from([(1, 1), (4, 1)]));
+        let depths = reducer.site_depth_histogram.finish().unwrap();
+        assert_eq!(
+            serde_json::to_value(depths).unwrap(),
+            serde_json::json!({"1":1,"4":1})
+        );
         assert_eq!(reducer.covered_cpgs, [2, 0]);
         reducer.writer.finish().unwrap();
         // Without the call that did not come from evidence.

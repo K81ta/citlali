@@ -1,4 +1,4 @@
-use super::contigs::{base_count, valid_sam_reference_name, ContigAccumulator, ContigRecord};
+use super::contigs::{base_count, valid_sam_reference_name, ContigRecord};
 use super::contract::{write_manifest, Manifest, ARTIFACT_FORMAT_VERSION, BASES_PATH};
 use super::cpg_rank::RankWriter;
 use super::error::{invalid, resource, Result};
@@ -92,7 +92,7 @@ pub fn prepare_reference_with_components(
         components.search_spaces(),
     )?;
     #[cfg(unix)]
-    sync_artifact_directories(workspace.path())?;
+    sync_artifact_directories(workspace.path(), components.search_spaces())?;
     let reference_id = reference.reference_id().to_owned();
     let contig_count = reference.contigs().len() as u64;
     let base_count = reference.base_count();
@@ -128,17 +128,15 @@ fn write_canonical_artifact(input: &Path, root: &Path, include_cpg_rank: bool) -
 }
 
 #[cfg(unix)]
-fn sync_artifact_directories(root: &Path) -> Result<()> {
+fn sync_artifact_directories(root: &Path, spaces: &[crate::search::SearchSpace]) -> Result<()> {
     use crate::runtime::publish::sync_directory;
 
     sync_directory(&root.join("reference"))?;
-    for space in crate::search::SearchSpace::ALL {
-        let component = root.join("search").join(space.directory_name());
-        if component.is_dir() {
-            sync_directory(&component)?;
-        }
+    let search = root.join("search");
+    for space in spaces {
+        sync_directory(&search.join(space.directory_name()))?;
     }
-    sync_directory(&root.join("search"))?;
+    sync_directory(&search)?;
     sync_directory(root)?;
     Ok(())
 }
@@ -166,13 +164,7 @@ fn parse_fasta_streaming(
     let mut contigs = Vec::new();
     const _: () = assert!(SEQUENCE_BLOCK.is_multiple_of(super::cpg_rank::RANK_BLOCK as usize));
     let mut block = [0; SEQUENCE_BLOCK];
-    let mut flush = |codes: &[u8], rank: &mut Option<&mut RankWriter>| -> Result<()> {
-        bases.push_codes(codes)?;
-        if let Some(writer) = rank.as_mut() {
-            writer.push_codes(codes)?;
-        }
-        Ok(())
-    };
+    let mut normalized = [0; SEQUENCE_BLOCK];
     let mut until_check = 0;
 
     while let Some(name) = read_contig_name(&mut reader)? {
@@ -180,7 +172,17 @@ fn parse_fasta_streaming(
             return Err(invalid(format!("duplicate contig ID: {name}")));
         }
 
-        let mut contig = ContigAccumulator::new(name);
+        let mut m5 = md5::Context::new();
+        let mut length = 0u64;
+        let mut flush = |codes: &[u8], uppercase: &[u8]| -> Result<()> {
+            m5.consume(uppercase);
+            bases.push_codes(codes)?;
+            if let Some(writer) = rank.as_mut() {
+                writer.push_codes(codes)?;
+            }
+            length += codes.len() as u64;
+            Ok(())
+        };
         let mut used = 0;
         let mut line_start = true;
         loop {
@@ -198,12 +200,11 @@ fn parse_fasta_streaming(
                 if code == 0 {
                     return Err(invalid(format!("invalid FASTA base byte: 0x{base:02x}")));
                 }
-                // Feed the digest's byte batch directly while normalizing.
-                contig.push(uppercase);
+                normalized[used] = uppercase;
                 block[used] = code;
                 used += 1;
                 if used == block.len() {
-                    flush(&block, &mut rank)?;
+                    flush(&block, &normalized)?;
                     used = 0;
                 }
                 len += 1;
@@ -226,18 +227,30 @@ fn parse_fasta_streaming(
             }
             until_check = until_check.saturating_sub(consumed);
         }
-        flush(&block[..used], &mut rank)?;
-        let record = contig.finish(contigs.len() as u64, base_count(&contigs))?;
-        if let Some(writer) = rank.as_mut() {
-            writer.finish_contig(&record.name)?;
+        if used != 0 {
+            flush(&block[..used], &normalized[..used])?;
         }
-        contigs.push(record);
+        if length == 0 {
+            return Err(invalid(format!("FASTA contig {name} has no sequence")));
+        }
+        if let Some(writer) = rank.as_mut() {
+            writer.finish_contig(&name)?;
+        }
+        contigs.push(ContigRecord {
+            internal_id: contigs.len() as u64,
+            name,
+            base_offset: base_count(&contigs),
+            base_length: length,
+            m5: m5.finalize().into(),
+        });
     }
 
     if contigs.is_empty() {
         return Err(invalid("FASTA contains no contig header"));
     }
 
+    drop(seen);
+    contigs.shrink_to_fit();
     Ok(contigs)
 }
 
@@ -269,7 +282,16 @@ fn read_contig_name(reader: &mut impl BufRead) -> Result<Option<String>> {
             break;
         }
     }
-    validate_contig_name(&name).map(Some)
+    if name.is_empty() {
+        return Err(invalid("FASTA header is missing a contig ID"));
+    }
+    if !valid_sam_reference_name(&name) {
+        return Err(invalid("FASTA contig ID is not a valid SAM reference name"));
+    }
+    name.shrink_to_fit();
+    Ok(Some(
+        String::from_utf8(name).expect("validated SAM reference names are ASCII"),
+    ))
 }
 
 fn open_fasta(path: &Path) -> Result<Box<dyn BufRead + Send>> {
@@ -292,18 +314,6 @@ fn open_fasta(path: &Path) -> Result<Box<dyn BufRead + Send>> {
         .map_err(|e| crate::runtime::input_file_error("FASTA", path, e).into())
 }
 
-fn validate_contig_name(name: &[u8]) -> Result<String> {
-    if name.is_empty() {
-        return Err(invalid("FASTA header is missing a contig ID"));
-    }
-    if !valid_sam_reference_name(name) {
-        return Err(invalid("FASTA contig ID is not a valid SAM reference name"));
-    }
-    Ok(std::str::from_utf8(name)
-        .expect("validated SAM reference names are ASCII")
-        .to_owned())
-}
-
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
@@ -318,7 +328,7 @@ pub(crate) mod test_support {
         let manifest = write_canonical_artifact(input, output, false)?;
         write_manifest(output, &manifest)?;
         #[cfg(unix)]
-        sync_artifact_directories(output)?;
+        sync_artifact_directories(output, &[])?;
         Ok(())
     }
 }
@@ -357,6 +367,29 @@ mod tests {
             md5::compute(normalized.as_bytes()).0
         );
         assert_eq!(reference.packed_bases().last().unwrap() & 15, 0);
+    }
+
+    #[test]
+    fn complete_blocks_keep_digest_and_pending_nibble_across_contigs() {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("input.fa");
+        let root = dir.path().join("out");
+        let block = "aCgT".repeat(SEQUENCE_BLOCK / 4);
+        fs::write(&fasta, format!(">one\nc\n>two\n{block}\n>three\ng\n")).unwrap();
+        test_support::prepare_reference_base(&fasta, &root).unwrap();
+        let reference = super::super::CanonicalReference::open(&root).unwrap();
+        let normalized = block.to_ascii_uppercase();
+        assert_eq!(
+            reference.contigs()[1].m5,
+            md5::compute(normalized.as_bytes()).0
+        );
+        assert_eq!(
+            reference
+                .sequence_by_internal_id(1, 0, SEQUENCE_BLOCK as u64)
+                .unwrap(),
+            normalized.as_bytes()
+        );
+        assert_eq!(reference.sequence_by_internal_id(2, 0, 1).unwrap(), b"G");
     }
 
     #[test]

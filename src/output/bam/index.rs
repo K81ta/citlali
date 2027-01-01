@@ -1,7 +1,6 @@
 //! BAM index selection for FragmentRecord output.
 
-use std::error::Error;
-use std::fmt;
+use super::BamOutputError;
 
 use crate::reference::CanonicalReference;
 
@@ -32,21 +31,12 @@ impl BamIndexKind {
     }
 }
 
-#[derive(Debug)]
-pub enum OutputError {
-    Reference(String),
-}
-
-impl fmt::Display for OutputError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Reference(message) => write!(f, "BAM reference projection failed: {message}"),
-        }
+pub fn choose_index_kind(reference: &CanonicalReference) -> Result<BamIndexKind, BamOutputError> {
+    if reference.contigs().len() > i32::MAX as usize {
+        return Err(BamOutputError::Configuration(
+            "too many reference sequences for BAM".into(),
+        ));
     }
-}
-impl Error for OutputError {}
-
-pub fn choose_index_kind(reference: &CanonicalReference) -> Result<BamIndexKind, OutputError> {
     choose_index_kind_for_lengths(
         reference
             .contigs()
@@ -57,12 +47,12 @@ pub fn choose_index_kind(reference: &CanonicalReference) -> Result<BamIndexKind,
 
 fn choose_index_kind_for_lengths<'a>(
     contigs: impl IntoIterator<Item = (&'a str, u64)>,
-) -> Result<BamIndexKind, OutputError> {
+) -> Result<BamIndexKind, BamOutputError> {
     let mut max_length = 0_u64;
     for (name, base_length) in contigs {
         i32::try_from(base_length).map_err(|_| {
-            OutputError::Reference(format!(
-                "contig {name} length {base_length} exceeds BAM signed 32-bit reference length"
+            BamOutputError::Configuration(format!(
+                "BAM reference projection failed: contig {name} length {base_length} exceeds BAM signed 32-bit reference length"
             ))
         })?;
         max_length = max_length.max(base_length);
@@ -84,6 +74,10 @@ mod tests {
 
     #[test]
     fn csi_starts_beyond_bai_coordinate_limit() {
+        assert!(matches!(
+            choose_index_kind_for_lengths([("chr", i32::MAX as u64 + 1)]),
+            Err(BamOutputError::Configuration(_))
+        ));
         assert_eq!(
             choose_index_kind_for_lengths([("chr", BAI_MAX_COORDINATE)]).unwrap(),
             BamIndexKind::Bai,

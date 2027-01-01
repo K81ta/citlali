@@ -1,159 +1,114 @@
-//! Heap capacities held by a worker, including temporary growth. Query
-//! profiles, key scheduling and flank shortlists are fixed stack arrays.
+//! Reserve the batch of physical observations separately from scratch used
+//! to align one fragment. No allowance scales with the number of genomic
+//! copies of a syncmer or the width of the unobserved insert.
+use super::seeds::{Anchor, Partner, Seed};
 use super::*;
-use crate::mapper::engine::{ring::RING_SLOTS, verify::Evidence};
 
-fn pool(limit: usize) -> usize {
-    // Up to three sources per mate. Bound vectors grow to at most
-    // eight pairs of exclusions, independently of path storage.
-    limit.next_power_of_two() * size_of::<Hypothesis>()
-        + Choices::path_limit(limit)
-        + limit * 8 * size_of::<[Option<i32>; 2]>()
+pub(super) fn shared_paths() -> usize {
+    pairs::shared_limit() * (2 * size_of::<AlignedSource>() + 8 * size_of::<AlignedInterval>())
 }
 
 impl Pipeline {
-    /// Per live batch slot, retained buffers, then transient finish work.
-    /// A separated retry and its re-merged consensus can coexist
-    /// with the original job. Only one query is extended at a time.
     pub(crate) fn workspace_bytes(
         mode: AnalysisMode,
         bases: usize,
         mates: usize,
         gap: u64,
+        base_count: u64,
     ) -> (usize, usize, usize) {
         let paired = mates == 2;
-        let neutral = mode == AnalysisMode::Meth;
-        let arms = if neutral { 4 } else { 2 };
-        let cap = config().candidate_cap;
+        let arms = if mode == AnalysisMode::Meth { 4 } else { 2 };
         let n = bases.min(MAX_BASES);
-        let (inject, truth) = injections(bases, arms);
-        let candidates = cap + 1 + inject;
-        let search = size_of::<Search>()
-            + candidates * size_of::<Candidate>()
-            + MAX_KEYS * (size_of::<Key>() + size_of::<Run>());
-        let per_read = size_of::<Query>()
-            + arms * search
-            + size_of::<Prepared>()
-            + size_of::<(usize, usize)>()
-            + size_of::<Option<i32>>();
-        let slot = (size_of::<Job>() + mates * per_read)
-            .saturating_add(bases.saturating_mul(size_of::<Raw>() + 2))
-            .saturating_add(if paired {
+        // The centered syncmer spaces starts at least four bases apart.
+        // The two ends together span at most bases, as does each joint view.
+        let spans = if paired { 3 } else { 1 };
+        let keys = (bases / 4 + mates) * arms * spans;
+        let converted = mode != AnalysisMode::Dna;
+        let alternate = usize::from(paired && converted);
+        let slot = size_of::<Job>()
+            + spans.next_power_of_two() * size_of::<Query>()
+            + (spans + alternate) * 4 * size_of::<Prepared>()
+            + bases * (size_of::<Raw>() + 2) * mates
+            + keys.max(4).next_power_of_two() * size_of::<Seed>()
+            + if paired {
                 fragment::Joint::workspace_bytes(bases)
             } else {
                 0
-            })
-            .saturating_add(truth);
-        // The table, long keys and deferred tag ranges double. Include
-        // one more slot for the old allocation during growth.
-        let ring = (RING_SLOTS + 1)
-            * (cap.next_power_of_two() * size_of::<Candidate>()
-                + MAX_KEYS.next_power_of_two() * (size_of::<Key>() + size_of::<Run>()));
-        let extension = if neutral {
-            arms * arm_budget()
+            };
+        let resident = size_of::<Self>() + Corridor::workspace_bytes(paired.then_some(gap));
+        let conversions = arms / 2;
+        let anchors = seeds::capacity();
+        let sampled = seeds::samples().min((base_count as usize).saturating_mul(arms * spans));
+        let ordinary = seeds::postings() + 2 * anchors;
+        let extra = seeds::whole_limit(mode);
+        let scratch = (ordinary + extra + sampled).max(ordinary.next_power_of_two());
+        // The posting join groups indices by orientation and part. Each
+        // vector grows geometrically, including for arbitrarily long tiles.
+        let groups = (2 * keys + 4 * spans * 2) * size_of::<usize>();
+        // A proposal and its partner live together only during selection.
+        // Keep room for the window deque or the rank order and seen mask.
+        let discovery = scratch
+            * (size_of::<Anchor>() + size_of::<Partner>() + 2 * size_of::<usize>())
+            + groups
+            + 2 * bases;
+        let bands = align::bands();
+        let trace = bands
+            * (2 * Corridor::trace_bytes(n)
+                + size_of::<Hit>()
+                + size_of::<super::super::verify::Evidence>());
+        // schedule retains work, flank order and eligibility together.
+        let plans = anchors
+            * (size_of::<align::Trial>()
+                + size_of::<Partner>()
+                + size_of::<(usize, i32, i32)>()
+                + size_of::<(usize, [i32; 2])>()
+                + size_of::<bool>())
+            + bands * size_of::<usize>();
+        let regular = size_of::<Hypothesis>() * 2
+            + size_of::<AlignedSource>()
+            + 3 * size_of::<AlignedInterval>();
+        let paths = anchors * regular
+            + 2 * bands * (regular + banded_sw::max_ops(n) * size_of::<AlignedInterval>());
+        let resolve = residual::workspace_bytes(bands + scaled(16, 4), n) + trace + plans;
+        // One in-place agreement mask and at most one final range per
+        // observed column, even when every close rival changes the mask.
+        let reporting = bases * (size_of::<bool>() + size_of::<Range<u64>>()) + paths;
+        // Only measured fragment paths (including the disjoint product)
+        // survive the switch to the next conversion. Scratch is sequential.
+        let retained = if paired {
+            2 * paths + shared_paths() + 2 * banded_sw::max_ops(n) * size_of::<AlignedInterval>()
         } else {
-            continuation_budget()
+            paths
         };
-        let refine = if paired { 2 * arm_budget() } else { 0 };
-        let job_extra = if neutral {
-            mates * extension
-        } else {
-            extension
-        } + refine;
-        let joint_extra = extension + refine;
-        let per_query = arms * candidates + joint_extra;
-        let projections = per_query * if neutral { 2 } else { 1 } * size_of::<Projection>();
-        let pairs = 4 * witnesses() * size_of::<Pair>();
-        let resident = size_of::<Self>()
-            + ring
-            + Corridor::workspace_bytes(paired.then_some(gap))
-            + projections
-            + pairs;
-        let live = job_extra + if paired { 2 * joint_extra } else { 0 };
-        let retry = if paired { slot.saturating_mul(2) } else { 0 };
-        let mate = pool(mate_limit());
-        let fragment = pool(fragment_limit());
-        // Original, separated mates, consensus and a replacement being
-        // merged. A second consensus and the final product both admit
-        // the full fragment limit, including singleton witnesses.
-        let pools = if paired {
-            5 * mate + 2 * fragment
-        } else {
-            mate
-        };
-        let guards = if paired {
-            2 * mate_limit() * size_of::<bool>()
+        let growth = if paired {
+            Corridor::growth_bytes(gap)
         } else {
             0
         };
-        let grow = projections
-            .max(pairs)
-            .max(fragment_limit() * size_of::<Hypothesis>());
-        let posting = (joint_extra + candidates + extension.max(refine)) * size_of::<Candidate>()
-            + (candidates + joint_extra) * size_of::<i64>();
-        // Up to sixteen finalists, plus contig edge fragments or
-        // local diagonals from the bounded set of rescued hits.
-        let diagonals = mate_limit() + 16.max(scaled(8, 4));
-        let affine = diagonals.next_power_of_two()
-            * (size_of::<(usize, i64, Evidence, Option<Hit>)>() + size_of::<Diagonal>())
-            + 16 * Corridor::trace_bytes(n)
-            + residual::workspace_bytes(diagonals, n);
-        // A transient joined or repartitioned path coexists with its
-        // inputs. Long queries have only ungapped, projected matches.
-        let columns = 2 * (bases.min(2 * MAX_BASES) + 2 * banded_sw::W);
-        let paths = 4 * columns * size_of::<AlignedInterval>()
-            + 16 * size_of::<AlignedSource>()
-            + geometry::workspace_bytes(bases);
-        let reporting = bases
-            .saturating_mul(3 * size_of::<Range<u64>>())
-            .saturating_add(paths)
-            .saturating_add(diagnostics(
-                arms * mates * candidates + job_extra,
-                bases,
-                arms,
-            ));
-        let phase = grow.max(posting).max(affine + paths).max(reporting);
-        let work = retry
-            .saturating_add(live * size_of::<Candidate>() + pools + guards)
-            .saturating_add(phase);
+        // The selected anchors from every conversion stay live through
+        // assembly. Allow geometric growth of the shared vector.
+        let selected = 2 * anchors * conversions * size_of::<Anchor>();
+        let work = conversions * retained
+            + selected
+            + growth
+            + discovery.max(resolve).max(reporting)
+            + diagnostics(bases, anchors * conversions);
         (slot, resident, work)
     }
 }
-
 #[cfg(not(feature = "diagnostics"))]
-fn injections(_: usize, _: usize) -> (usize, usize) {
-    (0, 0)
-}
-#[cfg(feature = "diagnostics")]
-fn injections(bases: usize, arms: usize) -> (usize, usize) {
-    // Each injected start needs its own disjoint eight-base truth run.
-    if !crate::diagnostics::active() {
-        return (0, 0);
-    }
-    let count = arms * (bases / 8);
-    (
-        bases.min(MAX_BASES) / 8,
-        count.max(4).saturating_mul(3 * size_of::<TruthAnchor>()),
-    )
-}
-
-#[cfg(not(feature = "diagnostics"))]
-fn diagnostics(_: usize, _: usize, _: usize) -> usize {
+fn diagnostics(_: usize, _: usize) -> usize {
     0
 }
+
 #[cfg(feature = "diagnostics")]
-fn diagnostics(starts: usize, bases: usize, arms: usize) -> usize {
-    use crate::diagnostics::{AnchorTrace, ComponentTrace, SpanTrace, WitnessTrace};
+fn diagnostics(bases: usize, anchors: usize) -> usize {
+    use crate::diagnostics::{AnchorTrace, SpanTrace, WitnessTrace};
     if !crate::diagnostics::active() {
         return 0;
     }
-    let anchors = starts + arms * (bases / 8) + 4 * mate_limit();
-    // The completed trace transfers to the diagnostic collector.
-    anchors
-        .saturating_mul(4 * size_of::<AnchorTrace>())
-        .saturating_add(
-            fragment_limit() * (3 * size_of::<WitnessTrace>() + 6 * size_of::<SpanTrace>() + 64)
-                + 8 * size_of::<ComponentTrace>()
-                + 4096,
-        )
+    (bases + anchors) * 4 * size_of::<AnchorTrace>()
+        + (anchors + align::bands().pow(2))
+            * 8
+            * (size_of::<WitnessTrace>() + 4 * size_of::<SpanTrace>())
 }

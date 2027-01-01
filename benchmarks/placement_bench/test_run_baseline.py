@@ -121,6 +121,10 @@ class RescoreTest(unittest.TestCase):
             self.assertEqual(after[key], before[key])
         self.assertEqual(after['scoring_revision'], 'new-scorer')
         self.assertTrue(after['scoring_uncommitted_changes'])
+        report = (self.out / 'breakdown.md').read_text()
+        self.assertIn('Mapping checkout `source-at-run`.', report)
+        self.assertIn('Scoring checkout `new-scorer` with local changes.', report)
+        self.assertIn(before['versions']['citlali-bench-diag sha256'], report)
 
     def test_adapter_is_fixed_for_all_panels_and_checked_on_rescore(self):
         self.invoke('--adapter', 'elevate')

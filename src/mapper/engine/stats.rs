@@ -3,23 +3,21 @@ use std::sync::Mutex;
 
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Events {
-    pub certified: bool,
     pub dp: bool,
     pub corridor: bool,
     pub split: bool,
-    pub reopen: bool,
-    pub intersection: bool,
-    pub exhausted: bool,
+    pub alternative_geometry: bool,
+    pub long_postings: bool,
+    pub search_limited: bool,
 }
 
-const NAMES: [&str; 7] = [
-    "certificate_early_exit",
+const NAMES: [&str; 6] = [
     "dp_invocation",
     "corridor_rescue",
     "split",
-    "reopen",
-    "tag_intersection",
-    "repeat_exhausted",
+    "alternative_geometry",
+    "long_postings",
+    "search_limited",
 ];
 
 #[derive(Default)]
@@ -31,13 +29,12 @@ impl Counts {
     pub(crate) fn add(&mut self, events: Events) {
         self.total += 1;
         for (count, flag) in self.counts.iter_mut().zip([
-            events.certified,
             events.dp,
             events.corridor,
             events.split,
-            events.reopen,
-            events.intersection,
-            events.exhausted,
+            events.alternative_geometry,
+            events.long_postings,
+            events.search_limited,
         ]) {
             *count += u64::from(flag);
         }

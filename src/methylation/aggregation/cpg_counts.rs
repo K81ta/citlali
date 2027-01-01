@@ -6,7 +6,7 @@ use super::MethylationSiteKey;
 use crate::fragment_record::GenomicOrientation;
 use crate::methylation::CytosineContext;
 use crate::reference::{CanonicalReference, ContigRecord, RANK_BLOCK};
-use crate::runtime::memory::{MemoryBudget, MemoryCredit};
+use crate::runtime::memory::Capacity;
 
 /// Numbers the CpGs of the reference in contig and forward coordinate order,
 /// from zero, with the count before each block of bases.
@@ -17,7 +17,6 @@ pub(super) struct CpgRank<'a> {
     offsets: Vec<usize>,
     pub(super) prefixes: Vec<u64>,
     pub(super) total: u64,
-    _memory: MemoryCredit,
 }
 
 impl<'a> CpgRank<'a> {
@@ -29,8 +28,11 @@ impl<'a> CpgRank<'a> {
     /// `memory` holds `bytes`.
     pub(super) fn build(
         reference: &'a CanonicalReference,
-        memory: MemoryCredit,
+        memory: &Capacity,
     ) -> Result<Self, String> {
+        memory
+            .check(Self::bytes(reference))
+            .map_err(|e| e.to_string())?;
         let mut prefixes = Vec::new();
         prefixes
             .try_reserve_exact(reference.cpg_rank_blocks())
@@ -52,7 +54,6 @@ impl<'a> CpgRank<'a> {
             offsets,
             prefixes,
             total,
-            _memory: memory,
         })
     }
 
@@ -93,15 +94,16 @@ fn inconsistent(contig: &ContigRecord, position: u64) -> String {
 
 /// Set in the methylated count of a cytosine with a NoCall, which tells a
 /// cytosine without any other call from one that no molecule reached.
-const NO_CALL: u32 = 1 << 31;
+// Ungrouped streams have no advance count. Use the same width as
+// the external reducer, reserving the high bit for the missing-call flag.
+const NO_CALL: u64 = 1 << 63;
 
 /// Methylated and unmethylated molecules at the C and at the G of one CpG.
-type CpgCount = [[u32; 2]; 2];
+type CpgCount = [[u64; 2]; 2];
 
 pub(super) struct CpgCounts<'a> {
     rank: Rc<CpgRank<'a>>,
     counts: Vec<CpgCount>,
-    _memory: MemoryCredit,
 }
 
 impl<'a> CpgCounts<'a> {
@@ -109,16 +111,16 @@ impl<'a> CpgCounts<'a> {
         reference: &CanonicalReference,
         eligible_fragments: u64,
     ) -> Result<bool, String> {
-        // Preserve the array's overflow check when one strand could reach the limit.
-        Ok(eligible_fragments < u64::from(NO_CALL)
-            && eligible_fragments * 10 < reference.cpg_count().map_err(|e| e.to_string())?)
+        Ok(eligible_fragments >= NO_CALL
+            || eligible_fragments.saturating_mul(10)
+                < reference.cpg_count().map_err(|e| e.to_string())?)
     }
 
     /// `None` if the array would take too much of the memory that the sorts need.
     pub(super) fn new(
         reference: &'a CanonicalReference,
         shared_rank: Option<&Rc<CpgRank<'a>>>,
-        memory: &MemoryBudget,
+        memory: &Capacity,
     ) -> Result<Option<Self>, String> {
         let limit = memory.limit_bytes();
         let cpgs = reference.cpg_count().map_err(|e| e.to_string())?;
@@ -129,23 +131,12 @@ impl<'a> CpgCounts<'a> {
         let Some(bytes) = counts_bytes.and_then(|n| n.checked_add(rank_bytes)) else {
             return Ok(None);
         };
-        // The array stands in for a sort that could take a quarter. Leave as much
-        // again to the sorts that are still filling or merging.
-        if bytes > limit / 3 {
+        if bytes > limit {
             return Ok(None);
         }
-        let Some(mut credit) = memory
-            .try_acquire_now(bytes, limit / 4)
-            .map_err(|e| e.to_string())?
-        else {
-            return Ok(None);
-        };
         let rank = match shared_rank {
             Some(rank) => rank.clone(),
-            None => {
-                let rank_credit = credit.split_off_bytes(rank_bytes).expect("part of the sum");
-                Rc::new(CpgRank::build(reference, rank_credit)?)
-            }
+            None => Rc::new(CpgRank::build(reference, memory)?),
         };
         if rank.total != cpgs {
             return Err("the CpG rank file changed while it was read".to_owned());
@@ -153,35 +144,36 @@ impl<'a> CpgCounts<'a> {
         Ok(Some(Self {
             rank,
             counts: vec![CpgCount::default(); cpgs as usize],
-            _memory: credit,
         }))
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.counts.capacity() * size_of::<CpgCount>() + CpgRank::bytes(self.rank.reference)
     }
 
     /// Adds the call of one molecule at one cytosine of a CpG.
     pub(super) fn add(
         &mut self,
         contig: u64,
-        position: u64,
+        canonical: u64,
         orientation: GenomicOrientation,
         call: MolecularState,
-    ) -> Result<(), String> {
-        let ordinal = self
-            .rank
-            .ordinal(contig, canonical_cpg(position, orientation))?;
+    ) -> Result<u64, String> {
+        let ordinal = self.rank.ordinal(contig, canonical)?;
         let [methylated, unmethylated] = &mut self.counts[ordinal as usize][orientation as usize];
         let count = match call {
             MolecularState::Methylated => methylated,
             MolecularState::Unmethylated => unmethylated,
             MolecularState::NoCall => {
                 *methylated |= NO_CALL;
-                return Ok(());
+                return Ok(ordinal);
             }
         };
         if *count & !NO_CALL == !NO_CALL {
             return Err("too many molecules at one CpG".to_owned());
         }
         *count += 1;
-        Ok(())
+        Ok(ordinal)
     }
 
     /// Passes on every cytosine with a call or a NoCall, in reference order.
@@ -202,10 +194,13 @@ impl<'a> CpgCounts<'a> {
                     continue;
                 }
                 let positions = start..(start + RANK_BLOCK).min(contig.base_length);
-                if reference.count_cpgs(contig, positions.clone()) != counts.len() as u64 {
-                    return Err(inconsistent(contig, start));
-                }
-                for (position, strands) in reference.cpg_positions(contig, positions).zip(counts) {
+                // Check both ends of the rank interval as we enumerate it.
+                // A plain zip would silently discard a missing or extra CpG.
+                let mut positions = reference.cpg_positions(contig, positions);
+                for strands in counts {
+                    let position = positions
+                        .next()
+                        .ok_or_else(|| inconsistent(contig, start))?;
                     for (orientation, &[methylated, unmethylated]) in
                         [GenomicOrientation::Forward, GenomicOrientation::Reverse]
                             .into_iter()
@@ -220,8 +215,11 @@ impl<'a> CpgCounts<'a> {
                             genomic_orientation: orientation,
                             context: CytosineContext::Cg,
                         };
-                        publish(key, [methylated & !NO_CALL, unmethylated].map(u64::from))?;
+                        publish(key, [methylated & !NO_CALL, unmethylated])?;
                     }
+                }
+                if positions.next().is_some() {
+                    return Err(inconsistent(contig, start));
                 }
             }
         }
@@ -232,4 +230,37 @@ impl<'a> CpgCounts<'a> {
 /// The position of the C on the forward strand.
 pub(super) fn canonical_cpg(position: u64, orientation: GenomicOrientation) -> u64 {
     position - u64::from(orientation == GenomicOrientation::Reverse)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn occupied_block_requires_exactly_the_reference_cpgs() {
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("reference.fa");
+        let root = dir.path().join("reference");
+        let first = format!("CGCG{}", "A".repeat(RANK_BLOCK as usize - 4));
+        std::fs::write(&fasta, format!(">chr\n{first}CGCG\n")).unwrap();
+        crate::reference::test_support::prepare_reference_base(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let memory = Capacity::new(4096).unwrap();
+        // The stale checkpoints are monotone and preserve the total.
+        // An ordinary zip would hide either mismatch in the first block.
+        for checkpoint in [1, 2, 3] {
+            let mut counts = CpgCounts::new(&reference, None, &memory).unwrap().unwrap();
+            Rc::get_mut(&mut counts.rank).unwrap().prefixes[1] = checkpoint;
+            counts
+                .add(
+                    0,
+                    0,
+                    GenomicOrientation::Forward,
+                    MolecularState::Methylated,
+                )
+                .unwrap();
+            let result = counts.finish(|_, _| Ok(()));
+            assert_eq!(result.is_ok(), checkpoint == 2);
+        }
+    }
 }

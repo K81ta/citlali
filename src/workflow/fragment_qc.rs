@@ -1,84 +1,70 @@
 //! Placement confidence and unresolved paired spans before duplicate grouping.
 use crate::fragment_record::{FragmentRecord, GenomicOrientation, MappingState};
 use crate::input::ReadRole;
+use crate::report::{
+    qc::{add, Counters},
+    Histogram, MappingReport,
+};
 use crate::report::{FRAGMENT_MAPQ_BINS, OUTER_5P_BINS, OUTER_5P_BIN_WIDTH};
-use crate::runtime::memory::{btree_bytes, MemoryAccount, MemoryError};
+use crate::runtime::{
+    external_sort::{ExternalSortConfig, SpillDiskTracker},
+    memory::Capacity,
+};
 
-use std::collections::BTreeMap;
-
-pub(super) struct Counts {
-    pub(super) resolved: BTreeMap<u64, u64>,
-    pub(super) insert_sizes: BTreeMap<u64, u64>,
-    pub(super) mapq: Vec<u64>,
-    pub(super) spans: Option<Vec<u64>>,
+pub(super) struct Counts<'a> {
+    lengths: Counters<'a, 2, 1>,
+    mapq: Vec<u64>,
+    spans: Option<Vec<u64>>,
 }
 
-impl Counts {
-    pub(super) fn new(paired: bool) -> Self {
-        Self {
-            resolved: BTreeMap::new(),
-            insert_sizes: BTreeMap::new(),
+impl<'a> Counts<'a> {
+    pub(super) fn new(
+        paired: bool,
+        config: &ExternalSortConfig,
+        memory: &Capacity,
+        tracker: &'a SpillDiskTracker,
+    ) -> Result<Self, String> {
+        let fixed = FRAGMENT_MAPQ_BINS + usize::from(paired) * OUTER_5P_BINS;
+        Ok(Self {
+            lengths: Counters::new(config, &memory.after(fixed * size_of::<u64>())?, tracker)?,
             mapq: vec![0; FRAGMENT_MAPQ_BINS],
             spans: paired.then(|| vec![0; OUTER_5P_BINS]),
-        }
+        })
     }
-
-    pub(super) fn admit(&self, bins: &Bins, credit: &mut MemoryAccount) -> Result<(), MemoryError> {
-        let Some(bp) = bins.length else { return Ok(()) };
-        let projected = |map: &BTreeMap<u64, u64>, add: bool| {
-            btree_bytes::<u64, u64>(map.len() + usize::from(add && !map.contains_key(&bp)))
-        };
-        credit.ensure(
-            projected(&self.insert_sizes, true)
-                .saturating_add(projected(&self.resolved, bins.resolved)),
-        )
-    }
-
-    pub(super) fn add(&mut self, bins: Bins) {
-        if let Some(score) = bins.mapq {
-            self.mapq[usize::from(score)] += 1;
-        }
-        if let Some(bp) = bins.length {
-            if bins.resolved {
-                *self.resolved.entry(bp).or_default() += 1;
-            } else if let Some(counts) = &mut self.spans {
-                counts[usize::from(span_bin(bp))] += 1;
-            }
-            *self.insert_sizes.entry(bp).or_default() += 1;
-        }
-    }
-}
-
-#[derive(Default)]
-pub(super) struct Bins {
-    mapq: Option<u8>,
-    length: Option<u64>,
-    resolved: bool,
-}
-
-impl Bins {
-    pub(super) fn prepare(
+    pub(super) fn observe(
+        &mut self,
         record: &FragmentRecord<impl std::ops::Deref<Target = [u8]>>,
-    ) -> Result<Self, String> {
+    ) -> Result<(), String> {
         if record.state() == MappingState::Unmapped {
-            return Ok(Self::default());
+            return Ok(());
         }
-        if usize::from(record.mapq) >= FRAGMENT_MAPQ_BINS {
-            return Err(format!(
+        let count = self.mapq.get_mut(usize::from(record.mapq)).ok_or_else(|| {
+            format!(
                 "fragment {} has MAPQ {} outside 0..={}",
                 record.ordinal,
                 record.mapq,
                 FRAGMENT_MAPQ_BINS - 1
-            ));
+            )
+        })?;
+        add(count, 1)?;
+        if let Some(bp) = record.physical.fragment_length {
+            self.lengths.observe(0, bp, [1, 1])?;
+        } else if let Some(bp) = outer_span(record) {
+            if let Some(counts) = &mut self.spans {
+                add(&mut counts[usize::from(span_bin(bp))], 1)?;
+            }
+            self.lengths.observe(0, bp, [0, 1])?;
         }
-        Ok(Self {
-            mapq: Some(record.mapq),
-            length: record
-                .physical
-                .fragment_length
-                .or_else(|| outer_span(record)),
-            resolved: record.physical.fragment_length.is_some(),
-        })
+        Ok(())
+    }
+
+    pub(super) fn finish(self, report: &mut MappingReport) -> Result<(), String> {
+        let [rows] = self.lengths.finish()?;
+        report.fragment_lengths = Histogram::new(rows.clone(), 0)?.into();
+        report.insert_sizes = Histogram::new(rows, 1)?;
+        report.fragment_mapq = self.mapq;
+        report.outer_5p_spans = self.spans;
+        Ok(())
     }
 }
 
@@ -106,11 +92,18 @@ fn outer_span(record: &FragmentRecord<impl std::ops::Deref<Target = [u8]>>) -> O
         let piece = pieces.next()?;
         pieces.next().is_none().then_some(piece)
     };
-    if single_piece(left)?.last()?.reference_end() > single_piece(right)?.first()?.reference_start {
+    let a = single_piece(left)?;
+    let b = single_piece(right)?;
+    if a.last()?.reference_end() > b.first()?.reference_start {
         return None;
     }
-    let start = record.molecule_endpoint(left)?.unclipped_5p;
-    let end = record.molecule_endpoint(right)?.unclipped_5p;
+    // These runs are contiguous and face each other. Their outermost
+    // matches give the two ends without another search over every source.
+    let start = a.iter().find(|i| i.is_match())?.unclipped_5p(left, false)?;
+    let end = b
+        .iter()
+        .rfind(|i| i.is_match())?
+        .unclipped_5p(right, true)?;
     (start < end).then(|| end.abs_diff(start))
 }
 
@@ -160,22 +153,44 @@ mod tests {
     }
 
     #[test]
+    fn sparse_lengths_count_each_observation_once() {
+        let (_dir, config, memory, tracker) = crate::report::qc::test_config();
+        let mut counts = Counts::new(true, &config, &memory, &tracker).unwrap();
+        for length in (20..25).chain([u64::MAX]) {
+            let mut record = pair();
+            record.physical.fragment_length = Some(length);
+            counts.observe(&record).unwrap();
+        }
+        assert_eq!(counts.mapq[0], 6);
+        let [rows] = counts.lengths.finish().unwrap();
+        let resolved = Histogram::new(rows.clone(), 0).unwrap();
+        let all = Histogram::new(rows, 1).unwrap();
+        assert_eq!(resolved, all);
+        assert_eq!(resolved.get(&u64::MAX).unwrap(), Some(1));
+        assert_eq!(
+            crate::report::FragmentLengthReport::from(resolved).resolved,
+            6
+        );
+    }
+
+    #[test]
     fn mapped_scores_count_once_per_fragment_and_invalid_scores_fail() {
-        let mut counts = Counts::new(true);
+        let (_dir, config, memory, tracker) = crate::report::qc::test_config();
+        let mut counts = Counts::new(true, &config, &memory, &tracker).unwrap();
         let mut record = pair();
-        counts.add(Bins::prepare(&record).unwrap());
+        counts.observe(&record).unwrap();
         record.equal_best_distinct_identity = true;
-        counts.add(Bins::prepare(&record).unwrap());
+        counts.observe(&record).unwrap();
         record.equal_best_distinct_identity = false;
         record.mapq = 60;
         record.sources.push(record.sources[0].clone());
-        counts.add(Bins::prepare(&record).unwrap());
+        counts.observe(&record).unwrap();
         record.mapq = 61;
-        assert!(Bins::prepare(&record).is_err());
+        assert!(counts.observe(&record).is_err());
         record.mapq = 255;
-        assert!(Bins::prepare(&record).is_err());
+        assert!(counts.observe(&record).is_err());
         record.sources.clear();
-        counts.add(Bins::prepare(&record).unwrap());
+        counts.observe(&record).unwrap();
         assert_eq!(counts.mapq.len(), 61);
         assert_eq!(counts.mapq.iter().sum::<u64>(), 3);
         assert_eq!((counts.mapq[0], counts.mapq[60]), (2, 1));
@@ -188,8 +203,8 @@ mod tests {
         single.r2 = None;
         single.sources[0].intervals.pop();
         single.mapq = 19;
-        let mut counts = Counts::new(false);
-        counts.add(Bins::prepare(&single).unwrap());
+        let mut counts = Counts::new(false, &config, &memory, &tracker).unwrap();
+        counts.observe(&single).unwrap();
         assert_eq!(counts.mapq[19], 1);
         assert!(counts.spans.is_none());
     }
@@ -205,73 +220,53 @@ mod tests {
         }
         assert_eq!(outer_span(&record), Some(15));
         record.sources[0].intervals[1].reference_start = 1 << 40;
-        assert_eq!(
-            Bins::prepare(&record).unwrap().length.map(span_bin),
-            Some(100)
-        );
+        assert_eq!(outer_span(&record).map(span_bin), Some(100));
     }
 
     #[test]
     fn insert_sizes_preserve_exact_spans_and_never_double_count() {
-        let mut counts = Counts::new(true);
+        let (_dir, config, memory, tracker) = crate::report::qc::test_config();
+        let mut counts = Counts::new(true, &config, &memory, &tracker).unwrap();
         let mut record = pair();
-        counts.add(Bins::prepare(&record).unwrap());
+        counts.observe(&record).unwrap();
         record.sources[0].intervals[1].reference_start += 1;
-        counts.add(Bins::prepare(&record).unwrap());
+        counts.observe(&record).unwrap();
         record.physical.fragment_length = Some(15);
-        counts.add(Bins::prepare(&record).unwrap());
+        counts.observe(&record).unwrap();
         record.sources.clear();
-        counts.add(Bins::prepare(&record).unwrap());
-        assert_eq!(counts.insert_sizes, BTreeMap::from([(15, 2), (16, 1)]));
-        assert_eq!(counts.resolved, BTreeMap::from([(15, 1)]));
+        counts.observe(&record).unwrap();
+        let [rows] = counts.lengths.finish().unwrap();
+        assert_eq!(
+            serde_json::to_value(Histogram::new(rows.clone(), 1).unwrap()).unwrap(),
+            serde_json::json!({"15":2,"16":1})
+        );
+        assert_eq!(
+            serde_json::to_value(Histogram::new(rows, 0).unwrap()).unwrap(),
+            serde_json::json!({"15":1})
+        );
         assert_eq!(counts.spans.unwrap()[1], 2);
     }
 
     #[test]
-    fn worker_cycles_reserve_both_mates_before_resizing() {
-        let record = pair();
-        let base = 4096;
-        let bytes = base + 40 * size_of::<[u64; 7]>();
-        let budget = crate::runtime::memory::MemoryBudget::new(bytes).unwrap();
-        let mut credit = MemoryAccount::new(&budget, 0);
-        let mut qc = crate::report::ReadQc::default();
-        assert!(qc.observe(&record, &mut credit, base + 1).is_err());
-        assert_eq!(qc.heap_bytes(), 0);
-        qc.observe(&record, &mut credit, base).unwrap();
-        assert_eq!(budget.snapshot().current_bytes, base + qc.heap_bytes());
-        assert_eq!(budget.snapshot().current_bytes, bytes);
-    }
-
-    #[test]
-    fn histogram_growth_charges_distinct_keys_before_insertion() {
-        let limit = btree_bytes::<u64, u64>(11) + btree_bytes::<u64, u64>(1);
-        let budget = crate::runtime::memory::MemoryBudget::new(limit).unwrap();
-        let mut credit = MemoryAccount::new(&budget, 0);
-        let mut counts = Counts::new(true);
-        for bp in (1..=15).chain([1, 15]) {
-            let bins = Bins {
-                length: Some(bp),
-                resolved: bp == 1,
-                ..Default::default()
-            };
-            counts.admit(&bins, &mut credit).unwrap();
-            counts.add(bins);
-            assert_eq!(
-                budget.snapshot().current_bytes,
-                btree_bytes::<u64, u64>(counts.insert_sizes.len())
-                    + btree_bytes::<u64, u64>(counts.resolved.len())
-            );
+    fn dense_and_external_lengths_share_the_same_quartile_ranks() {
+        let (_dir, config, memory, tracker) = crate::report::qc::test_config();
+        let mut counts = Counts::new(true, &config, &memory, &tracker).unwrap();
+        for bp in (1..=15000).rev().chain([1, 15000]) {
+            let resolved = bp == 1 || bp > 10000;
+            counts
+                .lengths
+                .observe(0, bp, [u64::from(resolved), 1])
+                .unwrap();
         }
-        assert!(counts
-            .admit(
-                &Bins {
-                    length: Some(16),
-                    ..Default::default()
-                },
-                &mut credit
-            )
-            .is_err());
-        assert_eq!(counts.insert_sizes.len(), 15);
+        let [rows] = counts.lengths.finish().unwrap();
+        let resolved =
+            crate::report::FragmentLengthReport::from(Histogram::new(rows.clone(), 0).unwrap());
+        assert_eq!(resolved.resolved, 5003);
+        assert_eq!(resolved.median_bp, Some(12500));
+        assert_eq!(resolved.histogram.get(&1).unwrap(), Some(2));
+        let all = Histogram::new(rows, 1).unwrap();
+        assert_eq!(all.get(&15000).unwrap(), Some(2));
+        assert_eq!(all.get(&1234).unwrap(), Some(1));
     }
 
     #[test]

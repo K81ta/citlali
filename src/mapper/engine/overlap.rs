@@ -1,6 +1,6 @@
 //! Join the suffix of one mate's path to the prefix of the other.
 //! Each shared run must describe the same operation at the same reference
-//! coordinates and imply the same fragment length, even across a split.
+//! coordinates and imply the same relative offset, even across a split.
 use super::emit::{self, Hypothesis};
 use super::{Arm, GenomicOrientation};
 use crate::fragment_record::{AlignedInterval, AlignedOp, AlignedSource};
@@ -125,10 +125,10 @@ fn join_source(
     })
 }
 
-// A partial arm or a repeated sequence must not wrap past a physical
-// end or put two distinct junctions on the same observation.
+// In R1 coordinates R2 can start below zero. Distinct junctions must
+// still be monotone. The caller applies independently known end masks.
 fn ordered(sources: &[AlignedSource], length: usize) -> bool {
-    let mut end = 0;
+    let mut end = i64::MIN;
     for s in sources {
         let forward = s.orientation == GenomicOrientation::Forward;
         for i in 0..s.intervals.len() {
@@ -141,57 +141,62 @@ fn ordered(sources: &[AlignedSource], length: usize) -> bool {
                 continue;
             }
             let start = if let Some(r) = run.read_range(ReadRole::R1, !forward) {
-                r.start as usize
+                r.start as i64
             } else {
                 let r = run.read_range(ReadRole::R2, forward).unwrap();
-                let Some(start) = length.checked_sub(r.end as usize) else {
-                    return false;
-                };
-                start
+                length as i64 - r.end as i64
             };
             if start < end {
                 return false;
             }
-            end = start + run.length as usize;
+            end = start + i64::from(run.length);
         }
     }
-    end <= length
+    true
+}
+
+// Sharing only a terminal arm does not establish a shared junction.
+fn shared_counts(a: &[AlignedSource], b: &[AlignedSource]) -> std::ops::RangeInclusive<usize> {
+    let minimum = if a.len() > 1 && b.len() > 1 { 2 } else { 1 };
+    minimum..=a.len().min(b.len())
 }
 
 /// Only intersecting intervals on the same oriented reference can
 /// share observations. Do this before allocating a path in a product.
 #[inline]
 pub(super) fn possible(left: &Hypothesis, right: &Hypothesis) -> bool {
-    if left.sources.len() > 1 && right.sources.len() > 1 {
-        return true;
-    }
-    let (a, b) = (left.sources.last().unwrap(), &right.sources[0]);
-    a.contig_id == b.contig_id
-        && a.orientation == b.orientation
-        && a.chemistry == b.chemistry
-        && a.intervals[0].reference_start < b.intervals.last().unwrap().reference_end()
-        && b.intervals[0].reference_start < a.intervals.last().unwrap().reference_end()
+    let (a, b) = (&left.sources, &right.sources);
+    shared_counts(a, b).any(|k| {
+        a[a.len() - k..].iter().zip(b).all(|(a, b)| {
+            a.contig_id == b.contig_id
+                && a.orientation == b.orientation
+                && a.chemistry == b.chemistry
+                && a.intervals[0].reference_start < b.intervals.last().unwrap().reference_end()
+                && b.intervals[0].reference_start < a.intervals.last().unwrap().reference_end()
+        })
+    })
 }
 
 pub(super) fn merge(left: &Hypothesis, right: &Hypothesis) -> Option<(usize, Vec<AlignedSource>)> {
     let (a, b) = (&left.sources, &right.sources);
-    // A shared terminal arm alone does not establish that the mates
-    // cross the same junction. Require both flanks of every shared
-    // breakpoint to end at the very same physical column.
-    let minimum = if a.len() > 1 && b.len() > 1 { 2 } else { 1 };
-    (minimum..=a.len().min(b.len())).rev().find_map(|shared| {
+    // Require both flanks of every shared breakpoint to end at the
+    // very same physical column.
+    shared_counts(a, b).rev().find_map(|shared| {
         let split = a.len() - shared;
         let mut length = None;
         let mut sources = Vec::new();
         for (index, (l, r)) in a[split..].iter().zip(b).enumerate() {
             let source = join_source(l, r, &mut length)?;
-            let spans = |left: bool| {
-                let run = if left == (source.orientation == GenomicOrientation::Forward) {
-                    source.intervals.first().unwrap()
+            let flank = |left: bool| {
+                if left == (source.orientation == GenomicOrientation::Forward) {
+                    source.intervals.first()
                 } else {
-                    source.intervals.last().unwrap()
-                };
-                run.is_match() && run.read_start.iter().all(Option::is_some)
+                    source.intervals.last()
+                }
+            };
+            let spans = |left| {
+                flank(left)
+                    .is_some_and(|run| run.is_match() && run.read_start.iter().all(Option::is_some))
             };
             if (index > 0 && !spans(true)) || (index + 1 < shared && !spans(false)) {
                 return None;
@@ -201,11 +206,7 @@ pub(super) fn merge(left: &Hypothesis, right: &Hypothesis) -> Option<(usize, Vec
             // Mere contact with one flank cannot identify a breakpoint.
             if shared == 1 && (a.len() > 1 || b.len() > 1) {
                 let first = a.len() > 1;
-                let flank = if first == (source.orientation == GenomicOrientation::Forward) {
-                    source.intervals.first()?
-                } else {
-                    source.intervals.last()?
-                };
+                let flank = flank(first)?;
                 if !flank.is_match() || flank.read_start[usize::from(first)].is_some() {
                     return None;
                 }

@@ -2,7 +2,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read},
     path::Path,
     str::FromStr,
 };
@@ -83,27 +83,6 @@ impl Condition {
             end_3p,
         }
     }
-    pub(super) fn native_args(self, paired: bool) -> Vec<String> {
-        let e = self.intervals(End3p::default());
-        [
-            ("--trim", e.trim),
-            ("--ignore", e.ignore),
-            ("--trim-3p", e.trim_3p),
-            ("--ignore-3p", e.ignore_3p),
-        ]
-        .into_iter()
-        .flat_map(|(flag, v)| {
-            [
-                flag.to_owned(),
-                if paired {
-                    v.to_string()
-                } else {
-                    v.0[0].to_string()
-                },
-            ]
-        })
-        .collect()
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -123,6 +102,7 @@ pub(super) struct Plan {
     pub conditions: Vec<Condition>,
     pub names: Vec<Vec<String>>,
     pub groups: Vec<([u32; 4], Vec<usize>)>,
+    pub placement: Vec<usize>,
     pub sweep: Vec<TrimPoint>,
     pub edges: Vec<Edge>,
 }
@@ -136,13 +116,25 @@ impl Plan {
         paired: bool,
         memory: u64,
     ) -> Result<Self, String> {
-        if ends.iter().collect::<BTreeSet<_>>().len() != ends.len() {
+        if ends
+            .iter()
+            .enumerate()
+            .any(|(i, axis)| ends[..i].contains(axis))
+        {
             return Err("--ends repeats an end".into());
         }
         let points = trim
             .map_or(0, SweepRange::len)
             .saturating_mul(ends.len() as u64);
-        if points.saturating_mul(size_of::<TrimPoint>() as u64) > memory {
+        // Each point can introduce a condition, a placement and two
+        // comparisons. Bound the settings before expanding the sweep.
+        let point_bytes = size_of::<TrimPoint>()
+            + size_of::<Condition>()
+            + size_of::<super::ConditionRow>()
+            + size_of::<super::PlacementRow>()
+            + 2 * (size_of::<Edge>() + size_of::<super::Comparison>());
+        let max_points = memory / point_bytes as u64;
+        if points > max_points {
             return Err(
                 "trim sweep exceeds memory budget; narrow the range or select fewer ends".into(),
             );
@@ -178,28 +170,33 @@ impl Plan {
         }
         let mut aliases = vec![];
         if let Some(path) = cases {
-            let mut file =
+            // Include the input line and the owned case names in the plan.
+            let mut input =
                 BufReader::new(File::open(path).map_err(|e| format!("{}: {e}", path.display()))?)
-                    .lines();
+                    .take(memory / 8 + 1);
+            let mut file = input.by_ref().lines();
             let header = file.next().transpose().map_err(|e| e.to_string())?;
             if header.as_deref() != Some("name\ttrim\tignore\ttrim-3p\tignore-3p") {
                 return Err("candidate TSV header must be: name, trim, ignore, trim-3p, ignore-3p (tab-separated)".into());
             }
-            let mut seen = BTreeSet::new();
             for (line, row) in file.enumerate() {
-                let row = row.map_err(|e| e.to_string())?;
-                let cols: Vec<_> = row.split('\t').collect();
-                let bad = |why: &str| format!("{}:{}: {why}", path.display(), line + 2);
-                if cols.len() != 5 || cols[0].trim().is_empty() {
-                    return Err(bad(
-                        "expected one case name and four tab-separated settings",
-                    ));
+                let mut row = row.map_err(|e| e.to_string())?;
+                if points.saturating_add(line as u64) >= max_points {
+                    return Err("calibration settings exceed memory budget".into());
                 }
-                if !seen.insert(cols[0].to_owned()) {
-                    return Err(bad("duplicate case name"));
+                let bad = |why: &str| format!("{}:{}: {why}", path.display(), line + 2);
+                let invalid = || bad("expected one case name and four tab-separated settings");
+                let mut fields = row.split('\t');
+                let [Some(name), Some(t5), Some(i5), Some(t3), Some(i3)] =
+                    std::array::from_fn::<_, 5, _>(|_| fields.next())
+                else {
+                    return Err(invalid());
+                };
+                if name.trim().is_empty() || fields.next().is_some() {
+                    return Err(invalid());
                 }
                 let mut c = base;
-                for (j, v) in cols[1..].iter().enumerate() {
+                for (j, v) in [t5, i5, t3, i3].into_iter().enumerate() {
                     if v.is_empty() {
                         continue;
                     }
@@ -214,7 +211,25 @@ impl Plan {
                     };
                     a[(j / 2) * 2..(j / 2) * 2 + 2].copy_from_slice(&n.0);
                 }
-                aliases.push((add(c), cols[0].to_owned()));
+                // Keep the line's allocation for the name. No copy of a
+                // potentially large field is needed when the plan is built.
+                row.truncate(name.len());
+                aliases.push((add(c), row));
+            }
+            if input.limit() == 0 {
+                return Err("candidate TSV exceeds calibration memory budget".into());
+            }
+            // Borrow the completed aliases for uniqueness checks instead
+            // of keeping a second owned copy of every candidate name.
+            let mut seen = BTreeSet::new();
+            for (line, (_, name)) in aliases.iter().enumerate() {
+                if !seen.insert(name.as_str()) {
+                    return Err(format!(
+                        "{}:{}: duplicate case name",
+                        path.display(),
+                        line + 2
+                    ));
+                }
             }
         }
         let base_id = (!aliases.is_empty()).then(|| add(base));
@@ -257,6 +272,7 @@ impl Plan {
         // trim reuse the same placement.
         let mut groups: Vec<([u32; 4], Vec<usize>)> = Vec::new();
         let mut by_trim = BTreeMap::new();
+        let mut placement = Vec::with_capacity(conditions.len());
         for (id, c) in conditions.iter().enumerate() {
             let g = *by_trim.entry(c.trim).or_insert_with(|| {
                 let g = groups.len();
@@ -264,11 +280,13 @@ impl Plan {
                 g
             });
             groups[g].1.push(id);
+            placement.push(g);
         }
         Ok(Self {
             conditions,
             names,
             groups,
+            placement,
             sweep,
             edges,
         })
@@ -278,6 +296,37 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn alias_order_and_duplicate_line_numbers_survive_name_reuse() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("cases.tsv");
+        let plan = |body: &str| {
+            std::fs::write(
+                &file,
+                format!("name\ttrim\tignore\ttrim-3p\tignore-3p\n{body}"),
+            )
+            .unwrap();
+            Plan::new(
+                Condition::from(FragmentEndIntervals::default()),
+                &[],
+                None,
+                Some(&file),
+                true,
+                1 << 20,
+            )
+        };
+        let body = "z\t\t\t\t\nα\t1\t\t\t\na\t\t\t\t\n";
+        let names = plan(body).unwrap().names;
+        assert_eq!(names[0], ["z", "a"]);
+        assert_eq!(names[1], ["α"]);
+        for malformed in ["case\t\t\t", "case\t\t\t\t\t", " \t\t\t\t"] {
+            let error = plan(malformed).err().unwrap();
+            assert!(error.ends_with(":2: expected one case name and four tab-separated settings"));
+        }
+        let error = plan(&format!("{body}α\t\t\t\t\n")).err().unwrap();
+        assert!(error.ends_with(":5: duplicate case name"));
+    }
+
     #[test]
     fn trim_edges_use_the_previous_measured_point_without_repeating_zero() {
         let trim_edges = |range: &str, ends: &[Axis]| {

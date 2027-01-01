@@ -1,7 +1,7 @@
 //! Rescue an arm near a known mate. Each worker owns its scratch buffers.
 //! Short words rank diagonals, never certify a placement or absence.
 use super::banded_sw::{convert, Band, Profile, Trace, W};
-use super::{keys::Keys, verify::Prepared, ChemistryComparison, MAX_BASES};
+use super::{verify::Prepared, ChemistryComparison, MAX_BASES};
 use crate::fragment_record::AlignedOp;
 use crate::mapper::policy::scaled;
 use crate::reference::CanonicalReference;
@@ -11,14 +11,6 @@ use std::ops::Range;
 
 const LOCAL: u64 = crate::mapper::policy::MAX_LOCAL_GAP;
 const POSTINGS_PER_KEY: usize = 256;
-const KEEP_WITHIN: i32 = 12;
-
-#[derive(Clone, Copy)]
-pub(super) struct CopyScope<'a> {
-    pub(super) floor: i32,
-    pub(super) retained: &'a [u64],
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Hit {
     pub(crate) score: i32,
@@ -46,7 +38,8 @@ pub(crate) struct Corridor {
     heads: Vec<u16>,
     votes: Vec<u16>,
     peaks: Vec<(Reverse<u16>, u64)>,
-    screens: Vec<(Reverse<i32>, u64)>,
+    pub(super) limited: bool,
+    pub(super) neutral: bool,
     postings: Vec<u64>,
     pub(super) scratch: Vec<u8>,
     hits: Vec<Hit>,
@@ -69,12 +62,15 @@ fn words<const K: usize, const RADIX: usize>(sequence: &[u8], mut visit: impl Fn
     let mut key = 0;
     let mut length = 0;
     for (i, &symbol) in sequence.iter().enumerate() {
-        if usize::from(symbol) > RADIX {
+        let digit = symbol.trailing_zeros() as usize;
+        // A partial DNA call cannot supply an exact word. Converted
+        // reference masks still carry their primary symbol in bit zero.
+        if digit >= RADIX || (RADIX == 4 && !symbol.is_power_of_two()) {
             length = 0;
             key = 0;
             continue;
         }
-        key = (key * RADIX + usize::from(symbol - 1)) % modulus;
+        key = (key * RADIX + digit) % modulus;
         length += 1;
         if length >= K {
             visit(i + 1 - K, key);
@@ -89,23 +85,24 @@ impl Corridor {
         let scratch = 2 * MAX_BASES * (2 * W + 1) + 2 * (count + MAX_BASES + 2 * W);
         let Some(gap) = gap else { return scratch };
         let far = if gap > LOCAL {
-            super::certificate::MAX_KEYS * POSTINGS_PER_KEY
+            (MAX_BASES / 4) * POSTINGS_PER_KEY
         } else {
             0
         };
         let heads = (1 << 16) * size_of::<u16>();
         let peaks = count.max(far) * size_of::<(Reverse<u16>, u64)>();
-        let screens = count.div_ceil(W).max(scaled(16, 4)) * size_of::<(Reverse<i32>, u64)>();
-        let hits = scaled(8, 4) * (size_of::<Hit>() + Self::trace_bytes(MAX_BASES));
-        // Only one vector can grow at once.
-        scratch
-            + heads
-            + far * size_of::<u64>()
-            + count * size_of::<u16>()
-            + peaks
-            + screens
-            + hits
-            + heads.max(peaks)
+        let hits = scaled(16, 4) * (size_of::<Hit>() + Self::trace_bytes(MAX_BASES));
+        // Old rescue allocations are transient, see growth_bytes.
+        scratch + heads + far * size_of::<u64>() + count * size_of::<u16>() + peaks + hits
+    }
+
+    pub(super) fn growth_bytes(gap: u64) -> usize {
+        let count = if gap > LOCAL {
+            (MAX_BASES / 4) * POSTINGS_PER_KEY
+        } else {
+            2 * gap as usize + 1
+        };
+        ((1 << 16) * size_of::<u16>()).max(count * size_of::<(Reverse<u16>, u64)>())
     }
 
     pub(super) fn trace_bytes(length: usize) -> usize {
@@ -118,7 +115,6 @@ impl Corridor {
             + vec_bytes(&self.heads)
             + vec_bytes(&self.votes)
             + vec_bytes(&self.peaks)
-            + vec_bytes(&self.screens)
             + vec_bytes(&self.postings)
             + vec_bytes(&self.scratch)
             + vec_bytes(&self.hits)
@@ -152,7 +148,7 @@ impl Corridor {
         use ChemistryComparison::*;
         self.converted.clear();
         let start = window.start - reference.contigs()[id].base_offset;
-        reference
+        if reference
             .append_sequence(
                 id as u64,
                 start,
@@ -164,7 +160,22 @@ impl Corridor {
                     C2T => &const { table(C2T) },
                 },
             )
-            .is_ok()
+            .is_err()
+        {
+            return false;
+        }
+        if self.neutral {
+            // In non-directional data the opposite conversion must be
+            // neutral during path selection, including gaps and clips.
+            let base = if chemistry == C2T { b'A' } else { b'T' };
+            let mask = convert(base, chemistry);
+            for (x, code) in window.zip(&mut self.converted) {
+                if *code == 1 && super::residual::neutral_base(chemistry, base, x, reference) {
+                    *code |= mask;
+                }
+            }
+        }
+        true
     }
 
     #[cfg(test)]
@@ -175,17 +186,25 @@ impl Corridor {
         profile: &Profile,
         projected_start: i64,
     ) -> Option<Hit> {
-        self.align_above(reference, query, profile, projected_start, 0)
+        self.align_in(
+            reference,
+            query,
+            profile,
+            projected_start,
+            contig(reference, projected_start.max(0) as u64)?.0,
+            0,
+        )
     }
 
     /// A single projected seed may overhang either edge of a contig.
-    pub(super) fn align_above(
+    pub(super) fn align_in(
         &mut self,
         reference: &CanonicalReference,
         query: &Prepared,
         profile: &Profile,
         projected_start: i64,
-        floor: i32,
+        id: usize,
+        minimum: i32,
     ) -> Option<Hit> {
         let n = query.bases().len() as i64;
         let end = projected_start.saturating_add(n + W as i64);
@@ -193,9 +212,8 @@ impl Corridor {
         if end <= 0 || begin >= reference.base_count() {
             return None;
         }
-        let mid =
-            (projected_start.saturating_add(n / 2).max(0) as u64).min(reference.base_count() - 1);
-        let (id, bounds) = contig(reference, mid)?;
+        let c = &reference.contigs()[id];
+        let bounds = c.base_offset..c.base_offset + c.base_length;
         let origin = begin.max(bounds.start);
         if !self.decode(
             reference,
@@ -205,28 +223,21 @@ impl Corridor {
         ) {
             return None;
         }
-        let band = Band::new(
+        self.dp_calls += 1;
+        Band::align(
             profile,
             &self.converted,
             (projected_start - origin as i64) as isize,
-        );
-        self.dp_calls += 1;
-        let score = band.score(floor);
-        if score < floor {
-            return None;
-        }
-        band.finish(score, &mut self.scratch)
-            .map(|t| Hit::new(t, origin))
+            minimum,
+            &mut self.scratch,
+        )
+        .map(|t| Hit::new(t, origin))
     }
 
     // Direct-address local words, with linked lists of all occurrences
     // in the query. Clear only the touched slots between fragments.
-    fn vote<const K: usize, const RADIX: usize>(
-        &mut self,
-        profile: &Profile,
-        first: u64,
-        count: usize,
-    ) -> u16 {
+    fn vote<const RADIX: usize>(&mut self, profile: &Profile, first: u64, count: usize) {
+        const K: usize = 8;
         let size = RADIX.pow(K as u32);
         if self.heads.len() < size {
             self.heads.reserve_exact(size - self.heads.len());
@@ -268,7 +279,6 @@ impl Corridor {
                 self.peaks.push((Reverse(votes), first + d as u64));
             }
         }
-        best
     }
 
     // For large gaps, bound the search by binary-searching the sorted
@@ -280,15 +290,13 @@ impl Corridor {
             return;
         }
 
-        let mut keys = Keys::default();
-        keys.prepare(query.arm, query.bases(), query.quality());
-        self.postings
-            .reserve_exact(keys.items().len() * POSTINGS_PER_KEY);
-        for key in keys.items() {
-            let bits = key.permuted();
+        // Only offsets and tags matter here. Stream them without building
+        // a second list of quality-ranked seeds.
+        let mut budget = 0;
+        query.visit_keys(|key| {
+            let bits = key.permuted;
             let run = index.isolate_tag_range(index.bucket_range(bits), index.tag(bits));
-            let lower = |position: u64| {
-                let mut range = run.clone();
+            let lower = |mut range: Range<usize>, position: u64| {
                 while !range.is_empty() {
                     let mid = range.start + range.len() / 2;
                     if index.coord_at(mid) < position {
@@ -299,110 +307,29 @@ impl Corridor {
                 }
                 range.start
             };
-            let offset = key.start() as u64;
-            let lo = lower(starts.start + offset);
-            let hi = lower(starts.end + offset);
-            // Bound work per key even for near-homopolymer queries.
+            let offset = key.start as u64;
+            let lo = lower(run.clone(), starts.start + offset);
+            let hi = lower(lo..run.end, starts.end + offset);
+            self.limited |= hi - lo > POSTINGS_PER_KEY;
+            // Grow only for actual hits. Even geometric growth must fit
+            // the previous reservation of POSTINGS_PER_KEY per key.
+            budget += POSTINGS_PER_KEY;
+            let needed = self.postings.len() + (hi - lo).min(POSTINGS_PER_KEY);
+            if needed > self.postings.capacity() {
+                self.postings
+                    .reserve_exact((2 * needed).min(budget) - self.postings.len());
+            }
             self.postings.extend(
                 index
                     .iter_coords(lo..hi.min(lo + POSTINGS_PER_KEY))
                     .filter_map(|p| p.checked_sub(offset)),
             );
-        }
+        });
         self.postings.sort_unstable();
         self.peaks.reserve_exact(self.postings.len());
         for run in self.postings.chunk_by(|a, b| a == b) {
             self.peaks.push((Reverse(run.len() as u16), run[0]));
         }
-    }
-
-    /// Check every full-length diagonal in the inclusive local corridor.
-    /// The sparse SW vote below cannot rule out an unvoted repeat.
-    /// Return only the best two distinct coordinates on the concordant side, which
-    /// suffice to establish the winning score and the closest competitor.
-    /// Keep overlapping starts separate from concordant witnesses.
-    pub(super) fn local_copies(
-        reference: &CanonicalReference,
-        query: &Prepared,
-        edge: u64,
-        gap: u64,
-        neutral: bool,
-        before: bool,
-        scope: CopyScope<'_>,
-    ) -> (impl Iterator<Item = (i32, u64)> + use<>, Option<i32>) {
-        let eligible =
-            |copies: [(i32, u64); 2]| copies.into_iter().filter(|&(score, _)| score >= 24);
-        let CopyScope { floor, retained } = scope;
-        let mut copies = [(23, 0); 2];
-        // The inward edge is exclusive on the right. Locate its last
-        // covered base even when the next contig begins at that edge.
-        let inside = edge.saturating_sub(u64::from(!before));
-        let Some((_, bounds)) = contig(reference, inside) else {
-            return (eligible(copies), None);
-        };
-        let n = query.bases().len() as u64;
-        if gap > LOCAL || bounds.end - bounds.start < n {
-            return (eligible(copies), None);
-        }
-        let perfect = 2 * n as i32;
-        let past = bounds.end - n + 1;
-        // For a preceding query, x + n <= edge is disjoint. Form the
-        // first overlapping start before clamping it to the contig.
-        let (range, overlap) = if before {
-            let split = edge.saturating_sub(n - 1).max(bounds.start);
-            (
-                edge.saturating_sub(n + gap).max(bounds.start)..split,
-                split..(edge + 1).min(past),
-            )
-        } else {
-            (
-                edge..(edge + gap + 1).min(past),
-                edge.saturating_sub(n).max(bounds.start)..edge.min(past),
-            )
-        };
-        let mut best_overlap = None;
-        let mut cursor = crate::search::ContigCursor::new(reference);
-        let hits = &mut copies;
-        for (range, overlaps) in [(range, false), (overlap, true)] {
-            for pos in range {
-                let threshold = if overlaps {
-                    best_overlap.unwrap_or(23).max(floor.saturating_sub(12))
-                } else {
-                    hits[1].0.max(floor - 1)
-                };
-                let ceiling = (perfect - threshold).max(0) as u32;
-                if !query.can_reach(reference, pos, ceiling, neutral, false) {
-                    continue;
-                }
-                let limit = if neutral { u32::MAX } else { ceiling };
-                let super::verify::Outcome::Complete(ev) =
-                    query.verify_with_cursor(reference, pos as i64, limit, &mut cursor)
-                else {
-                    continue;
-                };
-                let score = if neutral {
-                    super::residual::neutral_score(query, pos as i64, &ev, reference)
-                } else {
-                    perfect - ev.cost as i32
-                };
-                if overlaps {
-                    // A retained start is scored against the anchor in
-                    // the pair product. Keep scanning for a distinct start.
-                    if score >= 24 && !retained.contains(&pos) {
-                        best_overlap = best_overlap.max(Some(score));
-                        if score == perfect {
-                            break;
-                        }
-                    }
-                } else if score > hits[1].0 {
-                    hits[1] = (score, pos);
-                    if hits[1].0 > hits[0].0 {
-                        hits.swap(0, 1);
-                    }
-                }
-            }
-        }
-        (eligible(copies), best_overlap)
     }
 
     pub(super) fn rescue(
@@ -415,14 +342,27 @@ impl Corridor {
         before: Option<bool>,
     ) -> &[Hit] {
         self.hits.clear();
+        self.limited = false;
         let Some((id, bounds)) = contig(reference, anchor) else {
             return &self.hits;
         };
         let n = query.bases().len();
         let profile = Profile::new(query);
+        // A disjoint arm may consume only the reference on its own
+        // side of the anchor. Clip the searchable window before voting.
+        let bounds = match before {
+            Some(true) => bounds.start..bounds.end.min(anchor + n as u64),
+            Some(false) => anchor..bounds.end,
+            None => bounds,
+        };
         let range = |gap| {
-            anchor.saturating_sub(gap).max(bounds.start)
-                ..anchor.saturating_add(gap).saturating_add(1).min(bounds.end)
+            let lo = anchor.saturating_sub(gap).max(bounds.start);
+            let hi = if before == Some(true) {
+                anchor + 1
+            } else {
+                anchor.saturating_add(gap).saturating_add(1)
+            };
+            lo..hi.min(bounds.end)
         };
         let mut starts = range(max_mate_gap);
         let mut distant = max_mate_gap > LOCAL;
@@ -430,6 +370,7 @@ impl Corridor {
             self.distant_peaks(index, query, starts.clone());
             if self.peaks.is_empty() {
                 // A short or broken query can have no Format-5 key at all.
+                self.limited |= starts != range(LOCAL);
                 starts = range(LOCAL);
                 distant = false;
             }
@@ -440,82 +381,19 @@ impl Corridor {
                 return &self.hits;
             }
             let count = (starts.end - starts.start) as usize;
-            let mut best = if query.arm.chemistry == ChemistryComparison::Dna {
-                self.vote::<8, 4>(&profile, starts.start, count)
-            } else if n >= 96 {
-                self.vote::<10, 3>(&profile, starts.start, count)
+            if query.arm.chemistry == ChemistryComparison::Dna {
+                self.vote::<4>(&profile, starts.start, count);
             } else {
-                0
-            };
-            if best < 2 && query.arm.chemistry != ChemistryComparison::Dna {
-                best = self.vote::<8, 3>(&profile, starts.start, count);
-            }
-            if best < 2 {
-                best = if query.arm.chemistry == ChemistryComparison::Dna {
-                    self.vote::<4, 4>(&profile, starts.start, count)
-                } else {
-                    self.vote::<4, 3>(&profile, starts.start, count)
-                };
-            }
-            if best == 0 {
-                // With no exact word, tile the corridor with overlapping bands.
-                // This is a heuristic rescue, never an unseen-score bound.
-                for start in starts.clone().step_by(W) {
-                    self.peaks.push((Reverse(0), start));
-                }
+                self.vote::<3>(&profile, starts.start, count);
             }
         }
         let max_peaks = scaled(16, 4);
-        if self.peaks.len() > max_peaks && self.peaks[0].0 != Reverse(0) {
+        if self.peaks.len() > max_peaks {
+            self.limited = true;
             self.peaks.select_nth_unstable(max_peaks);
             self.peaks.truncate(max_peaks);
         }
         self.peaks.sort_unstable();
-        // The mate search will discard every traceback crossing its
-        // anchor. Even with gaps, the band can shift a matched column
-        // at most W bases from its diagonal. If all such disjoint paths
-        // fall below the retention window of one legal diagonal, the
-        // entire set of tracebacks can be skipped without changing it.
-        if !distant
-            && let Some(before) = before
-            && let Some(&(_, first)) = self.peaks.first()
-        {
-            let lost = self
-                .peaks
-                .iter()
-                .map(|&(_, start)| {
-                    if before {
-                        start.saturating_sub(anchor)
-                    } else {
-                        anchor.saturating_sub(start)
-                    }
-                })
-                .min()
-                .unwrap()
-                .saturating_sub(W as u64)
-                .min(n as u64);
-            let limit = 2 * lost as i32 - KEEP_WITHIN;
-            if limit > 0 {
-                let offset = (first - starts.start) as usize;
-                let diagonal = &self.converted[offset..];
-                let mut deficit = 2 * n.saturating_sub(diagonal.len()) as i32;
-                for ((&a, &b), &cost) in profile.bases().iter().zip(diagonal).zip(query.penalties())
-                {
-                    if a != b {
-                        deficit += i32::from(cost);
-                        if deficit >= limit {
-                            break;
-                        }
-                    }
-                }
-                if deficit < limit {
-                    return &self.hits;
-                }
-            }
-        }
-        self.screens.clear();
-        self.screens.reserve_exact(self.peaks.len());
-        let mut floor = 0;
         for i in 0..self.peaks.len() {
             let (_, start) = self.peaks[i];
             let Some(offset) = self.window_for(
@@ -528,44 +406,19 @@ impl Corridor {
             ) else {
                 continue;
             };
-            let band = Band::new(&profile, &self.converted, (start - offset) as isize);
-            self.dp_calls += 1;
-            let score = band.score(floor);
-            if score > 0 {
-                floor = floor.max(score - KEEP_WITHIN);
-                self.screens.push((Reverse(score), start));
-            }
-        }
-        self.screens.sort_unstable();
-        let Some(&(Reverse(best), _)) = self.screens.first() else {
-            return &self.hits;
-        };
-        for i in 0..self.screens.len() {
-            let (Reverse(score), start) = self.screens[i];
-            if best - score > KEEP_WITHIN || self.hits.len() == scaled(8, 4) {
-                break;
-            }
-            let Some(offset) = self.window_for(
-                reference,
-                query,
-                id,
-                bounds.clone(),
-                if distant { None } else { Some(starts.start) },
-                start,
-            ) else {
-                continue;
-            };
             let d = (start - offset) as usize;
-            let trace = Band::new(&profile, &self.converted, d as isize)
-                .finish(score, &mut self.scratch)
-                .map(|t| Hit::new(t, offset));
-            if let Some(hit) = trace {
-                debug_assert_eq!(score, hit.score);
+            self.dp_calls += 1;
+            if let Some(trace) =
+                Band::align(&profile, &self.converted, d as isize, 0, &mut self.scratch)
+            {
+                let hit = Hit::new(trace, offset);
                 if !self.hits.contains(&hit) {
                     self.hits.push(hit);
                 }
             }
         }
+        self.hits
+            .sort_unstable_by_key(|h| (Reverse(h.score), h.reference.start, h.reference.end));
         &self.hits
     }
 
@@ -603,6 +456,16 @@ mod tests {
         dna: Vec<u8>,
         reference: CanonicalReference,
         index: SearchIndex,
+    }
+
+    #[test]
+    fn partial_dna_calls_interrupt_exact_words_without_choosing_one_allele() {
+        let mut keys = Vec::new();
+        words::<2, 4>(&[1, 2, 5, 4, 8], |i, k| keys.push((i, k)));
+        assert_eq!(keys, [(0, 1), (3, 11)]);
+        keys.clear();
+        words::<2, 3>(&[1, 5, 4], |i, k| keys.push((i, k)));
+        assert_eq!(keys, [(0, 0), (1, 2)]);
     }
 
     fn fixture() -> &'static Fixture {
@@ -650,132 +513,6 @@ mod tests {
     }
 
     #[test]
-    fn packed_corridor_covers_both_inclusive_edges_and_the_anchor() {
-        let f = fixture();
-        for chemistry in [
-            ChemistryComparison::Dna,
-            ChemistryComparison::C2T,
-            ChemistryComparison::G2A,
-        ] {
-            let arm = Arm { chemistry, ..ARM };
-            for before in [false, true] {
-                for target in [if before { 301 } else { 701 }, 501] {
-                    let mut raw = f.dna[target..target + 75].to_vec();
-                    raw[16] = if raw[16] == b'A' { b'T' } else { b'A' };
-                    let q = Prepared::new(arm, &raw, &[30; 75], &[7; 256]);
-                    let neutral = chemistry != ChemistryComparison::Dna;
-                    let hits = Corridor::local_copies(
-                        &f.reference,
-                        &q,
-                        if before { 576 } else { 501 },
-                        200,
-                        neutral,
-                        before,
-                        CopyScope {
-                            floor: 120,
-                            retained: &[],
-                        },
-                    )
-                    .0
-                    .collect::<Vec<_>>();
-                    assert!(hits
-                        .iter()
-                        .any(|&(score, pos)| pos == target as u64 && score >= 143));
-                    assert!(hits.iter().all(|&(_, pos)| if before {
-                        (301..=501).contains(&pos)
-                    } else {
-                        (501..=701).contains(&pos)
-                    }));
-                }
-            }
-        }
-        let copies = Corridor::local_copies(
-            &f.reference,
-            &prepared(&f.dna[701..781]),
-            957,
-            176,
-            false,
-            true,
-            CopyScope {
-                floor: 150,
-                retained: &[],
-            },
-        );
-        assert!(copies.0.eq([(160, 701)]));
-    }
-
-    #[test]
-    fn overlapping_copy_limits_confidence_without_becoming_a_concordant_hit() {
-        let f = fixture();
-        for before in [false, true] {
-            let start = if before { 542 } else { 460 };
-            let q = prepared(&f.dna[start..start + 75]);
-            let (hits, overlap) = Corridor::local_copies(
-                &f.reference,
-                &q,
-                if before { 576 } else { 501 },
-                200,
-                false,
-                before,
-                CopyScope {
-                    floor: 120,
-                    retained: &[],
-                },
-            );
-            assert_eq!(overlap, Some(150));
-            assert!(hits.into_iter().all(|(_, x)| x != start as u64));
-            let (_, unseen) = Corridor::local_copies(
-                &f.reference,
-                &q,
-                if before { 576 } else { 501 },
-                200,
-                false,
-                before,
-                CopyScope {
-                    floor: 120,
-                    retained: &[start as u64],
-                },
-            );
-            assert!(unseen.is_none_or(|u| u < 150));
-        }
-    }
-
-    #[test]
-    fn overlap_partition_preserves_both_contig_edges_for_either_mate() {
-        use GenomicOrientation::{Forward, Reverse};
-        let f = fixture();
-        for orientation in [Forward, Reverse] {
-            for first in [false, true] {
-                let before = first == (orientation == Forward);
-                for start in [0, 6900, 7000, 7400] {
-                    let mut raw = f.dna[start..start + 100].to_vec();
-                    if orientation == Reverse {
-                        raw.reverse();
-                        raw.iter_mut()
-                            .for_each(|b| *b = crate::output::complement_base(*b));
-                    }
-                    let q = Prepared::new(Arm { orientation, ..ARM }, &raw, &[30; 100], &[8; 256]);
-                    let edge = start as u64 + if before { 80 } else { 100 };
-                    let (mut hits, overlap) = Corridor::local_copies(
-                        &f.reference,
-                        &q,
-                        edge,
-                        200,
-                        false,
-                        before,
-                        CopyScope {
-                            floor: 120,
-                            retained: &[],
-                        },
-                    );
-                    assert_eq!(overlap, Some(200));
-                    assert!(hits.all(|(_, pos)| pos != start as u64));
-                }
-            }
-        }
-    }
-
-    #[test]
     fn unique_at_inclusive_edge_and_long_gap_posting_lookup() {
         let f = fixture();
         let mut work = Corridor::default();
@@ -796,47 +533,22 @@ mod tests {
     }
 
     #[test]
-    fn band_precheck_keeps_every_rescuable_disjoint_traceback() {
+    fn an_incompatible_peak_cannot_consume_the_disjoint_window() {
         let f = fixture();
-        let mut full = Corridor::default();
-        let mut filtered = Corridor::default();
-        for start in [301, 701, 1053, 2220, 6910] {
-            for n in [56, 80, 150] {
-                let mut raw = f.dna[start..start + n].to_vec();
-                for variant in [None, Some(0), Some(7)] {
-                    if let Some(j) = variant {
-                        raw.insert(n / 2 + j, b'C');
-                    }
-                    let query = prepared(&raw);
-                    for shift in [-176, -55, -23, -16, -1, 0, 16, 23, 55, 176] {
-                        let anchor = (start as i64 + shift) as u64;
-                        let hits = full.rescue(&f.reference, &f.index, &query, anchor, 220, None);
-                        for before in [true, false] {
-                            let actual = filtered.rescue(
-                                &f.reference,
-                                &f.index,
-                                &query,
-                                anchor,
-                                220,
-                                Some(before),
-                            );
-                            let allowed = |h: &&Hit| {
-                                if before {
-                                    h.reference.end <= anchor + raw.len() as u64
-                                } else {
-                                    h.reference.start >= anchor
-                                }
-                            };
-                            assert!(hits
-                                .iter()
-                                .filter(allowed)
-                                .eq(actual.iter().filter(allowed)));
-                        }
-                    }
-                }
+        let mut work = Corridor::default();
+        let query = prepared(&f.dna[301..451]);
+        for before in [false, true] {
+            let anchor = if before { 501 } else { 101 };
+            let hits = work.rescue(&f.reference, &f.index, &query, anchor, 200, Some(before));
+            assert!(hits.iter().any(|h| h.reference == (301..451)));
+            for hit in hits {
+                assert!(if before {
+                    hit.reference.end <= anchor + 150
+                } else {
+                    hit.reference.start >= anchor
+                });
             }
         }
-        assert!(filtered.dp_calls() < 2 * full.dp_calls());
     }
 
     #[test]
@@ -861,7 +573,7 @@ mod tests {
         let mut work = Corridor::default();
         let query = prepared(&f.dna[701..781]);
         let hits = work.rescue(&f.reference, &f.index, &query, 777, 420, None);
-        assert_eq!(hits.len(), 2);
+        assert_eq!(hits.iter().filter(|h| h.score == hits[0].score).count(), 2);
         assert_eq!(hits[0].score, hits[1].score);
         assert_eq!(hits[0].reference, 701..781);
         assert_eq!(hits[1].reference, 1053..1133);
@@ -894,15 +606,20 @@ mod tests {
     }
 
     #[test]
-    fn finds_short_chimera_arm_and_falls_back_without_word_votes() {
+    fn a_local_arm_requires_a_matching_word_before_alignment() {
         let f = fixture();
         let mut work = Corridor::default();
         let query = prepared(&f.dna[4933..4950]);
         let hits = work.rescue(&f.reference, &f.index, &query, 5000, 150, None);
         assert_eq!(hits[0].reference, 4933..4950);
-        let query = prepared(&f.dna[4975..4978]);
+        let mut divergent = f.dna[4975..5014].to_vec();
+        for base in divergent.iter_mut().skip(7).step_by(8) {
+            *base = crate::output::complement_base(*base);
+        }
+        let calls = work.dp_calls;
+        let query = prepared(&divergent);
         let hits = work.rescue(&f.reference, &f.index, &query, 4975, 0, None);
-        assert_eq!(hits[0].reference, 4975..4978);
-        assert_eq!(hits[0].score, 6);
+        assert!(hits.is_empty());
+        assert_eq!(work.dp_calls, calls);
     }
 }

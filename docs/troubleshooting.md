@@ -31,17 +31,19 @@ A large **<5 sites** count means many representatives have little callable evide
 
 ## Size a cluster job
 
-Start with the [measured memory and disk use](install.md#size-a-workstation-or-cluster-job). Reserve space for the prepared reference, final outputs and sorting files separately. For example, on a node with eight allocated CPUs, 16 GiB of allocated RAM and writable local scratch, you could start with these settings.
+Start with the [measured memory and disk use](install.md#size-a-workstation-or-cluster-job). Reserve space for the prepared reference, final outputs and sorting files separately. For example, with eight allocated CPUs, 16 GiB of RAM and writable local scratch, requesting five mapping threads leaves room for one thread to order output and up to two to write temporary sort files.
 
 ```sh
 mkdir -p "$PWD/scratch"
 citlali run meth -r refs/genome -1 R1.fastq.gz -2 R2.fastq.gz \
-  -d directional -t 7 -m 12GiB -T "$PWD/scratch" -o results/libA
+  -d directional -t 5 -m 12GiB -T "$PWD/scratch" -o results/libA
 ```
 
-- **Memory.** `-m` sets a working budget. Leave headroom for process overhead and other programs. Size suffixes use powers of 1024, and a bare integer specifies bytes. Use `-m 12000000000` to match the benchmark's decimal 12 GB. Reduce concurrency if several samples share a node.
-- **Threads.** `-t` sets mapping threads. With multiple mapping workers, one extra thread orders the output. A smaller memory budget can reduce the worker count. Check the scheduler's peak RSS before increasing parallelism.
+- **Memory.** `-m` sets a working budget. Leave headroom for process overhead and other programs. Size suffixes use powers of 1024, and a bare integer specifies bytes. Use `-m 12000000000` to request a working budget of 12 decimal GB. CITLALI can reduce the requested budget when it detects a tighter limit. Reduce concurrency if several samples share a node.
+- **Threads.** `-t` requests mapping threads. CITLALI caps the request at the number of available CPUs, which is also the default. After this cap, sorting can use up to one background writer for two requested threads and up to two writers for three or more. With one thread, sorting writes files synchronously. A tight memory budget can further reduce the number of mapping threads. When multiple mapping threads run, one extra thread orders output. Check both peak RSS and the memory charged to the job, including the file cache, before increasing parallelism.
 - **Temporary storage.** `-T` must point to an existing writable directory. Substitute your scheduler's local scratch path when available. Without `-T`, temporary files go beside the output. If sorting runs out of space, check both scratch and the destination quota.
+
+On Linux, CITLALI estimates the memory available at startup. When other jobs share a parent cgroup limit, it counts their current usage against that limit. It treats clean, inactive file pages as reclaimable when the kernel reports enough detail. Dirty pages, shared memory and anonymous allocations still count. Reserve extra room if those jobs can grow or if the scheduler protects their cache with `memory.min`. Give concurrent runs separate memory limits where possible.
 
 ## Recover a run
 

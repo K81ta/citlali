@@ -84,6 +84,11 @@ const depth = histogramStats({ 1: 1, 30: 500, 7800: 1 });
 assert.equal(depth.limit, 30);
 assert.equal(depth.tail, 1);
 assert.equal(depth.last, 7800);
+assert.equal(depth.bins[1], 2);
+const sparse = histogramStats({ 0: 100, 2: 4, 10000000000: 1 });
+assert.equal(sparse.total, 5);
+assert.equal(sparse.bins.join(","), "2,10000000000");
+assert.equal(histogramStats({ 0: 9 }).bins.length, 0);
 assert.equal(histogramStats({ 100: 1, 101: 1 }, true).median, 100.5);
 
 // Both axes use the same one-based positions, including the edges of an ignored cycle.

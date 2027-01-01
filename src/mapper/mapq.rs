@@ -1,13 +1,22 @@
 //! Mapping confidence from the score margins of a selected placement.
 
-use crate::fragment_record::MIN_CORRESPONDENCE_QUALITY;
-
 /// Highest reportable MAPQ.
-const MAX_MAPQ: u8 = 60;
+pub(super) const MAX_MAPQ: u8 = 60;
+const MILLIPHRED_PER_NAT: u32 = 4343;
+
+/// Smallest score difference at which the reported MAPQ saturates.
+pub(super) const SATURATING_GAP: i32 = (MAX_MAPQ as u32 * 2000).div_ceil(MILLIPHRED_PER_NAT) as i32;
+
+/// A match scores two units. Use the half-nat unit of the split penalty
+/// for both MAPQ evidence and the diagnostic trace (Q32 natural logs).
+pub(super) fn fixed_score(units: i32) -> i64 {
+    i64::from(units) << 31
+}
 
 // Convert fixed-point natural-log scores to Phred units.
 pub(crate) fn margin_phred(best: i64, competing: i64) -> i128 {
-    ((i128::from(best) - i128::from(competing)) * 4343) / (1000_i128 << 32)
+    ((i128::from(best) - i128::from(competing)) * i128::from(MILLIPHRED_PER_NAT))
+        / (1000_i128 << 32)
 }
 
 /// The evidence that sets the MAPQ of a fragment or of one of its sources.
@@ -18,8 +27,6 @@ pub(crate) struct MapqEvidence {
     pub best_score: i64,
     /// The best placement that changes the fragment or this source.
     pub best_competitor_score: Option<i64>,
-    /// Additional placements may compete with the selected identity.
-    pub unresolved_competitor: bool,
     /// Support in Phred, before the non-tie minimum and competitor limits.
     pub support_cap: u8,
     /// Number of M columns in the deterministic representative.
@@ -41,12 +48,15 @@ impl MapqEvidence {
             support_cap,
             #[cfg(any(test, feature = "diagnostics"))]
             observed_competitors: u64::from(best_competitor_score.is_some()),
-            ..Self::default()
+            #[cfg(any(test, feature = "diagnostics"))]
+            aligned_atoms: 0,
+            #[cfg(any(test, feature = "diagnostics"))]
+            physical_atoms: 0,
         }
     }
 
-    /// Convert a retained score margin into a conservative estimate, without
-    /// claiming empirical calibration or an exhaustive search.
+    /// An estimate from measured score differences and aligned support.
+    /// The search can miss alternatives, so the value can be overconfident.
     pub(crate) fn mapq(self, tied: bool) -> u8 {
         if tied {
             return 0;
@@ -55,18 +65,20 @@ impl MapqEvidence {
         let margin = self
             .best_competitor_score
             .map_or(support, |score| margin_phred(self.best_score, score));
-        let cap = i128::from(if self.unresolved_competitor {
-            MIN_CORRESPONDENCE_QUALITY - 1
-        } else {
-            MAX_MAPQ
-        });
-        margin.clamp(1, support.min(cap)) as u8
+        margin.clamp(1, support.min(i128::from(MAX_MAPQ))) as u8
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn affine_screen_reaches_the_reported_ceiling() {
+        let q = |gap| MapqEvidence::new(fixed_score(gap), Some(0), 80).mapq(false);
+        assert!(q(SATURATING_GAP - 1) < MAX_MAPQ);
+        assert_eq!(q(SATURATING_GAP), MAX_MAPQ);
+    }
 
     #[test]
     fn margin_handles_the_full_score_range() {
@@ -76,7 +88,7 @@ mod tests {
     }
 
     #[test]
-    fn mapq_follows_the_score_margin_and_unresolved_cap() {
+    fn mapq_follows_the_score_margin_and_aligned_support() {
         const NAT: i64 = 1 << 32;
         let evidence = MapqEvidence::new(100 * NAT, Some(98 * NAT), 40);
         assert_eq!(evidence.mapq(false), 8);
@@ -85,25 +97,18 @@ mod tests {
             best_competitor_score: Some(60 * NAT),
             ..evidence
         };
-        let unresolved = MapqEvidence {
-            unresolved_competitor: true,
-            ..repeat
-        };
+        assert_eq!(repeat.mapq(false), 40);
         for (nats, expected) in [(4, 17), (6, 26), (7, 30), (10, 43), (40, 60)] {
             let margin = MapqEvidence::new(100 * NAT, Some((100 - nats) * NAT), 80);
             assert_eq!(margin.mapq(false), expected);
         }
-        assert_eq!(unresolved.mapq(false), 19);
-        assert_eq!(unresolved.mapq(true), 0);
     }
 
     #[test]
-    fn no_runner_uses_aligned_support_and_the_unresolved_cap() {
+    fn no_runner_uses_aligned_support() {
         for cap in [0, 1, 17, 21, 60, 80] {
-            let mut evidence = MapqEvidence::new(100, None, cap);
+            let evidence = MapqEvidence::new(100, None, cap);
             assert_eq!(evidence.mapq(false), cap.clamp(1, 60));
-            evidence.unresolved_competitor = true;
-            assert_eq!(evidence.mapq(false), cap.clamp(1, 19));
             assert_eq!(evidence.mapq(true), 0);
         }
     }

@@ -60,24 +60,34 @@ pub fn parse_memory_size(value: &str) -> Result<u64, String> {
 }
 
 pub(crate) fn resolve_memory_budget(explicit: Option<u64>) -> Result<MemoryPlan, &'static str> {
-    if let Some(bytes) = explicit {
-        if bytes == 0 {
-            return Err(ZERO_BUDGET);
+    plan_budget(explicit, detected_memory_ceiling())
+}
+
+fn plan_budget(
+    explicit: Option<u64>,
+    detected: Option<(u64, MemoryBudgetSource)>,
+) -> Result<MemoryPlan, &'static str> {
+    if explicit == Some(0) {
+        return Err(ZERO_BUDGET);
+    }
+    if let Some((ceiling, source)) = detected {
+        let safe = auto_budget_from_ceiling(ceiling);
+        if safe == 0 {
+            return Err("detected memory ceiling leaves no working memory");
         }
+        if explicit.is_none_or(|bytes| bytes > safe) {
+            return Ok(MemoryPlan {
+                budget_bytes: safe,
+                source,
+                detected_ceiling_bytes: Some(ceiling),
+            });
+        }
+    }
+    if let Some(bytes) = explicit {
         return Ok(MemoryPlan {
             budget_bytes: bytes,
             source: MemoryBudgetSource::Explicit,
             detected_ceiling_bytes: None,
-        });
-    }
-    if let Some((ceiling, source)) = detected_memory_ceiling() {
-        if ceiling == 0 {
-            return Err("detected memory ceiling is zero");
-        }
-        return Ok(MemoryPlan {
-            budget_bytes: auto_budget_from_ceiling(ceiling),
-            source,
-            detected_ceiling_bytes: Some(ceiling),
         });
     }
     Ok(MemoryPlan {
@@ -149,15 +159,16 @@ where
     let (v2_path, v1_memory_path) = parse_cgroup_membership(membership);
     let mut limit = None;
     for line in mountinfo.lines() {
-        let fields = line.split_whitespace().collect::<Vec<_>>();
-        let Some(separator) = fields.iter().position(|field| *field == "-") else {
+        let mut fields = line.split_whitespace();
+        let (Some(root), Some(mount_point)) = (fields.nth(3), fields.next()) else {
             continue;
         };
-        if separator < 5 || fields.len() <= separator + 3 {
+        if !fields.any(|field| field == "-") {
             continue;
         }
-        let fs_type = fields[separator + 1];
-        let super_options = fields[separator + 3];
+        let (Some(fs_type), Some(super_options)) = (fields.next(), fields.nth(1)) else {
+            continue;
+        };
         let membership_path = if fs_type == "cgroup2" {
             v2_path
         } else if fs_type == "cgroup"
@@ -172,8 +183,8 @@ where
         let Some(membership_path) = membership_path else {
             continue;
         };
-        let root = decode_mountinfo_path(fields[3]);
-        let mount_point = decode_mountinfo_path(fields[4]);
+        let root = decode_mountinfo_path(root);
+        let mount_point = decode_mountinfo_path(mount_point);
         let Some(current_dir) = cgroup_mount_path(&root, &mount_point, membership_path) else {
             continue;
         };
@@ -196,14 +207,10 @@ fn parse_cgroup_membership(text: &str) -> (Option<&str>, Option<&str>) {
     let mut v2 = None;
     let mut v1_memory = None;
     for line in text.lines() {
-        let mut parts = line.splitn(3, ':');
-        let Some(_hierarchy) = parts.next() else {
+        let Some((_, rest)) = line.split_once(':') else {
             continue;
         };
-        let Some(controllers) = parts.next() else {
-            continue;
-        };
-        let Some(path) = parts.next() else {
+        let Some((controllers, path)) = rest.split_once(':') else {
             continue;
         };
         if !path.starts_with('/') {
@@ -232,7 +239,7 @@ fn decode_mountinfo_path(field: &str) -> PathBuf {
     while index < bytes.len() {
         if bytes[index] == b'\\' && index + 3 < bytes.len() {
             let digits = &bytes[index + 1..index + 4];
-            if digits.iter().all(|byte| matches!(*byte, b'0'..=b'7')) {
+            if matches!(digits, [b'0'..=b'3', b'0'..=b'7', b'0'..=b'7']) {
                 let value = (digits[0] - b'0') * 64 + (digits[1] - b'0') * 8 + (digits[2] - b'0');
                 decoded.push(value);
                 index += 4;
@@ -262,7 +269,7 @@ fn cgroup_mount_path(
 #[cfg(target_os = "linux")]
 fn hierarchy_cgroup_limit<F>(
     mount_point: &std::path::Path,
-    mut current_dir: PathBuf,
+    current_dir: PathBuf,
     file_name: &str,
     read_file: &mut F,
 ) -> Option<u64>
@@ -273,17 +280,46 @@ where
         return None;
     }
     let mut limit = None;
-    loop {
-        if let Some(value) = read_file(&current_dir.join(file_name))
+    // A parent ceiling is shared with siblings. Discount their current
+    // charges once, always relative to the original leaf. The leaf itself
+    // includes this process and is already covered by the plan.
+    // Clean inactive file pages can be dropped at once and do not count.
+    let usage = if file_name == "memory.max" {
+        "memory.current"
+    } else {
+        "memory.usage_in_bytes"
+    };
+    let mut leaf = None;
+    for dir in current_dir.ancestors() {
+        if let Some(value) = read_file(&dir.join(file_name))
             .as_deref()
             .and_then(parse_cgroup_limit)
         {
-            limit = Some(limit.map_or(value, |current: u64| current.min(value)));
+            let siblings = if dir == current_dir {
+                0
+            } else {
+                // A finite ancestor charges the whole subtree. Subtract
+                // our own usage once and discount only clean sibling cache.
+                let mut sample = |path: &std::path::Path| {
+                    let used = read_file(&path.join(usage))
+                        .as_deref()
+                        .and_then(parse_cgroup_limit);
+                    let clean = read_file(&path.join("memory.stat"))
+                        .as_deref()
+                        .and_then(clean_inactive_file);
+                    (used, clean)
+                };
+                let own = *leaf.get_or_insert_with(|| sample(&current_dir));
+                let (used, clean) = sample(dir);
+                let delta = |parent: Option<u64>, local| {
+                    parent.zip(local).map_or(0, |(p, l)| p.saturating_sub(l))
+                };
+                delta(used, own.0).saturating_sub(delta(clean, own.1))
+            };
+            let available = value.saturating_sub(siblings);
+            limit = Some(limit.map_or(available, |current: u64| current.min(available)));
         }
-        if current_dir == mount_point {
-            break;
-        }
-        if !current_dir.pop() {
+        if dir == mount_point {
             break;
         }
     }
@@ -292,14 +328,31 @@ where
 
 #[cfg(target_os = "linux")]
 fn parse_cgroup_limit(value: &str) -> Option<u64> {
-    let value = value.trim();
-    if value == "max" {
-        return None;
-    }
     value
+        .trim()
         .parse::<u64>()
         .ok()
         .filter(|&bytes| bytes < (1_u64 << 60))
+}
+
+#[cfg(target_os = "linux")]
+fn clean_inactive_file(stat: &str) -> Option<u64> {
+    let field = |name: &str| {
+        stat.lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))?
+            .parse::<u64>()
+            .ok()
+    };
+    // Version 1 counts descendants only in the total_ fields. The inactive
+    // list excludes tmpfs. Dirty pages must reach storage before reclaim, so
+    // they stay charged, as does everything when a field is missing.
+    let [inactive, dirty, writeback] = if field("total_inactive_file").is_some() {
+        ["total_inactive_file", "total_dirty", "total_writeback"]
+    } else {
+        ["inactive_file", "file_dirty", "file_writeback"]
+    }
+    .map(field);
+    Some(inactive?.saturating_sub(dirty?.saturating_add(writeback?)))
 }
 
 #[cfg(target_os = "linux")]
@@ -400,6 +453,96 @@ mod tests {
         }
         assert!(unsupported.contains("powers of 1024"));
         assert!(parse_memory_size("18446744073709551615KiB").is_err());
+    }
+
+    #[test]
+    fn explicit_budget_cannot_disable_detected_headroom() {
+        let limit = Some((16_000_000_000, MemoryBudgetSource::Cgroup));
+        let plan = plan_budget(Some(u64::MAX), limit).unwrap();
+        assert_eq!(plan.budget_bytes, 12_000_000_000);
+        assert_eq!(plan.source, MemoryBudgetSource::Cgroup);
+        assert_eq!(plan_budget(Some(1000), limit).unwrap().budget_bytes, 1000);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn leaf_only_limit_needs_no_usage_snapshot() {
+        let limit = linux_cgroup_memory_limit_from(
+            "0::/job",
+            "1 2 0:1 / /cg rw - cgroup2 cgroup rw",
+            |path| match path.to_str().unwrap() {
+                "/cg/job/memory.max" => Some("4096".into()),
+                "/cg/memory.max" => Some("max".into()),
+                _ => panic!("unexpected usage read: {}", path.display()),
+            },
+        );
+        assert_eq!(limit, Some(4096));
+        assert_eq!(
+            decode_mountinfo_path(r"/cg/a\040b\777"),
+            PathBuf::from(r"/cg/a b\777")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ancestor_usage_excludes_the_leaf_once() {
+        let limit = fake_cgroup_limit(
+            "0::/a/leaf",
+            "1 2 0:1 / /cg rw - cgroup2 cgroup rw",
+            &[
+                ("/cg/a/leaf/memory.max", "1000"),
+                ("/cg/a/leaf/memory.current", "100"),
+                ("/cg/a/memory.max", "1200"),
+                ("/cg/a/memory.current", "500"),
+                ("/cg/memory.max", "2000"),
+                ("/cg/memory.current", "1300"),
+            ],
+        );
+        assert_eq!(limit, Some(800));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sibling_usage_excludes_only_clean_inactive_file_pages() {
+        let v2 = |leaf_stat, parent_stat| {
+            fake_cgroup_limit(
+                "0::/a/leaf",
+                "1 2 0:1 / /cg rw - cgroup2 cgroup rw",
+                &[
+                    ("/cg/a/leaf/memory.current", "100"),
+                    ("/cg/a/leaf/memory.stat", leaf_stat),
+                    ("/cg/a/memory.max", "1200"),
+                    ("/cg/a/memory.current", "900"),
+                    ("/cg/a/memory.stat", parent_stat),
+                ],
+            )
+        };
+        // Siblings hold 800 bytes: 500 inactive, of which 60 await storage.
+        let leaf = "file 40\nfile_dirty 10\nfile_writeback 0\ninactive_file 30\n";
+        let parent = "file 700\nshmem 150\nfile_dirty 50\nfile_writeback 20\ninactive_file 530\nactive_file 20\n";
+        assert_eq!(v2(leaf, parent), Some(840));
+        // Without every count, all sibling usage stays charged.
+        assert_eq!(v2("", parent), Some(400));
+        assert_eq!(v2(leaf, "inactive_file 530\n"), Some(400));
+
+        let v1 = fake_cgroup_limit(
+            "7:memory:/a/leaf",
+            "1 2 0:1 / /cg rw - cgroup cgroup rw,memory",
+            &[
+                ("/cg/a/leaf/memory.usage_in_bytes", "100"),
+                (
+                    "/cg/a/leaf/memory.stat",
+                    "total_dirty 10\ntotal_writeback 0\ntotal_inactive_file 30\n",
+                ),
+                ("/cg/a/memory.limit_in_bytes", "1200"),
+                ("/cg/a/memory.usage_in_bytes", "900"),
+                (
+                    "/cg/a/memory.stat",
+                    "dirty 0\nwriteback 0\ninactive_file 0\ntotal_dirty 50\ntotal_writeback 20\ntotal_inactive_file 530\n",
+                ),
+            ],
+        );
+        assert_eq!(v1, Some(840));
     }
 
     #[test]

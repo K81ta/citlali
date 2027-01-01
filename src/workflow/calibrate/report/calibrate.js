@@ -107,7 +107,7 @@ function endDiagnostics() {
     if (input) {
       show(() =>
         rawPanels(
-          mates.map((m) => cycles(0, m)),
+          mates.map((_, i) => report.input_cycles[i][rawEnd]),
           metric === 3,
           x,
           metrics[metric] + " · Raw " + (rawEnd ? "3′" : "5′"),

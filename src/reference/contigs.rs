@@ -1,6 +1,3 @@
-use super::error::{invalid, Result};
-use super::packing::ByteBatch;
-use md5::Context as Md5Context;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -35,48 +32,6 @@ mod m5_hex {
         u128::from_str_radix(&hex, 16)
             .map(u128::to_be_bytes)
             .map_err(serde::de::Error::custom)
-    }
-}
-
-pub(super) struct ContigAccumulator {
-    name: String,
-    length: u64,
-    m5: Md5Context,
-    batch: ByteBatch,
-}
-
-impl ContigAccumulator {
-    pub(super) fn new(name: String) -> Self {
-        Self {
-            name,
-            length: 0,
-            m5: Md5Context::new(),
-            batch: ByteBatch::new(),
-        }
-    }
-
-    pub(super) fn push(&mut self, uppercase: u8) {
-        if let Some(bytes) = self.batch.push(uppercase) {
-            self.m5.consume(bytes);
-        }
-        self.length += 1;
-    }
-
-    pub(super) fn finish(mut self, internal_id: u64, base_offset: u64) -> Result<ContigRecord> {
-        if self.length == 0 {
-            return Err(invalid(format!(
-                "FASTA contig {} has no sequence",
-                self.name
-            )));
-        }
-        self.m5.consume(self.batch.tail());
-        Ok(ContigRecord {
-            internal_id,
-            name: self.name,
-            base_offset,
-            base_length: self.length,
-            m5: self.m5.finalize().into(),
-        })
     }
 }
 

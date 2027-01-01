@@ -16,7 +16,7 @@ use workflow::{
 #[test]
 fn paired_run_preserves_raw_reads_and_publishes_bam_and_artifact() {
     use citlali::fragment_record::artifact::ArtifactReader;
-    use citlali::runtime::memory::MemoryBudget;
+    use citlali::runtime::memory::Capacity;
 
     let dir = tempfile::tempdir().unwrap();
     let reference = sample_reference();
@@ -87,7 +87,7 @@ fn paired_run_preserves_raw_reads_and_publishes_bam_and_artifact() {
         assert!(execution.get(key).is_none(), "{key}");
     }
     let original = CanonicalReference::open(&reference).unwrap();
-    let artifact_memory = MemoryBudget::new(16 * 1024 * 1024).unwrap();
+    let artifact_memory = Capacity::new(16 * 1024 * 1024).unwrap();
     let mut reader = ArtifactReader::open(
         &output.join("mapping.citlali-fragments"),
         &original,

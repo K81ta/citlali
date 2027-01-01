@@ -14,11 +14,11 @@ pub(crate) fn runtime_config(
     const HEAP_PER_WORKER: usize = 6 * MIB;
     // Plan room for the full window of regular chunks in addition to each worker's
     // active mapping storage. The FASTQ payload has a base and a quality byte, and
-    // the prepared rows and the columns of the saved records coexist with it. The
+    // the input and ordered results can coexist until the sink drains them. The
     // allowance for each base also covers short reads, whose rows are mostly fixed
     // fields. This is headroom for selecting worker count, not an admission limit.
-    const PREPARED_BYTES_PER_BASE: usize = 120;
-    const RETAINED_CHUNK_BYTES: usize = CHUNK_BYTES + CHUNK_BYTES / 2 * PREPARED_BYTES_PER_BASE;
+    const RESULT_BYTES_PER_BASE: usize = 120;
+    const RETAINED_CHUNK_BYTES: usize = CHUNK_BYTES + CHUNK_BYTES / 2 * RESULT_BYTES_PER_BASE;
     // Once the scheduling window is full, more memory is useful for sorting.
     // Leave at least a quarter of working memory for output.
     let mapping_target = 64 * MIB + threads.max(1) * scaled(32, 24) * MIB;

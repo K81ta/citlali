@@ -61,7 +61,7 @@ pub(super) const NO_DEDUP_HELP: &str =
 const THREADS_HELP: &str =
     "Maximum CPU threads. Low memory can reduce the number used (default: available CPUs)";
 const MAPPING_THREADS_HELP: &str =
-    "Mapping threads (default: available CPUs; may be reduced by memory). One extra thread orders output when more than one mapper is used";
+    "Mapping threads (default: available CPUs). Low memory can reduce the mapper count. Multiple mappers use one extra thread to order output. During run, sorting can use up to one additional writer at -t 2 or two at -t 3 and above";
 const MEMORY_HELP: &str = "Memory budget, e.g. 12GiB (default: most of the detected memory)";
 const TEMP_HELP: &str = "Existing directory for temporary files (default: beside --out)";
 
@@ -652,11 +652,7 @@ impl ValueEnum for MethDirectionality {
         &[Self::Directional, Self::Pbat, Self::NonDirectional]
     }
     fn to_possible_value(&self) -> Option<PossibleValue> {
-        Some(PossibleValue::new(match self {
-            Self::Directional => "directional",
-            Self::Pbat => "pbat",
-            Self::NonDirectional => "non-directional",
-        }))
+        Some(PossibleValue::new(self.name()))
     }
 }
 
@@ -799,16 +795,6 @@ impl TryFrom<MethRunArgs> for AnalysisRunRequest {
     }
 }
 
-impl MethDirectionality {
-    fn mode(self) -> AnalysisMode {
-        match self {
-            MethDirectionality::Directional => AnalysisMode::MethDirectional,
-            MethDirectionality::NonDirectional => AnalysisMode::Meth,
-            MethDirectionality::Pbat => AnalysisMode::MethPbat,
-        }
-    }
-}
-
 fn analysis_request(
     args: RunArgs,
     mode: AnalysisMode,
@@ -931,7 +917,8 @@ fn list_outputs(output: &Path) -> Result<(), String> {
         })
         .map_err(|error| format!("list {}: {error}", output.display()))?;
     // The HTML report comes first: it is what a user opens next.
-    files.sort_by_key(|path| (path.extension() != Some("html".as_ref()), path.clone()));
+    let other = |path: &Path| path.extension() != Some("html".as_ref());
+    files.sort_unstable_by(|a, b| (other(a), a).cmp(&(other(b), b)));
     for path in files {
         status(format_args!("wrote {}", path.display()));
     }

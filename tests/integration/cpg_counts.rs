@@ -175,18 +175,8 @@ fn low_memory_falls_back_to_sorting_without_changing_the_outputs() {
                 .cpg_coverage
                 .reference_cpgs;
         assert!(counts > 8_000_000);
-        assert!(
-            array_report
-                .runtime
-                .downstream_memory_budget_high_water_bytes
-                > counts
-        );
-        assert!(
-            sorted_report
-                .runtime
-                .downstream_memory_budget_high_water_bytes
-                < counts
-        );
+        assert!(array_report.runtime.observed_projection_and_counts_bytes > counts);
+        assert!(sorted_report.runtime.observed_projection_and_counts_bytes < counts);
     }
 }
 

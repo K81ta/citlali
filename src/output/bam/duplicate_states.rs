@@ -1,6 +1,11 @@
 //! The duplicate state of each fragment, known only after molecule grouping.
 
-use crate::runtime::memory::MemoryCredit;
+use super::{
+    join::{JoinCodec, JoinEntry, JoinSorter},
+    BamOutputError,
+};
+use crate::runtime::external_sort::{ExternalSortConfig, ExternalSorter, SpillDiskTracker};
+use crate::runtime::memory::Capacity;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DuplicateState {
@@ -12,42 +17,65 @@ pub(crate) enum DuplicateState {
 }
 
 impl DuplicateState {
-    pub(super) const fn tag(self) -> &'static str {
+    pub(super) const fn zd_tag(self) -> &'static [u8] {
         match self {
-            Self::Unresolved => "unresolved",
-            Self::Singleton => "singleton",
-            Self::Representative | Self::Duplicate => "resolved_group",
+            Self::Unresolved => b"ZDZunresolved\0",
+            Self::Singleton => b"ZDZsingleton\0",
+            Self::Representative | Self::Duplicate => b"ZDZresolved_group\0",
         }
     }
 }
 
-/// Two bits for each fragment, in input order.
-///
-/// BAM output takes this table by value, so it cannot start before grouping has
-/// finished it. Without grouping the table is empty.
+/// Grouping disabled, two bits per fragment, or a stream of sparse assignments.
 #[derive(Default)]
-pub(crate) struct DuplicateStates {
+pub(crate) struct DuplicateStates<'a> {
+    fragments: u64,
     states: Vec<u8>,
-    _credit: Option<MemoryCredit>,
+    pub(super) join: Option<Box<JoinSorter<'a>>>,
 }
 
-impl DuplicateStates {
-    pub(super) const fn bytes(fragments: u64) -> u64 {
-        fragments.div_ceil(4)
-    }
-
-    /// All fragments start as unresolved. `credit` covers `bytes`.
-    pub(super) fn new(bytes: usize, credit: MemoryCredit) -> Self {
-        Self {
-            states: vec![0; bytes],
-            _credit: Some(credit),
+impl<'a> DuplicateStates<'a> {
+    pub(super) fn new(
+        fragments: u64,
+        capacity: Capacity,
+        config: &ExternalSortConfig,
+        tracker: &'a SpillDiskTracker,
+    ) -> Result<Self, BamOutputError> {
+        let bytes = fragments.div_ceil(4);
+        if bytes <= capacity.limit_bytes() as u64 {
+            return Ok(Self {
+                fragments,
+                states: vec![0; bytes as usize],
+                join: None,
+            });
         }
+        // Assignments persist while other output streams finish. Keep them
+        // in the duplicate slot until BAM becomes the sole writer.
+        let join = ExternalSorter::new(JoinCodec, config, &capacity, tracker)?;
+        Ok(Self {
+            fragments,
+            states: Vec::new(),
+            join: Some(Box::new(join)),
+        })
     }
 
-    /// Sets the state of a fragment, once.
-    pub(crate) fn set(&mut self, ordinal: u64, state: DuplicateState) {
-        debug_assert_eq!(self.get(ordinal), DuplicateState::Unresolved);
+    pub(crate) fn set(&mut self, ordinal: u64, state: DuplicateState) -> Result<(), String> {
+        if ordinal >= self.fragments || state == DuplicateState::Unresolved {
+            return Err(format!(
+                "invalid duplicate assignment for fragment {ordinal} of {}",
+                self.fragments
+            ));
+        }
+        if let Some(join) = &mut self.join {
+            return join
+                .push(JoinEntry::State(ordinal, state))
+                .map_err(|e| e.to_string());
+        }
+        if self.get(ordinal) != DuplicateState::Unresolved {
+            return Err(format!("duplicate assignment for fragment {ordinal}"));
+        }
         self.states[(ordinal / 4) as usize] |= (state as u8) << (ordinal % 4 * 2);
+        Ok(())
     }
 
     pub(super) fn get(&self, ordinal: u64) -> DuplicateState {
@@ -66,15 +94,22 @@ impl DuplicateStates {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::memory::MemoryBudget;
 
     #[test]
     fn states_keep_apart_in_their_bytes_and_default_to_unresolved() {
         use DuplicateState::{Duplicate, Representative, Singleton, Unresolved};
-        let budget = MemoryBudget::new(3).unwrap();
-        let bytes = DuplicateStates::bytes(9) as usize;
-        let mut states = DuplicateStates::new(bytes, budget.reserve_now(bytes).unwrap());
-        assert_eq!(budget.snapshot().current_bytes, 3);
+        let capacity = Capacity::new(3).unwrap();
+        let tracker = SpillDiskTracker::new();
+        let config = ExternalSortConfig {
+            temp_root: Default::default(),
+            run_budget_divisor: 1,
+            merge_fan_in: 2,
+        };
+        let mut states = DuplicateStates::new(9, capacity, &config, &tracker).unwrap();
+        assert_eq!(states.states.capacity(), 3);
+        assert!(states.set(9, Singleton).is_err());
+        assert!(states.set(u64::MAX, Singleton).is_err());
+        assert!(states.set(0, Unresolved).is_err());
         let expected = [
             Duplicate,
             Unresolved,
@@ -88,14 +123,15 @@ mod tests {
         ];
         for (ordinal, state) in (0..).zip(expected) {
             if state != Unresolved {
-                states.set(ordinal, state);
+                states.set(ordinal, state).unwrap();
+                assert!(states.set(ordinal, Duplicate).is_err());
             }
         }
         for (ordinal, state) in (0..).zip(expected) {
             assert_eq!(states.get(ordinal), state);
         }
         drop(states);
-        assert_eq!(budget.snapshot().current_bytes, 0);
+        assert_eq!(tracker.high_water_bytes(), 0);
         assert_eq!(DuplicateStates::default().get(u64::MAX), Unresolved);
     }
 }

@@ -3,7 +3,7 @@
 pub mod bam;
 pub(crate) mod bgzf;
 pub(crate) use bam::{BamConsumer, BamOutputConfig};
-pub(crate) use bam::{BamProjector, BamRecord, DuplicateState, DuplicateStates};
+pub(crate) use bam::{BamRecord, DuplicateState, DuplicateStates};
 
 /// Case-preserving IUPAC complement, or zero for an invalid byte.
 #[inline]

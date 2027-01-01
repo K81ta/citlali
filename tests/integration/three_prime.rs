@@ -268,10 +268,10 @@ fn trim_removes_the_only_evidence_distinguishing_two_genomic_copies() {
         &reverse_complement(&converted[24..54]),
     );
     // R2 keeps its evidence when only R1 is trimmed.
-    for (name, trim, expected_ties) in [
-        ("unmasked", "0", 0),
-        ("one-mate", "6,0", 0),
-        ("masked", "6,16", 1),
+    for (name, trim, mapped) in [
+        ("unmasked", "0", 1),
+        ("one-mate", "6,0", 1),
+        ("masked", "6,16", 0),
     ] {
         let out = root.join(name);
         run(&[
@@ -297,12 +297,12 @@ fn trim_removes_the_only_evidence_distinguishing_two_genomic_copies() {
         let report: serde_json::Value =
             serde_json::from_slice(&fs::read(out.join("citlali.json")).unwrap()).unwrap();
         assert_eq!(
-            report["mapping_summary"]["mapped"], 1,
+            report["mapping_summary"]["mapped"], mapped,
             "{name}: {}",
             report["mapping_summary"]
         );
         assert_eq!(
-            report["mapping_summary"]["counts"]["equal_best_distinct_identity"], expected_ties,
+            report["mapping_summary"]["counts"]["equal_best_distinct_identity"], 0,
             "{name}: {}",
             report["mapping_summary"]
         );

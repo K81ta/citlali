@@ -20,7 +20,7 @@ use crate::mapper::runtime::MapperRunContext;
 use crate::reference::CanonicalReference;
 use crate::runtime::budget::{resolve_memory_budget, MemoryPlan};
 use crate::runtime::external_sort::{ExternalSortConfig, SpillDiskTracker};
-use crate::runtime::publish::{require_absent, sync_directory, StagedDir};
+use crate::runtime::publish::{move_exclusive, sync_directory, StagedDir};
 use crate::search::{SearchError, SearchIndex, SearchSpace};
 const DEFAULT_COMPRESSION_LEVEL: u32 = 6;
 
@@ -148,13 +148,7 @@ impl fmt::Display for AnalysisRunError {
 impl Error for AnalysisRunError {}
 
 pub(super) fn external_sort_config(root: PathBuf) -> ExternalSortConfig {
-    ExternalSortConfig {
-        temp_root: root,
-        // Molecules, BAM records and methylation rows can coexist. Leave
-        // a fourth share for merge heads, record decoding and codecs.
-        run_budget_divisor: 4,
-        merge_fan_in: ExternalSortConfig::ADAPTIVE_MERGE_FAN_IN,
-    }
+    ExternalSortConfig::dedicated(root)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,6 +156,24 @@ pub enum MethDirectionality {
     Directional,
     Pbat,
     NonDirectional,
+}
+
+impl MethDirectionality {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Directional => "directional",
+            Self::Pbat => "pbat",
+            Self::NonDirectional => "non-directional",
+        }
+    }
+
+    pub(crate) fn mode(self) -> AnalysisMode {
+        match self {
+            Self::Directional => AnalysisMode::MethDirectional,
+            Self::NonDirectional => AnalysisMode::Meth,
+            Self::Pbat => AnalysisMode::MethPbat,
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -181,23 +193,24 @@ enum Override {
     Sequence(Vec<u8>),
 }
 
-fn normalize_adapter(option: &str, value: Option<&str>) -> Result<Override, String> {
-    let Some(value) = value else {
+fn normalize_adapter(option: &str, value: Option<String>) -> Result<Override, String> {
+    let Some(mut value) = value else {
         return Ok(Override::Inherit);
     };
     if value.eq_ignore_ascii_case("none") {
         return Ok(Override::Disable);
     }
+    value.make_ascii_uppercase();
     if value.len() < ADAPTER_MIN_ALIGNED_BASES
         || !value
             .bytes()
-            .all(|b| crate::fragment::adapters::is_adapter_base(b.to_ascii_uppercase()))
+            .all(crate::fragment::adapters::is_adapter_base)
     {
         return Err(format!(
             "{option}: expected an A/C/G/T sequence of at least {ADAPTER_MIN_ALIGNED_BASES} bases or none"
         ));
     }
-    Ok(Override::Sequence(value.to_ascii_uppercase().into_bytes()))
+    Ok(Override::Sequence(value.into_bytes()))
 }
 
 pub(super) struct AdapterPlan {
@@ -211,7 +224,7 @@ impl AdapterPlan {
     pub(super) fn new(
         preset: AdapterPreset,
         paired: bool,
-        [r1, r2]: [Option<&str>; 2],
+        [r1, r2]: [Option<String>; 2],
     ) -> Result<Self, String> {
         let overrides = [
             normalize_adapter("--adapter1", r1)?,
@@ -247,6 +260,12 @@ impl AdapterPlan {
             preset,
             paired,
         })
+    }
+
+    pub(super) fn inherits_kit(&self) -> bool {
+        self.overrides
+            .iter()
+            .any(|v| matches!(v, Override::Inherit))
     }
 
     pub(super) fn detector(&self, mode: AnalysisMode) -> Option<Detector> {
@@ -293,11 +312,18 @@ impl AdapterPlan {
 pub(super) struct OpenedMapping {
     pub reference: CanonicalReference,
     pub indexes: Vec<SearchIndex>,
-    pub runtime: crate::mapper::runtime::RuntimeConfig,
     pub threads: usize,
-    pub streaming_bytes: usize,
     pub with_indexes: usize,
     pub without_indexes: usize,
+}
+
+fn resolve_threads(threads: Option<usize>) -> Result<usize, String> {
+    let available = std::thread::available_parallelism().map_or(1, usize::from);
+    let threads = threads.unwrap_or(available).min(available);
+    if threads == 0 {
+        return Err("threads must be greater than zero".to_owned());
+    }
+    Ok(threads)
 }
 
 pub(super) fn open_mapping(
@@ -305,13 +331,8 @@ pub(super) fn open_mapping(
     mode: AnalysisMode,
     threads: Option<usize>,
     budget: u64,
-    max_mate_gap: u64,
 ) -> Result<OpenedMapping, String> {
-    let available = std::thread::available_parallelism().map_or(1, usize::from);
-    let threads = threads.unwrap_or(available).min(available);
-    if threads == 0 {
-        return Err("threads must be greater than zero".to_owned());
-    }
+    let threads = resolve_threads(threads)?;
     let selected: &[SearchSpace] = if mode == AnalysisMode::Dna {
         &[SearchSpace::Dna]
     } else {
@@ -351,13 +372,10 @@ pub(super) fn open_mapping(
         ),
         error => error.to_string(),
     })?;
-    let (runtime, streaming_bytes) = runtime_config(max_mate_gap, threads, working.with_indexes)?;
     Ok(OpenedMapping {
         reference,
         indexes,
-        runtime,
         threads,
-        streaming_bytes,
         with_indexes: working.with_indexes,
         without_indexes: working.without_indexes,
     })
@@ -413,26 +431,24 @@ fn execute_run_inner(
     let plan = AdapterPlan::new(
         request.adapter,
         paired,
-        [request.adapter_r1.as_deref(), request.adapter_r2.as_deref()],
+        [request.adapter_r1, request.adapter_r2],
     )?;
     let memory = resolve_memory_budget(request.memory_bytes)?;
     let OpenedMapping {
         reference,
         indexes,
-        runtime,
         threads,
-        streaming_bytes,
         without_indexes,
-        ..
+        with_indexes,
     } = open_mapping(
         &request.reference,
         request.mode,
         request.threads,
         memory.budget_bytes,
-        request.max_mate_gap,
     )?;
+    let (runtime, streaming_bytes) = runtime_config(request.max_mate_gap, threads, with_indexes)?;
     #[cfg(feature = "diagnostics")]
-    crate::diagnostics::set_contigs(&reference);
+    crate::diagnostics::set_contigs(&reference)?;
     let end_intervals = request.end_intervals;
     publish(
         &request.output,
@@ -442,13 +458,13 @@ fn execute_run_inner(
         threads,
         request.outputs,
         request.save_fragments,
-        |config, spill_tracker, completed_archive| {
+        |config, input_root, spill_tracker, completed_archive| {
             let mut input = super::prepared_run::mapping_input(inputs, runtime)?;
             let mut detector = plan.detector(request.mode);
             if let Some(detector) = &mut detector {
                 input
                     .reader
-                    .sample_prefix(DETECT_MAX_FRAGMENTS, &config.temp_root, |records| {
+                    .sample_prefix(DETECT_MAX_FRAGMENTS, input_root, |records| {
                         detector.observe(records)
                     })?;
             }
@@ -507,41 +523,67 @@ fn publish(
     save_fragments: bool,
     produce: impl FnOnce(
         &super::WorkflowOutputConfig,
+        &Path,
         &SpillDiskTracker,
         &mut Option<PathBuf>,
     ) -> Result<super::WorkflowSummary, String>,
 ) -> Result<super::WorkflowSummary, String> {
     let mut staged = stage_output(output)?;
+    // Each sorter creates and removes its own unique directory. Reduced QC
+    // files stay open in the returned summary, so their parent must outlive
+    // the private input workspace (Windows deletes them on last close).
+    let sort_root = temp_dir.unwrap_or(staged.parent());
     let scratch = tempfile::Builder::new()
-        .prefix(".citlali-sort-")
-        .tempdir_in(temp_dir.unwrap_or(staged.parent()))
+        .prefix(".citlali-input-")
+        .tempdir_in(sort_root)
         .map_err(|e| e.to_string())?;
-    let temp_root = scratch.path().to_owned();
+    // A pre-existing empty output directory must stay empty for publication.
+    let sort_root = if temp_dir.is_some()
+        && output.is_dir()
+        && sort_root.canonicalize().map_err(|e| e.to_string())?
+            == output.canonicalize().map_err(|e| e.to_string())?
+    {
+        staged.parent()
+    } else {
+        sort_root
+    };
     let config = super::WorkflowOutputConfig {
-        bam_sort: external_sort_config(temp_root.join("bam-sort")),
-        meth_sort: external_sort_config(temp_root.join("meth-sort")),
+        bam_sort: external_sort_config(sort_root.to_owned()),
+        meth_sort: external_sort_config(sort_root.to_owned()),
         root: staged.path().to_owned(),
-        temp_root,
+        temp_root: sort_root.to_owned(),
         compression_level: DEFAULT_COMPRESSION_LEVEL,
-        output_threads: output_threads.max(1),
+        output_threads,
         memory_bytes,
         outputs,
         save_fragments,
     };
     let mut completed_archive = None;
-    let result = produce(&config, &SpillDiskTracker::new(), &mut completed_archive).and_then(
-        |mut summary| {
-            scratch.close().map_err(|e| e.to_string())?;
-            summary.runtime.memory = Some(memory);
-            crate::report::write_reports(staged.path(), &summary)
-                .map_err(|error| error.to_string())?;
-            publish_stage(&mut staged, output)?;
-            Ok(summary)
-        },
-    );
+    let result = produce(
+        &config,
+        scratch.path(),
+        &SpillDiskTracker::new(),
+        &mut completed_archive,
+    )
+    .and_then(|mut summary| {
+        summary.runtime.memory = Some(memory);
+        crate::report::write_reports(staged.path(), &summary).map_err(|error| error.to_string())?;
+        scratch.close().map_err(|e| e.to_string())?;
+        publish_stage(&mut staged, output)?;
+        Ok(summary)
+    });
     result.map_err(|error| {
         if let Some(archive) = completed_archive {
-            recover_completed_archive(error, &archive, output, staged.parent())
+            let message = recover_completed_archive(error, &archive, output, staged.parent());
+            if !matches!(archive.try_exists(), Ok(false)) {
+                staged.preserve();
+                format!(
+                    "{message}\nCompleted fragment archive retained at {}",
+                    archive.display()
+                )
+            } else {
+                message
+            }
         } else {
             error
         }
@@ -572,8 +614,6 @@ fn recover_completed_archive(
 ) -> String {
     use crate::fragment_record::artifact::EXTENSION;
 
-    // Plain rename keeps recovery on the same filesystem as the output.
-    // A file created between the absence check and rename can be replaced.
     for n in 0..=u32::MAX {
         if crate::runtime::cancel::check().is_err() {
             return error;
@@ -584,14 +624,16 @@ fn recover_completed_archive(
             format!("recovered-{n}.{EXTENSION}")
         };
         let destination = output.with_added_extension(suffix);
-        match require_absent(&destination).and_then(|()| std::fs::rename(archive, &destination)) {
+        match move_exclusive(archive, &destination) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
                 return format!("{error}\nCould not recover the completed fragment archive: {e}")
             }
         }
-        let _ = sync_directory(parent);
+        if let Err(e) = sync_directory(parent) {
+            return format!("{error}\nRecovered completed fragment archive: {}\nParent directory sync failed: {e}", destination.display());
+        }
         return format!(
             "{error}\nRecovered completed fragment archive: {}\nTo regenerate outputs, use its path as ARCHIVE: citlali export -r REFERENCE -o NEW_OUTPUT -- ARCHIVE\nTo match the original outputs, repeat any options supported by export, such as --emit or --no-mbias.",
             destination.display()
@@ -612,11 +654,7 @@ pub fn execute_export(
     read_group: ReadGroupOverrides,
 ) -> Result<crate::workflow::WorkflowSummary, AnalysisRunError> {
     read_group.validate().map_err(AnalysisRunError::new)?;
-    let available = std::thread::available_parallelism().map_or(1, usize::from);
-    let output_threads = threads.unwrap_or(available).min(available);
-    if output_threads == 0 {
-        return Err(AnalysisRunError::new("threads must be greater than zero"));
-    }
+    let output_threads = resolve_threads(threads).map_err(AnalysisRunError::new)?;
     let memory = resolve_memory_budget(memory).map_err(AnalysisRunError::new)?;
     let (reference, working) =
         CanonicalReference::open_budgeted(reference_path, &[], memory.budget_bytes)
@@ -629,7 +667,7 @@ pub fn execute_export(
         output_threads,
         outputs,
         false,
-        |config, spill_tracker, _| {
+        |config, _, spill_tracker, _| {
             super::export_staged(artifact, &reference, config, read_group, spill_tracker)
         },
     )
@@ -657,8 +695,7 @@ mod tests {
         let root = dir.path().join("ref");
         std::fs::write(&fasta, ">chr1\nACGTTGCAACGTACGTTGCAACGT\n").unwrap();
         crate::reference::prepare_reference(&fasta, &root).unwrap();
-        let open =
-            |threads| open_mapping(&root, AnalysisMode::Meth, Some(threads), 256 << 20, 1000);
+        let open = |threads| open_mapping(&root, AnalysisMode::Meth, Some(threads), 256 << 20);
         for threads in [1, 2] {
             let mapping = open(threads).unwrap();
             assert_eq!(mapping.indexes[0].space(), SearchSpace::C2t);
@@ -692,7 +729,9 @@ mod tests {
         crate::reference::prepare_reference(&at("ref.fa"), &at("ref")).unwrap();
         let budget = resolve_memory_budget(Some(256 << 20)).unwrap();
         let mode = AnalysisMode::Dna;
-        let mapping = open_mapping(&at("ref"), mode, Some(2), budget.budget_bytes, 1000).unwrap();
+        let mapping = open_mapping(&at("ref"), mode, Some(2), budget.budget_bytes).unwrap();
+        let (runtime, streaming_bytes) =
+            runtime_config(1000, mapping.threads, mapping.with_indexes).unwrap();
         // Exercise the real preparation failure before any frame can be published.
         // A normal CLI request derives these two layouts from the same input.
         let catalog = RunSemanticCatalog::new(
@@ -709,7 +748,7 @@ mod tests {
             mapping.threads,
             OutputRequest::default(),
             true,
-            |config, tracker, complete| {
+            |config, _, tracker, complete| {
                 crate::workflow::run(
                     &mapping.reference,
                     &catalog,
@@ -718,13 +757,13 @@ mod tests {
                         kinds: Outputs::default(),
                     },
                     tracker,
-                    mapping.streaming_bytes,
+                    streaming_bytes,
                     complete,
                     |sink| {
                         sink.map(
                             crate::workflow::prepared_run::mapping_input(
                                 vec![FastqInput::single(at("input.fq"))],
-                                mapping.runtime,
+                                runtime,
                             )?,
                             MapperRunContext {
                                 interpreter: FragmentInterpreter::new([MateAdapter::None; 2]),

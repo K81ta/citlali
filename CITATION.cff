@@ -1,8 +1,8 @@
 cff-version: 1.2.0
 message: "If you use CITLALI, please cite the software using the metadata below."
 title: "CITLALI"
-version: 0.5.0
-date-released: 2026-12-30
+version: 0.6.0
+date-released: 2027-01-02
 authors:
   - name: K81ta
 license: MIT

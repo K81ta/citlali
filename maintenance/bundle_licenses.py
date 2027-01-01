@@ -61,6 +61,12 @@ EXTRA_NOTICE_COMMENTS: dict[str, tuple[str, ...]] = {
     "zstd-sys": ("zstd/lib/common/xxhash.h", "zstd/lib/common/threading.h"),
 }
 
+# License files of vendored C code outside the crate root. Not every target
+# links these crates. Recheck the paths when the crate is updated.
+VENDORED_NOTICE_FILES: dict[str, tuple[str, ...]] = {
+    "libmimalloc-sys": ("c_src/mimalloc/v3/LICENSE",),
+}
+
 
 def detect_host_target() -> str:
     output = subprocess.check_output(["rustc", "-vV"], encoding="utf-8")
@@ -185,6 +191,9 @@ def collect_libraries(
 
         for relative in extras.get(name, ()):
             licenses.append({"file": relative, "text": read_leading_comment(pkg_dir / relative)})
+        for relative in VENDORED_NOTICE_FILES.get(name, ()):
+            text = normalize_text((pkg_dir / relative).read_text(encoding="utf-8"))
+            licenses.append({"file": relative, "text": text})
 
         entry: dict[str, Any] = {
             "package_name": name,

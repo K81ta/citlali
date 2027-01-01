@@ -67,22 +67,29 @@ impl<'a> Profile<'a> {
         let n = sequence.len();
         let (bases, phred) = bytes.split_at_mut(n + PAD);
         debug_assert_eq!(n, quality.len());
+        #[cfg(target_arch = "x86_64")]
+        let mut high = true;
         for (i, (&raw, &q)) in sequence.iter().zip(quality).enumerate() {
             let j = if REVERSE { n - 1 - i } else { i };
             let base = definite_base(raw);
-            let q = q.saturating_sub(b'!');
+            // FASTQ ingestion has validated Phred+33 for both mates.
+            let q = q - b'!';
             phred[j] = if q >= MIN_OVERLAP_PHRED && base.is_some() {
                 q
             } else {
                 0
             };
+            #[cfg(target_arch = "x86_64")]
+            {
+                high &= phred[j] >= 30;
+            }
             bases[j] = if REVERSE { base.map(complement) } else { base }.unwrap_or(0);
         }
         Self {
             bases,
             phred,
             #[cfg(target_arch = "x86_64")]
-            high: phred[..n].iter().all(|&q| q >= 30),
+            high,
         }
     }
 
@@ -103,6 +110,21 @@ fn window([left, right]: [Profile<'_>; 2], length: usize) -> (usize, usize, usiz
     (i, j, length.min(left.len()).saturating_sub(i))
 }
 
+fn column_score<const METH: bool>(a: u8, b: u8, phred: u8) -> i64 {
+    if a == b {
+        MATCH_SCORE
+    } else if METH
+        && matches!(
+            (a, b),
+            (b'C', b'T') | (b'T', b'C') | (b'G', b'A') | (b'A', b'G')
+        )
+    {
+        MATCH_SCORE / 2
+    } else {
+        8 - i64::from(phred) * 2
+    }
+}
+
 fn scalar<const METH: bool>(
     reads: [Profile<'_>; 2],
     length: usize,
@@ -115,19 +137,7 @@ fn scalar<const METH: bool>(
         let phred = left.phred[i + k].min(right.phred[j + k]);
         if phred != 0 {
             result.informative += 1;
-            let pair = (left.bases[i + k], right.bases[j + k]);
-            if pair.0 == pair.1 {
-                result.score += MATCH_SCORE;
-            } else if METH
-                && matches!(
-                    pair,
-                    (b'C', b'T') | (b'T', b'C') | (b'G', b'A') | (b'A', b'G')
-                )
-            {
-                result.score += MATCH_SCORE / 2;
-            } else {
-                result.score -= i64::from(phred) * 2 - 8;
-            }
+            result.score += column_score::<METH>(left.bases[i + k], right.bases[j + k], phred);
         }
         if result.score + ((n - k - 1) as i64) * MATCH_SCORE < competitive_floor {
             break;
@@ -215,9 +225,6 @@ fn select(
     mut compare: impl FnMut(usize, i64) -> OverlapComparison,
 ) -> Winner {
     let [a, b] = reads.map(Profile::len);
-    if a.min(b) < MIN_OVERLAP_BASES {
-        return None;
-    }
     let mut best = None::<(usize, OverlapComparison)>;
     let mut runner_score = i64::MIN;
     for length in MIN_OVERLAP_BASES..=a + b - MIN_OVERLAP_BASES {
@@ -283,21 +290,24 @@ const fn complement(base: u8) -> u8 {
     }
 }
 
-/// Score the proposed insert alone, including inserts too short to win
-/// the general overlap search. Ignore the adapter tails when building profiles.
+/// A single proposed boundary needs no padded profiles or mismatch masks.
+/// Compare only cycles observed on both mates, in sequencing coordinates.
 pub(super) fn overlap_score<const METH: bool>(
-    r1: &[u8],
-    q1: &[u8],
-    r2: &[u8],
-    q2: &[u8],
+    [a, b]: [&[u8]; 2],
+    [qa, qb]: [&[u8]; 2],
     length: usize,
-    scratch: &mut OverlapScratch,
 ) -> i64 {
-    let (reads, _) = scratch.prepare(
-        [&r1[..length], &r2[..length]],
-        [&q1[..length], &q2[..length]],
-    );
-    scalar::<METH>(reads, length, i64::MIN).score
+    let mut score = 0;
+    for i in length.saturating_sub(b.len())..length.min(a.len()) {
+        let j = length - 1 - i;
+        let phred = qa[i].min(qb[j]) - b'!';
+        if phred >= MIN_OVERLAP_PHRED
+            && let (Some(x), Some(y)) = (definite_base(a[i]), definite_base(b[j]))
+        {
+            score += column_score::<METH>(x, complement(y), phred);
+        }
+    }
+    score
 }
 
 pub(super) fn infer<const METH: bool>(
@@ -328,6 +338,9 @@ fn infer_pair<const METH: bool, const SIMD: bool>(
     adapters: [MateAdapter<'_>; 2],
     scratch: &mut OverlapScratch,
 ) -> (FragmentExtent, Option<usize>) {
+    if sequences.iter().any(|read| read.len() < MIN_OVERLAP_BASES) {
+        return adapter_extent::<METH>(sequences, qualities, adapters);
+    }
     let (reads, masks) = scratch.prepare(sequences, qualities);
     if let Some((length, best)) = winner::<METH, SIMD>(reads, masks) {
         let supported = ReadRole::ALL
@@ -358,6 +371,14 @@ fn infer_pair<const METH: bool, const SIMD: bool>(
         };
     }
 
+    adapter_extent::<METH>(sequences, qualities, adapters)
+}
+
+fn adapter_extent<const METH: bool>(
+    sequences: [&[u8]; 2],
+    qualities: [&[u8]; 2],
+    adapters: [MateAdapter<'_>; 2],
+) -> (FragmentExtent, Option<usize>) {
     let ends =
         ReadRole::ALL.map(|role| adapters[role.index()].first_match(sequences[role.index()], role));
     let length = match ends {
@@ -370,7 +391,7 @@ fn infer_pair<const METH: bool, const SIMD: bool>(
     };
     // A lone adapter-like suffix needs positive paired support before it
     // can lock the length. Agreeing tails can resolve a neutral score.
-    let score = scalar::<METH>(reads, length, i64::MIN).score;
+    let score = overlap_score::<METH>(sequences, qualities, length);
     if score < 0 || (score == 0 && ends.contains(&None)) {
         return (FragmentExtent::Open, None);
     }
@@ -955,9 +976,19 @@ mod tests {
             });
             let s = seq.each_ref().map(Vec::as_slice);
             let q = quality.each_ref().map(Vec::as_slice);
+            let (reads, masks) = scratch.prepare(s, q);
+            assert_eq!(
+                overlap_score::<false>(s, q, length),
+                scalar::<false>(reads, length, i64::MIN).score
+            );
+            assert_eq!(
+                overlap_score::<true>(s, q, length),
+                scalar::<true>(reads, length, i64::MIN).score
+            );
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = masks;
             #[cfg(target_arch = "x86_64")]
             {
-                let (reads, masks) = scratch.prepare(s, q);
                 check_score::<false>(reads, masks, length);
                 check_score::<true>(reads, masks, length);
             }
@@ -1086,6 +1117,13 @@ mod tests {
             assert_eq!(evidence.extent(), extent);
             assert_eq!(evidence.terminal_start(ReadRole::R1), end1);
             assert_eq!(evidence.terminal_start(ReadRole::R2), end2);
+            for (role, expected) in [
+                (ReadRole::R1, end1.unwrap_or(first.len())),
+                (ReadRole::R2, end2.unwrap_or(second.len())),
+            ] {
+                assert_eq!(evidence.template_offsets(role), 0..expected);
+                assert_eq!(evidence.mapping_mask().range(role), 0..expected as u64);
+            }
         }
     }
 }

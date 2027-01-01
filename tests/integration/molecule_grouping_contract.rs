@@ -7,7 +7,7 @@ use citlali::fragment_record::{AnalysisMode, GenomicOrientation};
 use citlali::input::ReadRole;
 use citlali::reference::CanonicalReference;
 use citlali::runtime::external_sort::{ExternalSortConfig, SpillDiskTracker};
-use citlali::runtime::memory::MemoryBudget;
+use citlali::runtime::memory::Capacity;
 use citlali::workflow::{export, WorkflowOutputConfig, WorkflowSummary};
 use std::collections::BTreeMap;
 use std::fs;
@@ -15,7 +15,7 @@ use std::io::Read;
 use std::path::Path;
 
 use crate::fragment_record;
-use crate::support::cli;
+use crate::support::{bam, cli, sequence::reverse_complement};
 use fragment_record::{columns, other, record, set_columns, set_mapq, source, Column};
 
 fn unavailable_keys(summary: &WorkflowSummary) -> u64 {
@@ -62,7 +62,7 @@ fn coordinate_groups_split_chemistry_and_preserve_calls_across_spill_settings() 
     let catalog =
         RunSemanticCatalog::new(reference.reference_id(), AnalysisMode::Meth, entry).unwrap();
     let artifact = temp.path().join("mapping.citlali-fragments");
-    let memory = MemoryBudget::new(16 << 20).unwrap();
+    let memory = Capacity::new(16 << 20).unwrap();
     let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
     let mut writer = ArtifactWriter::create(&artifact, &metadata, 32 << 10, &memory).unwrap();
     for ordinal in 0..2 * FAMILY {
@@ -115,7 +115,7 @@ fn coordinate_groups_split_chemistry_and_preserve_calls_across_spill_settings() 
             &SpillDiskTracker::new(),
         )
         .unwrap();
-        assert!(summary.runtime.downstream_memory_budget_high_water_bytes <= memory_bytes as u64);
+        assert!(summary.runtime.observed_projection_and_counts_bytes <= memory_bytes as u64);
         assert_eq!(unavailable_keys(&summary), 1);
         assert_eq!(
             summary
@@ -129,16 +129,22 @@ fn coordinate_groups_split_chemistry_and_preserve_calls_across_spill_settings() 
         assert_eq!(molecule.groups, 2);
         assert_eq!(molecule.duplicates, 2 * FAMILY - 1);
         assert_eq!(
-            molecule.class_size_histogram.as_ref().unwrap().get(&FAMILY),
-            Some(&1)
+            molecule
+                .class_size_histogram
+                .as_ref()
+                .unwrap()
+                .get(&FAMILY)
+                .unwrap(),
+            Some(1)
         );
         assert_eq!(
             molecule
                 .class_size_histogram
                 .as_ref()
                 .unwrap()
-                .get(&(FAMILY + 1)),
-            Some(&1)
+                .get(&(FAMILY + 1))
+                .unwrap(),
+            Some(1)
         );
         let details = summary
             .execution_summary
@@ -172,6 +178,7 @@ fn coordinate_groups_split_chemistry_and_preserve_calls_across_spill_settings() 
         )
         .read_to_string(&mut coverage)
         .unwrap();
+        assert_eq!(coverage.lines().count(), 12);
         for row in coverage.lines() {
             let fields: Vec<_> = row.split('\t').collect();
             assert_eq!(fields[4], "1");
@@ -220,7 +227,7 @@ fn export_fixture_with_override(
     let catalog =
         RunSemanticCatalog::new(reference.reference_id(), AnalysisMode::Meth, entry).unwrap();
     let artifact = temp.path().join("mapping.citlali-fragments");
-    let memory = MemoryBudget::new(16 << 20).unwrap();
+    let memory = Capacity::new(16 << 20).unwrap();
     let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
     let mut writer = ArtifactWriter::create(&artifact, &metadata, 32 << 10, &memory).unwrap();
     for (ordinal, record) in records.iter().enumerate() {
@@ -401,7 +408,7 @@ fn chimera_component_confidence_survives_export_and_shared_molecule_reduction() 
         let catalog =
             RunSemanticCatalog::new(reference.reference_id(), AnalysisMode::Meth, entry).unwrap();
         let artifact = temp.path().join(format!("{label}.citlali-fragments"));
-        let memory = MemoryBudget::new(memory_bytes).unwrap();
+        let memory = Capacity::new(memory_bytes).unwrap();
         let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
         let mut writer = ArtifactWriter::create(&artifact, &metadata, 32 << 10, &memory).unwrap();
         for record in &records {
@@ -411,7 +418,7 @@ fn chimera_component_confidence_survives_export_and_shared_molecule_reduction() 
         let mut reader = ArtifactReader::open(&artifact, &reference, &memory).unwrap();
         for expected in &records {
             let actual = reader.next_record().unwrap().unwrap();
-            assert_eq!(&*actual, expected);
+            assert_eq!(&actual, expected);
         }
         assert!(reader.next_record().unwrap().is_none());
         drop(reader);
@@ -566,7 +573,7 @@ fn paired_dna_and_wgbs_share_duplication_and_exclude_only_terminal_methylation_c
         };
         let catalog = RunSemanticCatalog::new(reference.reference_id(), mode, entry).unwrap();
         let artifact = temp.path().join(format!("{name}.citlali-fragments"));
-        let memory = MemoryBudget::new(16 << 20).unwrap();
+        let memory = Capacity::new(16 << 20).unwrap();
         let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
         let mut writer = ArtifactWriter::create(&artifact, &metadata, 32 << 10, &memory).unwrap();
         for ordinal in 0..2 {
@@ -738,6 +745,7 @@ fn coordinate_uses_ranked_representative_while_none_keeps_individual_fragments()
         }
         let (none, membership, summary) =
             export_fixture(&records, MoleculeGroupingPolicy::None, false);
+        assert_eq!(none.lines().count(), 5);
         assert!(!none.lines().any(|row| row.starts_with("chr1\t1\t")));
         assert!(none
             .lines()
@@ -923,7 +931,7 @@ fn cli_fragment_length_methylation_partitions_coverage_with_either_grouping_poli
     entry.molecule_grouping = MoleculeGroupingPolicy::Coordinate;
     let catalog =
         RunSemanticCatalog::new(reference.reference_id(), AnalysisMode::Meth, entry).unwrap();
-    let memory = MemoryBudget::new(16 << 20).unwrap();
+    let memory = Capacity::new(16 << 20).unwrap();
     let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
     let mut writer = ArtifactWriter::create(&artifact, &metadata, 32 << 10, &memory).unwrap();
     for (ordinal, contig) in [(0, 0), (1, 0), (2, 1), (3, 2)] {
@@ -1091,8 +1099,8 @@ fn a_pair_represents_the_copies_with_only_one_placed_mate() {
                 (4, 1, 3)
             );
             assert_eq!(
-                groups.class_size_histogram,
-                Some(BTreeMap::from([(2, 1)])),
+                serde_json::to_value(&groups.class_size_histogram).unwrap(),
+                serde_json::json!({"2": 1}),
                 "a copy without its mate belongs to no particular pair"
             );
         }
@@ -1136,7 +1144,10 @@ fn the_best_copy_with_one_placed_mate_keeps_all_its_calls() {
         assert!(!membership["best"]);
         assert_eq!(duplicates(&membership).len(), 7);
         let groups = summary.execution_summary.molecule_summary.unwrap();
-        assert_eq!(groups.class_size_histogram, Some(BTreeMap::from([(8, 1)])));
+        assert_eq!(
+            serde_json::to_value(&groups.class_size_histogram).unwrap(),
+            serde_json::json!({"8": 1})
+        );
     }
 
     let mut low_confidence = only_mate(ReadRole::R1, "low-confidence");
@@ -1519,20 +1530,16 @@ fn dna_copies_of_both_strands_are_duplicates_and_bisulfite_strands_are_not() {
     fs::write(&fasta, [b">chr1\n", &genome[..], b"\n"].concat()).unwrap();
     let prepared = root.join("ref");
     citlali::reference::prepare_reference(&fasta, &prepared).unwrap();
-    let reverse = |bases: &[u8]| -> Vec<u8> {
-        let complement = |base| match base {
-            b'A' => b'T',
-            b'C' => b'G',
-            b'G' => b'C',
-            _ => b'A',
-        };
-        bases.iter().rev().map(|&base| complement(base)).collect()
-    };
     let convert = |bases: &[u8], from, to| -> Vec<u8> {
         let replace = |&base: &u8| if base == from { to } else { base };
         bases.iter().map(replace).collect()
     };
-    let mates = |template: &[u8]| [template[..80].to_vec(), reverse(template)[..80].to_vec()];
+    let mates = |template: &[u8]| {
+        [
+            template[..80].to_vec(),
+            reverse_complement(&template[template.len() - 80..]),
+        ]
+    };
     let (template, other) = (&genome[100..300], &genome[100..310]);
     let swapped = |[first, second]: [Vec<u8>; 2]| [second, first];
     let unplaced = vec![b'A'; 80];
@@ -1589,22 +1596,26 @@ fn dna_copies_of_both_strands_are_duplicates_and_bisulfite_strands_are_not() {
         ];
         arguments.extend(options);
         cli::assert_success(&cli::command(&arguments));
-        let mut bam = noodles_bam::io::reader::Builder
-            .build_from_path(output.join("alignments.bam"))
-            .unwrap();
-        bam.read_header().unwrap();
-        let flags: BTreeMap<String, bool> = bam
-            .records()
-            .map(|record| {
-                let record = record.unwrap();
-                (
-                    record.name().unwrap().to_string(),
-                    record.flags().is_duplicate(),
-                )
-            })
-            .collect();
-        assert_eq!(flags.len(), pairs.len());
-        assert_eq!(duplicates(&flags), copies, "{mode}");
+        // A map keyed only by name can hide a missing mate or a duplicate
+        // flag set on just one end. Compare the complete set of observations.
+        let mut expected = BTreeMap::new();
+        for &(name, _) in pairs {
+            for last in [false, true] {
+                expected.insert((name.to_owned(), last), copies.contains(&name));
+            }
+        }
+        for record in bam::records(&output.join("alignments.bam")) {
+            let flags = record.flags();
+            assert!(flags.is_segmented() && !flags.is_supplementary() && !flags.is_secondary());
+            assert_ne!(flags.is_first_segment(), flags.is_last_segment());
+            let key = (record.name().unwrap().to_string(), flags.is_last_segment());
+            assert_eq!(
+                expected.remove(&key),
+                Some(flags.is_duplicate()),
+                "{mode} {key:?}"
+            );
+        }
+        assert!(expected.is_empty(), "{mode}: missing {expected:?}");
     }
 }
 
@@ -1622,7 +1633,7 @@ fn pat_export_limits_the_called_span() {
     entry.molecule_grouping = MoleculeGroupingPolicy::None;
     let catalog =
         RunSemanticCatalog::new(reference.reference_id(), AnalysisMode::Meth, entry).unwrap();
-    let memory = MemoryBudget::new(16 << 20).unwrap();
+    let memory = Capacity::new(16 << 20).unwrap();
     let metadata = ArtifactMetadata::new(&catalog, &reference, &memory).unwrap();
     let artifact = root.join("mapping.citlali-fragments");
     let mut writer = ArtifactWriter::create(&artifact, &metadata, 32 << 10, &memory).unwrap();

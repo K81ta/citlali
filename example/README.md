@@ -7,7 +7,7 @@ citlali prepare example/genome.fa.gz -i meth -o refs/example
 citlali run meth -r refs/example -1 example/sample_R1.fastq.gz -2 example/sample_R2.fastq.gz -d directional -o results/example
 ```
 
-Open `results/example/citlali.html`. CITLALI 0.4 maps 7,995 of 8,000 fragments (5 unmapped) and marks 1,139 duplicates among 7,934 eligible fragments. Look for depressed CpG methylation at the start of R2 and the physical 3′ end of R1. The [tutorial](https://k81ta.github.io/citlali/get-started/) explains the percentages.
+Open `results/example/citlali.html`. CITLALI maps 7,935 of 8,000 fragments (65 unmapped) and marks 1,139 duplicates among 7,935 eligible fragments. Look for depressed CpG methylation at the start of R2 and the physical 3′ end of R1. The [tutorial](https://k81ta.github.io/citlali/get-started/) explains the percentages.
 
 ## Data provenance
 

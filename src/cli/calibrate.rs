@@ -54,31 +54,32 @@ pub struct MethCalibration {
 pub(super) fn dispatch(command: CalibrateCommand) -> Result<(), String> {
     let CalibrateCommand::Meth(args) = command;
     let m = args.mapping;
-    let output = m.output.clone();
     let paired = m.fastq.is_paired();
-    let allowed = [Axis::R1Five, Axis::R2Five, Axis::R1Three, Axis::R2Three]
-        .into_iter()
-        .filter(|axis| paired || matches!(axis, Axis::R1Five | Axis::R1Three))
-        .collect::<Vec<_>>();
-    let ends = if args.trim_range.is_none() {
-        if !args.ends.is_empty() {
-            return Err("--ends requires --trim-range; the report shows profiles for all available read ends".into());
+    let ends: &[Axis] = match (args.trim_range, args.ends.as_slice()) {
+        (None, []) => &[],
+        (None, _) => return Err(
+            "--ends requires --trim-range; the report shows profiles for all available read ends"
+                .into(),
+        ),
+        (Some(_), []) if paired => &[Axis::R1Five, Axis::R2Five, Axis::R1Three, Axis::R2Three],
+        (Some(_), []) => &[Axis::R1Five, Axis::R1Three],
+        (_, ends)
+            if !paired
+                && ends
+                    .iter()
+                    .any(|e| matches!(e, Axis::R2Five | Axis::R2Three)) =>
+        {
+            return Err("--ends: R2 requires paired input (-2 or --interleaved)".into());
         }
-        Vec::new()
-    } else if args.ends.is_empty() {
-        allowed
-    } else if args.ends.iter().all(|e| allowed.contains(e)) {
-        args.ends
-    } else {
-        return Err("--ends: R2 requires paired input (-2 or --interleaved)".into());
+        (_, ends) => ends,
     };
     let end_intervals = m.end_intervals(args.meth.ignore_lengths(paired)?)?;
     calibrate::execute(Request {
         reference: m.reference,
         input: m.fastq.into_input(),
-        output: m.output,
+        output: &m.output,
         temp_dir: m.temp_dir,
-        mode: args.meth.directionality.mode(),
+        directionality: args.meth.directionality,
         adapter: m.adapter,
         adapters: [m.adapter_r1, m.adapter_r2],
         max_mate_gap: m.max_mate_gap,
@@ -95,5 +96,5 @@ pub(super) fn dispatch(command: CalibrateCommand) -> Result<(), String> {
             MoleculeGroupingPolicy::Coordinate
         },
     })?;
-    list_outputs(&output)
+    list_outputs(&m.output)
 }

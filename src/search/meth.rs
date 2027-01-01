@@ -299,27 +299,27 @@ fn extract_huffman_key(symbols: &[u8]) -> Option<(u64, u8, bool)> {
         consumed += 4;
     }
 
-    let mut matched_bp = consumed as u8;
     while nbits < 34 && consumed < symbols.len() {
         let sym = symbols[consumed];
         if sym >= 3 {
             break;
         }
         let clen = HUFF_LEN[usize::from(sym)];
-        let next = nbits + clen;
+        nbits += clen;
         acc = (acc << clen) | HUFF_CODE[usize::from(sym)];
         consumed += 1;
-        if next <= 34 {
-            matched_bp += 1;
-        }
-        nbits = next;
     }
 
     if nbits < 34 {
         return None;
     }
-    let key34 = (acc >> (nbits - 34)) & KEY34_MASK;
-    Some((permute34(key34), matched_bp, nbits > 34))
+    // Only a two-bit final symbol can overshoot, by exactly one bit.
+    let extra = nbits - 34;
+    Some((
+        permute34(acc >> extra),
+        consumed as u8 - extra as u8,
+        extra != 0,
+    ))
 }
 
 /// Shared anchor selection and 34-bit Huffman key extraction used identically
@@ -342,9 +342,12 @@ pub(crate) fn for_each_dna_syncmer_key(
 }
 
 fn selected<const DNA: bool>(symbols: &[u8], emit_end: usize, mut visit: impl FnMut(SyncmerKey)) {
-    if symbols.len() < SYNCMER_K || emit_end == 0 {
+    // Neither encoding can reach 34 bits with fewer than 17 symbols.
+    if symbols.len() < DNA_KEY_LEN || emit_end == 0 {
         return;
     }
+    let starts = emit_end.min(symbols.len() - DNA_KEY_LEN + 1);
+    let scan = &symbols[..starts + SYNCMER_K - 1];
     let radix = if DNA { 4 } else { 3 };
     let mut s_win = 0u32;
     let mut run = 0usize;
@@ -352,39 +355,37 @@ fn selected<const DNA: bool>(symbols: &[u8], emit_end: usize, mut visit: impl Fn
     let mut ranks = [0u16; SYNCMER_M];
     let s_mask = (1u32 << (2 * SYNCMER_S)) - 1;
 
-    for (pos, &sym) in symbols.iter().enumerate() {
+    for (pos, &sym) in scan.iter().enumerate() {
         if sym >= radix {
             s_win = 0;
             run = 0;
             continue;
         }
-        s_win = ((s_win << 2) | u32::from(sym)) & s_mask;
+        s_win = (s_win << 2) | u32::from(sym);
         run += 1;
         if run >= SYNCMER_S {
             let [_, a, b, c, d, e, f] = ranks;
-            ranks = [a, b, c, d, e, f, table[s_win as usize]];
+            ranks = [a, b, c, d, e, f, table[(s_win & s_mask) as usize]];
         }
         if run < SYNCMER_K {
             continue;
         }
         let start = pos + 1 - SYNCMER_K;
-        if start >= emit_end {
-            break;
-        }
         // The center must be the leftmost minimum. Equal ranks
         // to its right are harmless. A full run replaces all seven
         // registers before we inspect them after an ambiguous symbol.
         let [a, b, c, center, d, e, f] = ranks;
         if a.min(b).min(c) > center && d.min(e).min(f) >= center {
             if DNA {
-                let Some(word) = symbols.get(start..start + DNA_KEY_LEN) else {
-                    break;
-                };
-                // The first k symbols have already passed the run check.
-                if word[SYNCMER_K..].iter().any(|&b| b >= 4) {
+                // The rolling word already holds the 13 definite digits.
+                // permute34 masks off any older digits above the key.
+                let tail = &symbols[start + SYNCMER_K..start + DNA_KEY_LEN];
+                if tail.iter().any(|&b| b >= 4) {
                     continue;
                 }
-                let key = word.iter().fold(0u64, |x, &b| (x << 2) | u64::from(b));
+                let key = tail
+                    .iter()
+                    .fold(u64::from(s_win), |x, &b| (x << 2) | u64::from(b));
                 visit(SyncmerKey {
                     start,
                     permuted: permute34(key),
@@ -438,43 +439,34 @@ pub(crate) fn for_each_key(
 struct PackedSymbols<'a> {
     space: SearchSpace,
     packed: &'a [u8],
-    digits: [u8; 16],
+    pairs: [[u8; 2]; 256],
 }
 
 impl<'a> PackedSymbols<'a> {
     fn new(packed: &'a [u8], space: SearchSpace) -> Self {
-        let mut digits = [AMBIGUOUS; 16];
-        for (code, base) in [(1, b'A'), (2, b'C'), (4, b'G'), (8, b'T')] {
-            digits[code] = symbol(space, base);
-        }
         Self {
             space,
             packed,
-            digits,
+            pairs: crate::reference::BASE_PAIRS.map(|pair| pair.map(|base| symbol(space, base))),
         }
     }
 
+    /// Decode a nonempty interval. A batch can begin on either nibble.
     #[inline]
-    fn fill(&self, start: u64, end: u64, out: &mut Vec<u8>) {
-        out.clear();
-        let len = (end - start) as usize;
-        out.reserve(len);
-        let mut pos = start;
-        if pos < end && !pos.is_multiple_of(2) {
-            let byte = self.packed[(pos / 2) as usize];
-            out.push(self.digits[usize::from(byte & 15)]);
-            pos += 1;
+    fn fill(&self, start: u64, mut out: &mut [u8]) {
+        let mut first = (start / 2) as usize;
+        if start % 2 == 1 {
+            out[0] = self.pairs[usize::from(self.packed[first])][1];
+            first += 1;
+            out = &mut out[1..];
         }
-        let pairs = (end - pos) / 2;
-        let byte_start = (pos / 2) as usize;
-        for &byte in &self.packed[byte_start..byte_start + pairs as usize] {
-            out.push(self.digits[usize::from(byte >> 4)]);
-            out.push(self.digits[usize::from(byte & 15)]);
+        let (pairs, tail) = out.as_chunks_mut::<2>();
+        let last = first + pairs.len();
+        for (dst, &byte) in pairs.iter_mut().zip(&self.packed[first..last]) {
+            *dst = self.pairs[usize::from(byte)];
         }
-        pos += pairs * 2;
-        if pos < end {
-            let byte = self.packed[(pos / 2) as usize];
-            out.push(self.digits[usize::from(byte >> 4)]);
+        if let [base] = tail {
+            *base = self.pairs[usize::from(self.packed[last])][0];
         }
     }
 }
@@ -528,7 +520,7 @@ fn encode_header(
 fn scan_reference(
     reference: &CanonicalReference,
     digits: &PackedSymbols<'_>,
-    buf: &mut Vec<u8>,
+    buf: &mut [u8],
     owned: Range<u64>,
     mut visit: impl FnMut(SyncmerKey, u64) -> Result<()>,
 ) -> Result<()> {
@@ -543,19 +535,21 @@ fn scan_reference(
             continue;
         }
         let contig_end = contig.base_offset + contig.base_length;
-        let stop = owned.end.min(contig_end);
+        let stop = owned.end.min(contig_end - (DNA_KEY_LEN - 1) as u64);
         let mut pos = owned.start.max(contig.base_offset);
         while pos < stop {
-            check_cancelled()?;
             let emit_end = (pos + BATCH as u64).min(stop);
-            digits.fill(pos, (emit_end + KEY_LOOKAHEAD as u64).min(contig_end), buf);
+            let end = (emit_end + KEY_LOOKAHEAD as u64).min(contig_end);
+            let symbols = &mut buf[..(end - pos) as usize];
+            digits.fill(pos, symbols);
             let mut result = Ok(());
-            for_each_key(digits.space, buf, (emit_end - pos) as usize, |key| {
+            for_each_key(digits.space, symbols, (emit_end - pos) as usize, |key| {
                 if result.is_ok() {
                     result = visit(key, pos + key.start as u64);
                 }
             });
             result?;
+            check_cancelled()?;
             pos = emit_end;
         }
     }
@@ -653,7 +647,7 @@ fn extract_shards(
     next: &AtomicUsize,
 ) -> Result<Vec<PageChain>> {
     let mut shards: Vec<_> = (0..SHARDS).map(|_| PageChain::default()).collect();
-    let mut buf = Vec::with_capacity(BATCH + KEY_LOOKAHEAD);
+    let mut buf = zeroed(BATCH + KEY_LOOKAHEAD)?;
     loop {
         // One ticket per segment. Every posting goes to a worker-private page.
         let begin = next.fetch_add(1, Ordering::Relaxed) as u64 * SEGMENT;
@@ -835,18 +829,19 @@ pub(crate) fn build_component(
     let tag_width = usize::from(geometry.tag_width);
     let coord_width = usize::from(geometry.coord_width);
     let posting_width = geometry.posting_width();
-    let mut buf = Vec::with_capacity(BATCH + KEY_LOOKAHEAD);
+    let mut buf = zeroed(BATCH + KEY_LOOKAHEAD)?;
 
     // Pass 1: count anchors per radix bucket.
     scan_reference(reference, &digits, &mut buf, 0..base_count, |key, _| {
         let (bucket, _) = geometry.split_key(key.permuted);
-        let cell = &mut directory[(bucket + 1) * offset_width..];
+        let cell = &mut directory[bucket * offset_width..];
         let count = read_uint(cell, offset_width);
         write_uint(cell, offset_width, count + 1);
         Ok(())
     })?;
 
-    // Prefix sum to cumulative exclusive end offsets.
+    // Store each end in its own bucket. The trailing zero becomes the
+    // total and stays untouched as scatter walks every end back to its start.
     let mut posting_count = 0u64;
     for block in directory.chunks_mut(BATCH * offset_width) {
         check_cancelled()?;
@@ -865,30 +860,27 @@ pub(crate) fn build_component(
     let postings_bytes = payload - HEADER_BYTES - geometry.directory_bytes();
     let mut postings = zeroed(postings_bytes)?;
 
-    // Pass 2: scatter into final posting ranges using directory ends as cursors.
-    scan_reference(
-        reference,
-        &digits,
-        &mut buf,
-        0..base_count,
-        |key, global_pos| {
-            let (bucket, tag) = geometry.split_key(key.permuted);
-            let cell = &mut directory[(bucket + 1) * offset_width..];
-            let offset = read_uint(cell, offset_width) - 1;
-            write_uint(cell, offset_width, offset);
-            let record = &mut postings[offset as usize * posting_width..];
-            write_uint(record, tag_width, u64::from(tag));
-            write_uint(&mut record[tag_width..], coord_width, global_pos);
-            Ok(())
-        },
-    )?;
+    if posting_count != 0 {
+        // Pass 2: scatter into final posting ranges using directory ends as cursors.
+        scan_reference(
+            reference,
+            &digits,
+            &mut buf,
+            0..base_count,
+            |key, global_pos| {
+                let (bucket, tag) = geometry.split_key(key.permuted);
+                let cell = &mut directory[bucket * offset_width..];
+                let offset = read_uint(cell, offset_width) - 1;
+                write_uint(cell, offset_width, offset);
+                let record = &mut postings[offset as usize * posting_width..];
+                write_uint(record, tag_width, u64::from(tag));
+                write_uint(&mut record[tag_width..], coord_width, global_pos);
+                Ok(())
+            },
+        )?;
 
-    // Shifting completed end cursors restores bucket start offsets.
-    directory.copy_within(offset_width.., 0);
-    let last = directory.len() - offset_width;
-    write_uint(&mut directory[last..], offset_width, posting_count);
-
-    sort_buckets(&directory, &mut postings, geometry, workers)?;
+        sort_buckets(&directory, &mut postings, geometry, workers)?;
+    }
 
     let header = encode_header(space, geometry, base_count, posting_count);
     let path = index_path(root, space);
@@ -918,8 +910,6 @@ fn sort_buckets(
     }
     let offset_width = usize::from(geometry.offset_width);
     let posting_width = geometry.posting_width();
-    let tag_width = usize::from(geometry.tag_width);
-    let coord_width = usize::from(geometry.coord_width);
     let first = geometry.offset(directory, 0);
     let keys = directory.len() / offset_width - 1;
     if groups > 1 && keys > 1 {
@@ -949,63 +939,30 @@ fn sort_buckets(
             let len_bytes = end - start;
             if len_bytes > posting_width {
                 let bucket = &mut postings[start..end];
-                let count = len_bytes / posting_width;
-                if posting_width == 5 {
-                    let records = bucket.as_chunks_mut::<5>().0;
-                    let key_of = |r: &[u8; 5]| (r[0], u32::from_le_bytes([r[1], r[2], r[3], r[4]]));
-                    if count <= LINEAR_BUCKET_LIMIT {
-                        insertion_sort(records, key_of);
-                    } else {
-                        records.sort_unstable_by_key(key_of);
-                    }
-                } else if posting_width == 8 {
-                    let records = bucket.as_chunks_mut::<8>().0;
-                    let key_of = |r: &[u8; 8]| {
-                        (
-                            read_tag(r, tag_width),
-                            read_coord(r, tag_width, coord_width),
-                        )
-                    };
-                    if count <= LINEAR_BUCKET_LIMIT {
-                        insertion_sort(records, key_of);
-                    } else {
-                        records.sort_unstable_by_key(key_of);
-                    }
-                } else {
-                    // General fallback for (tag_width, coord_width) = (2, 4), (1, 8).
-                    match posting_width {
-                        6 => {
-                            let records = bucket.as_chunks_mut::<6>().0;
-                            let key_of = |r: &[u8; 6]| {
-                                (
-                                    read_tag(r, tag_width),
-                                    read_coord(r, tag_width, coord_width),
-                                )
-                            };
-                            if count <= LINEAR_BUCKET_LIMIT {
-                                insertion_sort(records, key_of);
-                            } else {
-                                records.sort_unstable_by_key(key_of);
-                            }
-                        }
-                        9 => {
-                            let records = bucket.as_chunks_mut::<9>().0;
-                            let key_of = |r: &[u8; 9]| {
-                                (
-                                    read_tag(r, tag_width),
-                                    read_coord(r, tag_width, coord_width),
-                                )
-                            };
-                            records.sort_unstable_by_key(key_of);
-                        }
-                        _ => unreachable!("unsupported WGBS posting width {posting_width}"),
-                    }
+                match posting_width {
+                    5 => sort_records::<1, 4, 5>(bucket),
+                    6 => sort_records::<2, 4, 6>(bucket),
+                    8 => sort_records::<4, 4, 8>(bucket),
+                    9 => sort_records::<1, 8, 9>(bucket),
+                    _ => unreachable!("unsupported WGBS posting width {posting_width}"),
                 }
             }
             start = end;
         }
     }
     check_cancelled()
+}
+
+#[inline]
+fn sort_records<const TAG: usize, const COORD: usize, const WIDTH: usize>(bucket: &mut [u8]) {
+    const { assert!(TAG + COORD == WIDTH) };
+    let records = bucket.as_chunks_mut::<WIDTH>().0;
+    let key = |r: &[u8; WIDTH]| (read_tag(r, TAG), read_coord(r, TAG, COORD));
+    if COORD == 4 && records.len() <= LINEAR_BUCKET_LIMIT {
+        insertion_sort(records, key);
+    } else {
+        records.sort_unstable_by_key(key);
+    }
 }
 
 #[inline]
@@ -1029,42 +986,6 @@ fn prefetch_ends(bytes: &[u8], first: usize, last: usize) {
     if (base + first) >> 6 != (base + last) >> 6 {
         prefetch(bytes, last);
     }
-}
-
-/// The first element is known to be below target. Find the lower bound
-/// without inspecting the intervening long prefix of a repetitive run.
-fn gallop(
-    range: &Range<usize>,
-    target: i64,
-    mut probe: impl FnMut(usize) -> Result<Option<i64>>,
-) -> Result<Option<usize>> {
-    let mut lo = range.start + 1;
-    let mut hi = range.end;
-    let mut step = 1;
-    while step < range.len() {
-        let i = range.start + step;
-        let Some(value) = probe(i)? else {
-            return Ok(None);
-        };
-        if value >= target {
-            hi = i;
-            break;
-        }
-        lo = i + 1;
-        step *= 2;
-    }
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let Some(value) = probe(mid)? else {
-            return Ok(None);
-        };
-        if value < target {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    Ok(Some(lo))
 }
 
 /// Search four sorted compact postings per load. Preserve the scalar
@@ -1121,10 +1042,10 @@ pub(crate) struct TagRun {
 /// when subtracting the read offset would put the result back in range.
 fn project_start(coord: u64, offset: usize) -> Result<i64> {
     let overflow = || invalid("Format-5 posting exceeds the signed coordinate range");
-    i64::try_from(coord)
-        .map_err(|_| overflow())?
-        .checked_sub(i64::try_from(offset).map_err(|_| overflow())?)
-        .ok_or_else(overflow)
+    // Both operands are nonnegative, so their difference fits as well.
+    let coord = i64::try_from(coord).map_err(|_| overflow())?;
+    let offset = i64::try_from(offset).map_err(|_| overflow())?;
+    Ok(coord - offset)
 }
 
 impl MethIndex {
@@ -1258,16 +1179,8 @@ impl MethIndex {
 
     #[inline]
     fn compact(&self) -> bool {
-        matches!(
-            self.geometry,
-            MethGeometry {
-                dir_bits: 26,
-                tag_width: 1,
-                offset_width: 4,
-                coord_width: 4,
-                ..
-            }
-        )
+        // Only a one-byte tag and a four-byte coordinate fit this width.
+        self.geometry.posting_width() == 5
     }
 
     #[inline]
@@ -1347,62 +1260,10 @@ impl MethIndex {
             left
         };
         lo = partition(lo, false);
-        lo..partition(lo, true)
-    }
-
-    /// Emit distinct projected starts. Every coordinate load (including
-    /// gallop and refinement probes) is charged. True means incomplete.
-    pub(crate) fn intersect_tag_runs(
-        &self,
-        mut a: TagRun,
-        mut b: TagRun,
-        mut probe_budget: usize,
-        candidate_cap: usize,
-        mut emit: impl FnMut(i64),
-    ) -> Result<(usize, bool)> {
-        if a.range.len() > b.range.len() {
-            std::mem::swap(&mut a, &mut b);
+        if lo == range.end || self.tag_at(lo) != tag {
+            return lo..lo;
         }
-        let skewed = b.range.len() / 8 >= a.range.len();
-        let mut probe = |i: usize, offset: usize| {
-            if probe_budget == 0 {
-                return Ok(None);
-            }
-            probe_budget -= 1;
-            self.projected_at(i, offset).map(Some)
-        };
-        let mut written = 0;
-        let mut previous = None;
-        while !a.range.is_empty() && !b.range.is_empty() {
-            if written == candidate_cap {
-                return Ok((written, true));
-            }
-            let Some(x) = probe(a.range.start, a.read_offset)? else {
-                return Ok((written, true));
-            };
-            let Some(y) = probe(b.range.start, b.read_offset)? else {
-                return Ok((written, true));
-            };
-            if x == y {
-                if previous != Some(x) {
-                    emit(x);
-                    written += 1;
-                    previous = Some(x);
-                }
-                a.range.start += 1;
-                b.range.start += 1;
-            } else if x < y {
-                a.range.start += 1;
-            } else if skewed {
-                let Some(next) = gallop(&b.range, x, |i| probe(i, b.read_offset))? else {
-                    return Ok((written, true));
-                };
-                b.range.start = next;
-            } else {
-                b.range.start += 1;
-            }
-        }
-        Ok((written, false))
+        lo..partition(lo + 1, true)
     }
 }
 
@@ -1443,6 +1304,29 @@ fn validate_directory(directory: &[u8], width: usize, count: u64) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_batches_decode_both_nibbles_in_every_space() {
+        let bytes: Vec<_> = (0..=u8::MAX).collect();
+        let alphabet = b"\0ACMGRSVTWYHKDBN";
+        for space in SearchSpace::ALL {
+            let packed = PackedSymbols::new(&bytes, space);
+            for start in [0, 1] {
+                for end in [start + 1, start + 2, 511, 512] {
+                    let mut out = vec![42; end - start];
+                    packed.fill(start as u64, &mut out);
+                    for (i, &actual) in (start..end).zip(&out) {
+                        let code = if i % 2 == 0 {
+                            bytes[i / 2] >> 4
+                        } else {
+                            bytes[i / 2] & 15
+                        };
+                        assert_eq!(actual, symbol(space, alphabet[usize::from(code)]));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn sharded_segments_match_general_builder_with_odd_contigs_and_ambiguities() {
@@ -1629,6 +1513,12 @@ mod tests {
         assert!(keys
             .windows(2)
             .all(|pair| pair[0].start + 4 <= pair[1].start));
+        for key in &keys {
+            let exact = symbols[key.start..key.start + DNA_KEY_LEN]
+                .iter()
+                .fold(0u64, |n, &b| 4 * n + u64::from(b));
+            assert_eq!(unpermute34(key.permuted), exact);
+        }
         let first = keys[0].start;
         let core = &UNIQUE[first..first + 16];
         let mut sequence = String::new();
@@ -1873,7 +1763,8 @@ mod tests {
                     let expected: Vec<_> =
                         rows.iter().filter(|r| r.0 == tag).map(|r| r.1).collect();
                     let exact = index.isolate_tag_range(bucket.clone(), tag);
-                    assert_eq!(exact.len(), expected.len());
+                    let start = rows.partition_point(|r| r.0 < tag);
+                    assert_eq!(exact, start..start + expected.len());
                     assert_eq!(index.iter_coords(exact).collect::<Vec<_>>(), expected);
                 }
             }
@@ -1923,93 +1814,6 @@ mod tests {
                 wide.projected_at(i, 17),
                 Err(SearchError::Invalid(_))
             ));
-        }
-    }
-
-    #[test]
-    fn invalid_postings_are_distinct_from_probe_exhaustion() {
-        let mut rows = [(1, u64::MAX); 9];
-        rows[0] = (0, 4);
-        rows[1] = (1, 1);
-        let wide = synthetic(MethGeometry::new(20_000_000_000), &rows);
-        let intersect = |budget, end| {
-            wide.intersect_tag_runs(
-                TagRun {
-                    range: 0..1,
-                    read_offset: 0,
-                },
-                TagRun {
-                    range: 1..end,
-                    read_offset: 0,
-                },
-                budget,
-                1,
-                |_| unreachable!(),
-            )
-        };
-        // Exercise both linear and galloping probes.
-        for end in [3, 9] {
-            assert_eq!(intersect(2, end).unwrap(), (0, true));
-            assert!(matches!(intersect(4, end), Err(SearchError::Invalid(_))));
-        }
-    }
-
-    #[test]
-    fn bounded_intersections_match_cartesian_pairs_and_signal_truncation() {
-        let cases = [
-            (vec![1, 1, 3, 8, 12, 40], vec![0, 0, 2, 4, 7, 11, 39]),
-            (vec![5, 111, 300, 4001, 6000], (0..5000).collect()),
-            ((0..5000).collect(), vec![0, 220, 4998]),
-            (vec![3, 5, 7], vec![1, 3, 5]),
-            (vec![], vec![3]),
-        ];
-        for (a, b) in cases {
-            let rows: Vec<_> = a
-                .iter()
-                .map(|&x| (1, x))
-                .chain(b.iter().map(|&x| (2, x)))
-                .collect();
-            let index = synthetic(MethGeometry::new(100_000), &rows);
-            let left = TagRun {
-                range: 0..a.len(),
-                read_offset: 8,
-            };
-            let right = TagRun {
-                range: a.len()..rows.len(),
-                read_offset: 7,
-            };
-            let mut oracle = Vec::new();
-            for &x in &a {
-                for &y in &b {
-                    if x as i64 - 8 == y as i64 - 7 {
-                        oracle.push(x as i64 - 8);
-                    }
-                }
-            }
-            oracle.dedup();
-            let run = |budget, cap| {
-                let mut hits = vec![];
-                let (n, exhausted) = index
-                    .intersect_tag_runs(left.clone(), right.clone(), budget, cap, |x| hits.push(x))
-                    .unwrap();
-                assert_eq!(n, hits.len());
-                assert!(oracle.starts_with(&hits));
-                if !exhausted {
-                    assert_eq!(hits, oracle);
-                }
-                exhausted
-            };
-            assert!(!run(256, usize::MAX)); // A linear scan cannot reach the late skewed hits.
-            if !a.is_empty() && !b.is_empty() {
-                assert!(run(1, usize::MAX));
-                assert!(run(256, 0));
-            }
-            if oracle.len() > 1 {
-                assert!(run(256, 1));
-            }
-            for budget in 0..80 {
-                run(budget, 2);
-            }
         }
     }
 }

@@ -1,7 +1,13 @@
-//! Raw FASTQ statistics. Workers own their counts until their chunk is accepted.
+//! Count each accepted raw read once, before trimming or placement filters.
 use crate::fragment_record::{FragmentRecord, RawTemplateRead};
-use crate::report::{MateQc, ReadQc};
-use crate::runtime::memory::{vec_bytes, MemoryAccount, MemoryError};
+use crate::report::{
+    qc::{add, Counters},
+    MappingReport, ReadQc,
+};
+use crate::runtime::{
+    external_sort::{ExternalSortConfig, SpillDiskTracker},
+    memory::Capacity,
+};
 use std::ops::Deref;
 
 pub(super) fn nucleotide(base: u8) -> usize {
@@ -14,168 +20,145 @@ pub(super) fn nucleotide(base: u8) -> usize {
     }
 }
 
-impl MateQc {
-    fn extend_to(&mut self, n: usize) {
-        if self.raw_bases.len() < n {
-            // Match the admitted length instead of doubling all three capacities.
-            let additional = n - self.raw_bases.len();
-            self.raw_bases.reserve_exact(additional);
-            self.phred_sum.reserve_exact(additional);
-            self.bases.reserve_exact(additional);
-            self.raw_bases.resize(n, 0);
-            self.phred_sum.resize(n, 0);
-            self.bases.resize(n, [0; 5]);
-        }
+pub(super) struct Counts<'a> {
+    reads: ReadQc,
+    cycles: Counters<'a, 7, 2>,
+}
+impl<'a> Counts<'a> {
+    pub(super) fn new(
+        paired: bool,
+        config: &ExternalSortConfig,
+        memory: &Capacity,
+        tracker: &'a SpillDiskTracker,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            reads: ReadQc {
+                r1: Default::default(),
+                r2: paired.then(Default::default),
+            },
+            cycles: Counters::new(config, memory, tracker)?,
+        })
     }
-
-    fn observe(&mut self, read: &RawTemplateRead<impl Deref<Target = [u8]>>) {
-        self.extend_to(read.sequence.len());
-        let mut canonical = 0;
-        let mut gc = 0;
-        for (i, (&base, &q)) in read.sequence.iter().zip(read.quality.iter()).enumerate() {
+    fn read(
+        &mut self,
+        mate: usize,
+        read: &RawTemplateRead<impl Deref<Target = [u8]>>,
+    ) -> Result<(), String> {
+        let qc = if mate == 0 {
+            &mut self.reads.r1
+        } else {
+            self.reads.r2.get_or_insert_default()
+        };
+        qc.length = qc.length.max(read.sequence.len());
+        let mut canonical = 0usize;
+        let mut gc = 0usize;
+        for (i, (&base, &quality)) in read.sequence.iter().zip(read.quality.iter()).enumerate() {
             let b = nucleotide(base);
-            self.raw_bases[i] += 1;
-            self.phred_sum[i] += u64::from(q.saturating_sub(33));
-            self.bases[i][b] += 1;
+            self.cycles
+                .base(mate, i + 1, b, u64::from(quality.saturating_sub(33)))?;
             canonical += usize::from(b < 4);
             gc += usize::from(matches!(b, 1 | 2));
         }
-        match (100 * gc + canonical / 2).checked_div(canonical) {
-            Some(percent) => self.gc_percent[percent] += 1,
-            None => self.no_canonical_bases += 1,
+        let canonical = canonical as u128;
+        match (100 * gc as u128 + canonical / 2).checked_div(canonical) {
+            Some(percent) => add(&mut qc.gc_percent[percent as usize], 1),
+            None => add(&mut qc.no_canonical_bases, 1),
         }
     }
-
-    fn merge(&mut self, other: Self) {
-        self.extend_to(other.raw_bases.len());
-        for (i, counts) in other.bases.into_iter().enumerate() {
-            self.raw_bases[i] += other.raw_bases[i];
-            self.phred_sum[i] += other.phred_sum[i];
-            for (dest, n) in self.bases[i].iter_mut().zip(counts) {
-                *dest += n;
-            }
-        }
-        for (dest, n) in self.gc_percent.iter_mut().zip(other.gc_percent) {
-            *dest += n;
-        }
-        self.no_canonical_bases += other.no_canonical_bases;
-    }
-
-    fn heap_bytes(&self) -> usize {
-        vec_bytes(&self.raw_bases) + vec_bytes(&self.phred_sum) + vec_bytes(&self.bases)
-    }
-}
-
-impl ReadQc {
-    // Queued chunks and the ordered consumer own separate copies. Reserve the
-    // larger of old and incoming lengths independently for each mate.
-    fn admit(
-        &self,
-        lengths: [usize; 2],
-        credit: &mut MemoryAccount,
-        base: usize,
-    ) -> Result<(), MemoryError> {
-        let cycles = self.r1.raw_bases.len().max(lengths[0]).saturating_add(
-            self.r2
-                .as_ref()
-                .map_or(0, |r| r.raw_bases.len())
-                .max(lengths[1]),
-        );
-        credit.ensure_at_least(base.saturating_add(cycles.saturating_mul(size_of::<[u64; 7]>())))
-    }
-
     pub(super) fn observe(
         &mut self,
         record: &FragmentRecord<impl Deref<Target = [u8]>>,
-        credit: &mut MemoryAccount,
-        base: usize,
-    ) -> Result<(), MemoryError> {
-        self.admit(
-            [
-                record.r1.sequence.len(),
-                record.r2.as_ref().map_or(0, |r| r.sequence.len()),
-            ],
-            credit,
-            base,
-        )?;
-        self.r1.observe(&record.r1);
-        if let Some(read) = &record.r2 {
-            self.r2.get_or_insert_default().observe(read);
+    ) -> Result<(), String> {
+        self.read(0, &record.r1)?;
+        if let Some(r2) = &record.r2 {
+            self.read(1, r2)?;
         }
         Ok(())
     }
-
-    pub(super) fn merge(
-        &mut self,
-        other: Self,
-        credit: &mut MemoryAccount,
-    ) -> Result<(), MemoryError> {
-        self.admit(
-            [
-                other.r1.raw_bases.len(),
-                other.r2.as_ref().map_or(0, |r| r.raw_bases.len()),
-            ],
-            credit,
-            0,
-        )?;
-        self.r1.merge(other.r1);
-        if let Some(r2) = other.r2 {
-            self.r2.get_or_insert_default().merge(r2);
+    fn into_reads(mut self) -> Result<ReadQc, String> {
+        let [r1, r2] = self.cycles.finish()?;
+        self.reads.r1.cycles = r1;
+        if let Some(mate) = &mut self.reads.r2 {
+            mate.cycles = r2;
         }
-        Ok(())
+        Ok(self.reads)
     }
-
-    pub(super) fn heap_bytes(&self) -> usize {
-        self.r1.heap_bytes() + self.r2.as_ref().map_or(0, MateQc::heap_bytes)
+    pub(super) fn finish(self, report: &mut MappingReport) -> Result<(), String> {
+        report.read_qc = self.into_reads()?;
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn cycle_growth_is_admitted_before_merging_and_released_on_drop() {
-        use crate::runtime::memory::MemoryBudget;
-        let make = |a, b| {
-            let mut qc = ReadQc::default();
-            qc.r1.extend_to(a);
-            qc.r2.get_or_insert_default().extend_to(b);
-            qc
-        };
-        let budget = MemoryBudget::new(30 * size_of::<[u64; 7]>()).unwrap();
-        let mut credit = MemoryAccount::new(&budget, 0);
-        let mut qc = ReadQc::default();
-        for incoming in [make(5, 10), make(20, 1), make(1, 1)] {
-            qc.merge(incoming, &mut credit).unwrap();
-            assert_eq!(budget.snapshot().current_bytes, qc.heap_bytes());
+    fn raw_cycles_include_technical_bases_and_combine_variable_lengths() {
+        let (_dir, config, memory, tracker) = crate::report::qc::test_config();
+        let mut counts = Counts::new(false, &config, &memory, &tracker).unwrap();
+        for (sequence, quality) in [
+            (&b"aCgTN"[..], &b" !#I!"[..]),
+            (b"NN", b"II"),
+            (b"GCAaaaN", b"IIIIIII"),
+            (b"", b""),
+        ] {
+            counts
+                .read(
+                    0,
+                    &RawTemplateRead {
+                        sequence,
+                        quality,
+                        template_end: 0,
+                    },
+                )
+                .unwrap();
         }
-        assert!(qc.merge(make(20, 11), &mut credit).is_err());
-        assert_eq!(qc.heap_bytes(), budget.limit_bytes());
-        drop((qc, credit));
-        assert_eq!(budget.snapshot().current_bytes, 0);
-    }
-
-    #[test]
-    fn raw_cycles_include_technical_bases_and_merge_variable_lengths() {
-        let mut a = MateQc::default();
-        let mut b = MateQc::default();
-        let read = |sequence, quality| RawTemplateRead {
-            sequence,
-            quality,
-            template_end: 0,
-        };
-        a.observe(&read(&b"aCgTN"[..], &b" !#I!"[..]));
-        b.observe(&read(&b"NN"[..], &b"II"[..]));
-        b.observe(&read(&b"GCAaaaN"[..], &b"IIIIIII"[..]));
-        b.observe(&read(&b""[..], &b""[..]));
-        a.merge(b);
-        assert_eq!(a.raw_bases, [3, 3, 2, 2, 2, 1, 1]);
-        assert_eq!(a.phred_sum, [80, 80, 42, 80, 40, 40, 40]);
-        assert_eq!(a.bases[1], [0, 2, 0, 0, 1]);
-        assert_eq!(a.bases[4], [1, 0, 0, 0, 1]);
+        let a = counts.into_reads().unwrap().r1;
+        let json = serde_json::to_value(&a).unwrap();
+        assert_eq!(json["raw_bases"], serde_json::json!([3, 3, 2, 2, 2, 1, 1]));
+        assert_eq!(
+            json["phred_sum"],
+            serde_json::json!([80, 80, 42, 80, 40, 40, 40])
+        );
+        assert_eq!(json["bases"][1], serde_json::json!([0, 2, 0, 0, 1]));
+        assert_eq!(json["bases"][4], serde_json::json!([1, 0, 0, 0, 1]));
         assert_eq!(a.gc_percent[50], 1);
         assert_eq!(a.gc_percent[33], 1);
         assert_eq!(a.no_canonical_bases, 2);
+    }
+
+    #[test]
+    fn both_mates_keep_their_full_lengths_across_spills_and_rereads() {
+        let (dir, config, memory, tracker) = crate::report::qc::test_config();
+        let mut counts = Counts::new(true, &config, &memory, &tracker).unwrap();
+        for (mate, len) in [(0, 30000), (1, 513), (0, 514), (1, 1)] {
+            counts
+                .read(
+                    mate,
+                    &RawTemplateRead {
+                        sequence: vec![b'C'; len],
+                        quality: vec![b'I'; len],
+                        template_end: 0,
+                    },
+                )
+                .unwrap();
+        }
+        let reads = counts.into_reads().unwrap();
+        assert!(tracker.high_water_bytes() > 0);
+        let data = serde_json::to_value(&reads).unwrap();
+        let replay = reads.clone();
+        drop(reads);
+        assert_eq!(data, serde_json::to_value(replay).unwrap());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        dir.close().unwrap();
+        assert_eq!(data["r1"]["raw_bases"].as_array().unwrap().len(), 30000);
+        assert_eq!(data["r1"]["phred_sum"][513], 80);
+        assert_eq!(data["r1"]["phred_sum"][514], 40);
+        assert_eq!(
+            data["r1"]["bases"][29999],
+            serde_json::json!([0, 1, 0, 0, 0])
+        );
+        assert_eq!(data["r2"]["raw_bases"].as_array().unwrap().len(), 513);
+        assert_eq!(data["r2"]["phred_sum"][512], 40);
     }
 }

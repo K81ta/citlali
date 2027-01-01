@@ -1,20 +1,10 @@
-// Keep ordinary integer histograms dense for exact zero-bin tooltips. A single
-// distant outlier must never allocate an array proportional to its coordinate.
-function bins(histogram) {
-  const keys = Object.keys(histogram)
-    .map(Number)
-    .filter((k) => k >= 1)
-    .sort((a, b) => a - b);
-  const end = keys.at(-1) || 0;
-  return end <= 10000 ? Array.from({ length: end }, (_, i) => i + 1) : keys;
-}
 // Compute quantiles by observation count, never by the number of distinct keys.
 function histogramStats(histogram, fragment) {
   const keys = Object.keys(histogram)
     .map(Number)
     .filter((k) => k > 0 && histogram[k])
     .sort((a, b) => a - b);
-  const total = sum(keys.map((k) => histogram[k]));
+  const total = keys.reduce((n, k) => n + histogram[k], 0);
   function rank(n) {
     let seen = 0;
     return keys.find((k) => (seen += histogram[k]) >= n);
@@ -24,11 +14,14 @@ function histogramStats(histogram, fragment) {
   const p = rank(total * 0.995) || 0;
   const step = fragment && p >= 200 ? 50 : Math.max(1, Math.ceil(niceStep(p / 15)));
   const limit = Math.min(last, Math.ceil(p / step) * step);
-  const tail = sum(keys.filter((k) => k > limit).map((k) => histogram[k]));
-  return { total, median, limit, last, tail };
+  const tail = keys.reduce((n, k) => (k > limit ? n + histogram[k] : n), 0);
+  // Keep ordinary histograms dense for exact zero-bin tooltips, but never
+  // allocate a dense axis for a distant outlier.
+  const bins = last <= 10000 ? Array.from({ length: last }, (_, i) => i + 1) : keys;
+  return { total, median, limit, last, tail, bins };
 }
 function histogramWindow(box, histogram, unit, redraw, fragment = false) {
-  const { total, median, limit, last, tail } = histogramStats(histogram, fragment);
+  const { total, median, limit, last, tail, bins } = histogramStats(histogram, fragment);
   let full = false;
   if (tail) {
     const tools = div(box.querySelector(".head"), "actions");
@@ -41,14 +34,14 @@ function histogramWindow(box, histogram, unit, redraw, fragment = false) {
   return {
     total,
     median,
+    bins,
     end: () => (full ? last : limit),
     tail: tail ? count(tail) + " beyond " + count(limit) + unit + "." : "",
   };
 }
 function distribution(box, name, histogram, x, y, resolved) {
-  const keys = bins(histogram);
   const range = histogramWindow(box, histogram, resolved ? " bp" : " copies", draw, !!resolved);
-  const { total, median } = range;
+  const { total, median, bins: keys } = range;
   if (resolved && total) {
     const known = sum(Object.values(resolved));
     el(
@@ -64,7 +57,11 @@ function distribution(box, name, histogram, x, y, resolved) {
     show(() => {
       if (!total) return [];
       const end = range.end();
-      const data = keys.filter((k) => k <= end).map((k) => [k, histogram[k] || 0]);
+      const data = [];
+      for (const k of keys) {
+        if (k > end) break;
+        data.push([k, histogram[k] || 0]);
+      }
       const series = bars(y, data);
       if (resolved) {
         series.markLine = marker(median, "Median " + count(median) + " bp");

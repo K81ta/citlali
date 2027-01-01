@@ -32,7 +32,9 @@ pub(super) fn build_record_shell<'a>(
 ) -> FragmentRecord<&'a [u8]> {
     let raw = evidence.raw();
     let extent = evidence.extent();
-    let resolution = if raw.read(ReadRole::R2).is_none() {
+    let r1 = raw.r1();
+    let r2 = raw.read(ReadRole::R2);
+    let resolution = if r2.is_none() {
         PhysicalResolution::SingleEnd
     } else {
         match extent {
@@ -51,9 +53,9 @@ pub(super) fn build_record_shell<'a>(
     };
     FragmentRecord {
         ordinal: evidence.ordinal(),
-        qname: raw.r1().identity(),
-        r1: copy_read(raw.r1(), ReadRole::R1),
-        r2: (evidence.read(ReadRole::R2)).map(|read| copy_read(read, ReadRole::R2)),
+        qname: r1.identity(),
+        r1: copy_read(r1, ReadRole::R1),
+        r2: r2.map(|read| copy_read(read, ReadRole::R2)),
         physical: PhysicalFragmentFacts {
             resolution,
             fragment_length: extent.length().map(|length| length as u64),

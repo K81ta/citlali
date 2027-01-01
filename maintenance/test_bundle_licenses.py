@@ -183,6 +183,13 @@ class BundleLicensesTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "unused extra notice comments"):
             self.collect_with_extra({}, {"obsolete": ("lib/a.h",)})
 
+    def test_musl_bundle_holds_the_allocator_license(self) -> None:
+        manifest = Path(__file__).resolve().parent.parent / "Cargo.toml"
+        packages = bundle_licenses.load_runtime_packages("x86_64-unknown-linux-musl", manifest)
+        by_name = {lib["package_name"]: lib for lib in bundle_licenses.collect_libraries(packages)}
+        notices = by_name["libmimalloc-sys"]["licenses"]
+        self.assertTrue(any("Microsoft Corporation, Daan Leijen" in n["text"] for n in notices))
+
     def test_workspace_generation_covers_all_linked_crates(self) -> None:
         target = "x86_64-unknown-linux-gnu"
         manifest = Path(__file__).resolve().parent.parent / "Cargo.toml"

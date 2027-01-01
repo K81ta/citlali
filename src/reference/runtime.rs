@@ -4,7 +4,7 @@ use super::cpg_rank::{count_cpgs, cpg_positions, read_cpg_count, read_rank, RANK
 use super::error::{invalid, resource, Result};
 use super::packing::{
     decode_base, definite_words, map_file, packed_base_at, reserved_base_code,
-    validate_base_padding, BASE_PAIRS,
+    validate_base_layout, BASE_PAIRS,
 };
 use crate::runtime::prefetch::prefetch;
 use crate::search::{ContigCursor, SearchSpace};
@@ -65,10 +65,7 @@ impl CanonicalReference {
         let contigs = manifest.contigs;
         let count = base_count(&contigs);
         let bases = map_file(&root.join(BASES_PATH))?;
-        if bases.len() as u64 != count.div_ceil(2) {
-            return Err(invalid("bases.bin size does not match reference length"));
-        }
-        validate_base_padding(count, &bases)?;
+        validate_base_layout(count, &bases)?;
         Ok(Self {
             reference_id: sha256_label(&reference_digest(&contigs)),
             contigs,
@@ -228,9 +225,14 @@ impl CanonicalReference {
                 record.name
             )));
         }
+        if length == 0 {
+            return Ok(());
+        }
         let capacity =
             usize::try_from(length).map_err(|_| invalid("requested sequence is too large"))?;
-        output.reserve_exact(capacity);
+        output
+            .try_reserve_exact(capacity)
+            .map_err(|e| resource(format!("allocating reference sequence: {e}")))?;
         let mut position = record.base_offset + start;
         let end = record.base_offset + end;
         let base = |pos| {
@@ -240,11 +242,11 @@ impl CanonicalReference {
             }
             Ok(b)
         };
-        if position % 2 == 1 && position < end {
+        if position % 2 == 1 {
             output.push(base(position)?);
             position += 1;
         }
-        let pairs = &self.bases[(position / 2) as usize..(end / 2).max(position / 2) as usize];
+        let pairs = &self.bases[(position / 2) as usize..(end / 2) as usize];
         let decoded = output.len();
         output.resize(decoded + 2 * pairs.len(), 0);
         for (bases, &pair) in output[decoded..].as_chunks_mut().0.iter_mut().zip(pairs) {
@@ -254,7 +256,7 @@ impl CanonicalReference {
             }
             *bases = decoded;
         }
-        if position < end && end % 2 == 1 {
+        if end % 2 == 1 {
             output.push(base(end - 1)?);
         }
         Ok(())
@@ -314,6 +316,19 @@ mod tests {
         std::fs::write(&fasta, sequence).unwrap();
         crate::reference::test_support::prepare_reference_base(&fasta, &root).unwrap();
         let reference = CanonicalReference::open(&root).unwrap();
+        let mut cursor = ContigCursor::new(&reference);
+        for (start, len, expected) in [
+            (201, 318, Some((1, 0))),
+            (518, 2, None),
+            (200, 2, None),
+            (200, 1, Some((0, 200))),
+            (519, 1, None),
+            (u64::MAX, 2, None),
+            (202, u64::MAX, None),
+            (202, 1, Some((1, 1))),
+        ] {
+            assert_eq!(cursor.locate(start, len), expected);
+        }
         for start in 0_u64..519 {
             for len in [1, 2, 15, 16, 17, 31, 32, 384] {
                 let end = start + len;

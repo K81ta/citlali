@@ -1,6 +1,7 @@
 //! Pairwise comparisons of measured calls. No match is attempted for a group
 //! whose members or representative have changed.
 use crate::methylation::aggregation::call_records::{Cursor, GroupCalls, Item};
+use crate::runtime::memory::Capacity;
 use std::cmp::Ordering;
 use std::path::Path;
 
@@ -17,9 +18,14 @@ pub(super) struct CallDifference {
     pub right_unmatched_sites: [u64; 3],
 }
 
-pub(super) fn compare(before: &Path, after: &Path) -> Result<CallDifference, String> {
-    let mut l = Cursor::open(before)?;
-    let mut r = Cursor::open(after)?;
+pub(super) fn compare(
+    before: &Path,
+    after: &Path,
+    memory: Capacity,
+) -> Result<CallDifference, String> {
+    let each = memory.share(2)?;
+    let mut l = Cursor::open(before, each)?;
+    let mut r = Cursor::open(after, each)?;
     let mut diff = CallDifference::default();
     loop {
         crate::runtime::cancel::check()?;
@@ -116,9 +122,9 @@ mod tests {
     use super::*;
     use crate::fragment_record::GenomicOrientation;
     use crate::methylation::aggregation::call_records::{Locus, Row};
-    use std::{fs::File, io::Write};
+    use std::fs;
     fn write(path: &Path, family: &[u64], selected: u64, sites: &[(u64, u8)]) {
-        let mut f = File::create(path).unwrap();
+        let mut data = Vec::new();
         for item in family
             .iter()
             .copied()
@@ -136,8 +142,40 @@ mod tests {
                 item,
             })
             .unwrap();
-            f.write_all(&(b.len() as u64).to_le_bytes()).unwrap();
-            f.write_all(&b).unwrap();
+            data.extend_from_slice(&(b.len() as u64).to_le_bytes());
+            data.extend_from_slice(&b);
+        }
+        let bytes = data.len() as u64;
+        let crc = crc32fast::hash(&data);
+        data.extend_from_slice(&0u64.to_le_bytes());
+        data.extend_from_slice(&bytes.to_le_bytes());
+        data.extend_from_slice(&crc.to_le_bytes());
+        fs::write(path, data).unwrap();
+    }
+
+    #[test]
+    fn comparisons_reject_missing_whole_groups_partial_rows_and_changed_values() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        let memory = Capacity::new(64 << 10).unwrap();
+        write(&a, &[1, 2], 0, &[(3, 0)]);
+        let original = fs::read(&a).unwrap();
+        let end = original.len() - 20;
+        let first = 8 + u64::from_le_bytes(original[..8].try_into().unwrap()) as usize;
+        for cut in [0, first, end - 1, end, original.len() - 1] {
+            fs::write(&b, &original[..cut]).unwrap();
+            assert!(compare(&a, &b, memory).is_err(), "cut at {cut}");
+        }
+        // Keep the complete trailer but remove a group, or change one
+        // valid call into another. Neither can be detected by decoding alone.
+        fs::write(&b, &original[end..]).unwrap();
+        assert!(compare(&a, &b, memory).unwrap_err().contains("integrity"));
+        for i in [end - 1, end + 8, original.len() - 1] {
+            let mut corrupt = original.clone();
+            corrupt[i] ^= 1;
+            fs::write(&b, corrupt).unwrap();
+            assert!(compare(&b, &a, memory).unwrap_err().contains("integrity"));
         }
     }
     #[test]
@@ -147,7 +185,7 @@ mod tests {
         let b = tmp.path().join("b");
         write(&a, &[2, 7], 1, &[(6, 0), (8, 1), (9, 2), (10, 0)]);
         write(&b, &[2, 7], 1, &[(6, 1), (8, 2), (10, 0), (12, 0)]);
-        let d = compare(&a, &b).unwrap();
+        let d = compare(&a, &b, Capacity::new(64 << 10).unwrap()).unwrap();
         assert_eq!(
             (
                 d.matched_groups,
@@ -161,7 +199,7 @@ mod tests {
         assert_eq!(d.gained_sites, [1, 0, 0]);
         for (family, winner) in [(&[2, 8][..], 1), (&[2][..], 1), (&[2, 7][..], 3)] {
             write(&b, family, winner, &[(6, 1)]);
-            let d = compare(&a, &b).unwrap();
+            let d = compare(&a, &b, Capacity::new(64 << 10).unwrap()).unwrap();
             assert_eq!(
                 (
                     d.matched_groups,

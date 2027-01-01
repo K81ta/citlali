@@ -24,79 +24,29 @@ use noodles_csi::{
 use noodles_sam::{self as sam, alignment::record::Flags};
 
 use crate::fragment_record::{LibraryMetadata, SamPlatform};
-use crate::output::bgzf::{BgzfWriter, PendingIndexQueue};
+use crate::output::bgzf::{
+    multithreaded_worker_memory_bytes, workers_for_capacity, BgzfWriter, PendingIndexQueue,
+    SERIAL_BGZF,
+};
 use crate::reference::CanonicalReference;
 use crate::runtime::digest::hex_lower;
+use crate::runtime::memory::Capacity;
 
 use super::duplicate_states::DuplicateState;
-use super::encode::push_text;
-use super::sort_record::BamRecord;
+use super::sort_record::{BamRecord, FLAG_OFFSET};
 use super::{io_error, BamIndexKind, BamOutputError};
 
-const HTS_WRITE_BUFFER_BYTES: usize = 64 * 1024;
-const HTS_CODEC_BUFFER_RESERVATION_BYTES: usize = 128 * 1024 + HTS_WRITE_BUFFER_BYTES;
-// The records of one BGZF block that wait for their index entries. A record takes
-// at least 38 bytes, and a growing vector at most three times the slots in use.
-const HTS_BLOCK_RECORDS_RESERVATION_BYTES: usize =
-    3 * (64 * 1024 / 38 + 1) * size_of::<(AlignmentContext, VirtualPosition)>();
-// One bin with its chunks, and its copy in the finished index.
-const HTS_BIN_ENTRY_RESERVATION_BYTES: usize = 256;
+const HTS_WRITE_BUFFER_BYTES: usize = 8 * 1024;
+mod footprint;
+use footprint::Footprint;
+
+const BAM_STREAM: usize = SERIAL_BGZF + HTS_WRITE_BUFFER_BYTES;
+// Length, core, a nonempty NUL-terminated name and at least ZDZsingleton<NUL>.
+const BLOCK_ROWS: usize = (64usize * 1024).div_ceil(4 + 32 + 2 + 13);
+const BLOCK_BYTES: usize = BLOCK_ROWS * size_of::<(AlignmentContext, VirtualPosition)>();
 
 pub(super) fn read_group_id(library: &LibraryMetadata) -> &str {
     library.read_group.as_deref().unwrap_or("citlali")
-}
-
-pub(super) fn hts_base_bytes(
-    reference: &CanonicalReference,
-    index_kind: BamIndexKind,
-) -> Result<usize, BamOutputError> {
-    hts_base_bytes_for_lengths(
-        reference.contigs().iter().map(|contig| contig.base_length),
-        index_kind,
-    )
-}
-
-fn hts_base_bytes_for_lengths(
-    lengths: impl IntoIterator<Item = u64>,
-    index_kind: BamIndexKind,
-) -> Result<usize, BamOutputError> {
-    let (min_shift, depth) = index_kind.geometry();
-    let overflow =
-        || BamOutputError::Configuration("HTS index memory reservation exceeds usize".to_owned());
-    let mut bin_entries = 0_u64;
-    let mut linear_slots = 0_u64;
-    for length in lengths {
-        let length = length.max(1);
-        for level in 0..=depth {
-            let span = 1_u64 << (min_shift + 3 * level);
-            bin_entries = bin_entries
-                .checked_add(length.div_ceil(span))
-                .ok_or_else(overflow)?;
-        }
-        let windows = length.div_ceil(1_u64 << min_shift);
-        // Noodles grows one Vec<VirtualPosition> per contig with resize.
-        // Allow its four-slot minimum and both the old (below windows)
-        // and new (at most twice windows) buffers during growth. CSI output
-        // also collects a linear index, from which it takes the bin offsets.
-        let slots = windows.checked_mul(3).ok_or_else(overflow)?.max(4);
-        linear_slots = linear_slots.checked_add(slots).ok_or_else(overflow)?;
-    }
-    let bin_bytes = usize::try_from(bin_entries)
-        .ok()
-        .and_then(|entries| entries.checked_mul(HTS_BIN_ENTRY_RESERVATION_BYTES))
-        .ok_or_else(overflow)?;
-    let linear_bytes = usize::try_from(linear_slots)
-        .ok()
-        .and_then(|slots| slots.checked_mul(size_of::<VirtualPosition>()))
-        .ok_or_else(overflow)?;
-    bin_bytes
-        .checked_add(linear_bytes)
-        .and_then(|bytes| {
-            bytes.checked_add(
-                HTS_CODEC_BUFFER_RESERVATION_BYTES + HTS_BLOCK_RECORDS_RESERVATION_BYTES,
-            )
-        })
-        .ok_or_else(overflow)
 }
 
 pub(super) struct BamWriter {
@@ -130,6 +80,12 @@ struct NoodlesIndexBuilder {
     indexer: Indexer<LinearIndex>,
     block: Vec<(AlignmentContext, VirtualPosition)>,
     block_end: VirtualPosition,
+    footprint: Footprint,
+    first: Option<VirtualPosition>,
+    deferred: bool,
+    live_limit: usize,
+    final_limit: usize,
+    max_record: usize,
 }
 
 impl NoodlesIndexBuilder {
@@ -141,6 +97,12 @@ impl NoodlesIndexBuilder {
                 .expect("fixed index geometry is representable"),
             block: Vec::new(),
             block_end: VirtualPosition::default(),
+            footprint: Footprint::default(),
+            first: None,
+            deferred: false,
+            live_limit: usize::MAX,
+            final_limit: usize::MAX,
+            max_record: 0,
         }
     }
 
@@ -150,6 +112,7 @@ impl NoodlesIndexBuilder {
         context: Option<AlignmentContext>,
         chunk: Chunk,
     ) -> Result<(), BamOutputError> {
+        self.first.get_or_insert(chunk.start());
         let Some(context) = context else {
             return self.index(None, chunk);
         };
@@ -157,6 +120,14 @@ impl NoodlesIndexBuilder {
             && (*contig, start.compressed()) != (context.0, chunk.start().compressed())
         {
             self.finish_block()?;
+        }
+        if self.block.capacity() == 0 {
+            self.block = Vec::with_capacity(BLOCK_ROWS);
+        }
+        if self.block.len() >= BLOCK_ROWS {
+            return Err(BamOutputError::Projection(
+                "too many BAM rows in one BGZF block".into(),
+            ));
         }
         self.block.push((context, chunk.start()));
         self.block_end = chunk.end();
@@ -177,18 +148,106 @@ impl NoodlesIndexBuilder {
         context: Option<AlignmentContext>,
         chunk: Chunk,
     ) -> Result<(), BamOutputError> {
+        if let Some(ctx) = context {
+            self.footprint.observe(self.kind, ctx, chunk)?;
+            if !self.deferred && self.footprint.bytes(self.kind, ctx.0 + 1, false) > self.live_limit
+            {
+                // Keep counting resolved positions, release all partial bins.
+                self.indexer = Self::new(self.kind).indexer;
+                self.deferred = true;
+            }
+        }
+        if self.deferred {
+            return Ok(());
+        }
         self.indexer.add_record(context, chunk).map_err(|source| {
             BamOutputError::Projection(format!("BAM index update failed: {source}"))
         })
     }
 
+    fn complete(
+        mut self,
+        path: &Path,
+        bam_file: File,
+        contigs: usize,
+        records: u64,
+    ) -> Result<Self, BamOutputError> {
+        self.finish_block()?;
+        self.block = Vec::new();
+        // noodles-bam alternates two record Vecs, including old storage
+        // during growth. The header need not be reparsed.
+        let scratch = if self.deferred {
+            // Only replay needs the BGZF decoder, block and BAM buffers.
+            // CSI output has its own larger serial codec allowance.
+            let decoder =
+                (384 * 1024 + BLOCK_BYTES).saturating_add(self.max_record.saturating_mul(5));
+            decoder.saturating_sub(match self.kind {
+                BamIndexKind::Bai => HTS_WRITE_BUFFER_BYTES,
+                BamIndexKind::Csi { .. } => BAM_STREAM,
+            })
+        } else {
+            0
+        };
+        self.footprint
+            .check(self.kind, contigs, self.final_limit, scratch)?;
+        if !self.deferred {
+            return Ok(self);
+        }
+        use noodles_sam::alignment::Record as _;
+        let fail = |e| io_error("replay for indexing", path, e);
+        let mut reader = bam::io::Reader::new(bam_file);
+        reader.get_mut().seek(self.first.unwrap()).map_err(fail)?;
+        let mut rebuilt = Self::new(self.kind);
+        rebuilt.live_limit = self.final_limit - scratch;
+        let mut record = bam::Record::default();
+        for _ in 0..records {
+            let start = reader.get_ref().virtual_position();
+            if reader.read_record(&mut record).map_err(fail)? == 0 {
+                return Err(BamOutputError::Projection("short BAM index replay".into()));
+            }
+            let context = if let Some(id) =
+                record.reference_sequence_id().transpose().map_err(fail)?
+            {
+                let missing = || BamOutputError::Projection("missing BAM replay position".into());
+                let first = record
+                    .alignment_start()
+                    .transpose()
+                    .map_err(fail)?
+                    .ok_or_else(missing)?;
+                let end = record
+                    .alignment_end()
+                    .transpose()
+                    .map_err(fail)?
+                    .ok_or_else(missing)?;
+                Some((id, first, end, !record.flags().is_unmapped()))
+            } else {
+                None
+            };
+            rebuilt.add_record(
+                context,
+                Chunk::new(start, reader.get_ref().virtual_position()),
+            )?;
+        }
+        rebuilt.finish_block()?;
+        if rebuilt.deferred
+            || rebuilt.footprint != self.footprint
+            || reader.read_record(&mut record).map_err(fail)? != 0
+        {
+            return Err(BamOutputError::Projection(
+                "BAM index replay differs from original stream".into(),
+            ));
+        }
+        Ok(rebuilt)
+    }
+
     fn write(mut self, path: &Path, reference_sequence_count: usize) -> Result<(), BamOutputError> {
         self.finish_block()?;
+        drop(self.block);
         let index = self.indexer.build(reference_sequence_count);
         match self.kind {
             BamIndexKind::Bai => {
-                let file =
-                    File::create(path).map_err(|source| io_error("create BAI", path, source))?;
+                let file = File::create_new(path)
+                    .map_err(|source| io_error("create BAI", path, source))?;
                 let mut output = buffered_hts_file(file);
                 {
                     let mut writer = bai::io::Writer::new(&mut output);
@@ -196,12 +255,12 @@ impl NoodlesIndexBuilder {
                         .write_index(&index)
                         .map_err(|source| io_error("write BAI", path, source))?;
                 }
-                finish_hts_file(output, "sync BAI", path)
+                finish_hts_file(output, "sync BAI", path).map(drop)
             }
             BamIndexKind::Csi { depth, .. } => {
                 let index = with_bin_offsets(&index, depth);
-                let file =
-                    File::create(path).map_err(|source| io_error("create CSI", path, source))?;
+                let file = File::create_new(path)
+                    .map_err(|source| io_error("create CSI", path, source))?;
                 let mut writer = csi::io::Writer::new(buffered_hts_file(file));
                 writer
                     .write_index(&index)
@@ -210,7 +269,7 @@ impl NoodlesIndexBuilder {
                     .into_inner()
                     .finish()
                     .map_err(|source| io_error("finish CSI BGZF", path, source))?;
-                finish_hts_file(output, "sync CSI", path)
+                finish_hts_file(output, "sync CSI", path).map(drop)
             }
         }
     }
@@ -266,13 +325,14 @@ fn finish_hts_file(
     output: BufWriter<File>,
     operation: &'static str,
     path: &Path,
-) -> Result<(), BamOutputError> {
+) -> Result<File, BamOutputError> {
     let output = output
         .into_inner()
         .map_err(|error| io_error(operation, path, error.into_error()))?;
     output
         .sync_all()
-        .map_err(|source| io_error(operation, path, source))
+        .map_err(|source| io_error(operation, path, source))?;
+    Ok(output)
 }
 
 impl BamWriter {
@@ -281,16 +341,61 @@ impl BamWriter {
         reference: &CanonicalReference,
         library: &LibraryMetadata,
         compression_level: u32,
-        worker_count: usize,
+        desired_workers: usize,
+        capacity: Capacity,
         index_kind: BamIndexKind,
     ) -> Result<Self, BamOutputError> {
-        Self::create_with_header(
+        let contigs = reference.contigs();
+        // Text, parser temporaries, header maps, names and BAM header encoding.
+        // SQ has at most 10 digits of length, 32 M5 digits and 16 separators/tag bytes.
+        let mut text = 512usize.saturating_add(crate::version().len());
+        for value in [
+            Some(read_group_id(library)),
+            library.sample_label.as_deref(),
+            library.library_label.as_deref(),
+            library.platform.map(SamPlatform::as_str),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            text = text.saturating_add(value.len());
+        }
+        for arg in std::env::args_os() {
+            text = text.saturating_add(arg.len().saturating_mul(3).saturating_add(1));
+        }
+        for c in contigs {
+            text = text.saturating_add(64).saturating_add(c.name.len());
+        }
+        let header = text
+            .saturating_mul(8)
+            .saturating_add(contigs.len().saturating_mul(1024));
+        let base = BAM_STREAM.saturating_add(header.max(BLOCK_BYTES));
+        let index_stream = match index_kind {
+            BamIndexKind::Bai => HTS_WRITE_BUFFER_BYTES,
+            BamIndexKind::Csi { .. } => BAM_STREAM,
+        };
+        capacity.check(
+            base.max(index_stream.saturating_add(Footprint::default().bytes(
+                index_kind,
+                contigs.len(),
+                true,
+            ))),
+        )?;
+        let worker_count =
+            workers_for_capacity(capacity.limit_bytes() - base, desired_workers, true);
+        let mut writer = Self::create_with_header(
             path,
             build_sam_header(reference, library)?,
             compression_level,
             worker_count,
             index_kind,
-        )
+        )?;
+        writer.index.final_limit = capacity.limit_bytes() - index_stream;
+        writer.index.live_limit = capacity.limit_bytes()
+            - BAM_STREAM
+            - BLOCK_BYTES
+            - multithreaded_worker_memory_bytes(worker_count, true);
+        Ok(writer)
     }
 
     fn create_with_header(
@@ -300,12 +405,7 @@ impl BamWriter {
         worker_count: usize,
         index_kind: BamIndexKind,
     ) -> Result<Self, BamOutputError> {
-        if compression_level > 9 {
-            return Err(BamOutputError::Configuration(
-                "compression_level must be in 0..=9".to_owned(),
-            ));
-        }
-        let file = File::create(path).map_err(|source| io_error("create BAM", path, source))?;
+        let file = File::create_new(path).map_err(|source| io_error("create BAM", path, source))?;
         let bgzf = BgzfWriter::new(
             buffered_hts_file(file),
             compression_level,
@@ -332,21 +432,40 @@ impl BamWriter {
     /// Completes a record with its duplicate state and writes it.
     pub(super) fn write_record(
         &mut self,
-        record: &mut BamRecord,
+        record: &BamRecord<impl AsRef<[u8]>>,
         state: DuplicateState,
     ) -> Result<(), BamOutputError> {
+        let raw = record.bytes.as_ref();
+        let tag = state.zd_tag();
+        let length = raw
+            .len()
+            .checked_add(tag.len())
+            .and_then(|len| u32::try_from(len).ok())
+            .ok_or_else(|| BamOutputError::Projection("BAM record exceeds u32 bytes".to_owned()))?;
+        self.index.max_record = self.index.max_record.max(length as usize);
+        let flag = record.flag();
+        let mapped = flag & Flags::UNMAPPED.bits() == 0;
+        let alignment_context = index_alignment_context(record, mapped)?;
         let start = self.writer.position();
-        let alignment_context = index_alignment_context(record)?;
-        if state == DuplicateState::Duplicate {
-            record.set_flag(record.flag() | Flags::DUPLICATE.bits());
-        }
-        push_text(&mut record.bytes, b"ZD", state.tag());
-        let length = u32::try_from(record.bytes.len())
-            .map_err(|_| BamOutputError::Projection("BAM record exceeds u32 bytes".to_owned()))?;
+        let write_error = |source| io_error("write BAM record", &self.path, source);
         self.writer
             .write_all(&length.to_le_bytes())
-            .and_then(|()| self.writer.write_all(&record.bytes))
-            .map_err(|source| io_error("write BAM record", &self.path, source))?;
+            .map_err(write_error)?;
+        if state == DuplicateState::Duplicate {
+            let flag = flag | Flags::DUPLICATE.bits();
+            self.writer
+                .write_all(&raw[..FLAG_OFFSET])
+                .map_err(write_error)?;
+            self.writer
+                .write_all(&flag.to_le_bytes())
+                .map_err(write_error)?;
+            self.writer
+                .write_all(&raw[FLAG_OFFSET + 2..])
+                .map_err(write_error)?;
+        } else {
+            self.writer.write_all(raw).map_err(write_error)?;
+        }
+        self.writer.write_all(tag).map_err(write_error)?;
         let end = self.writer.position();
         let index = &mut self.index;
         self.pending_index.push(
@@ -357,15 +476,8 @@ impl BamWriter {
             |context, chunk| index.add_record(context, chunk),
             || BamOutputError::Projection("BAM index queue full".to_owned()),
         )?;
-        self.records = self
-            .records
-            .checked_add(1)
-            .ok_or_else(|| BamOutputError::Projection("BAM record counter overflow".to_owned()))?;
-        if record.flag() & Flags::UNMAPPED.bits() == 0 {
-            self.mapped_records = self.mapped_records.checked_add(1).ok_or_else(|| {
-                BamOutputError::Projection("BAM mapped-record counter overflow".to_owned())
-            })?;
-        }
+        self.records += 1;
+        self.mapped_records += u64::from(mapped);
         Ok(())
     }
 
@@ -380,7 +492,14 @@ impl BamWriter {
             || BamOutputError::Projection("failed to resolve final BAM index positions".to_owned()),
         )?;
         let output = bgzf.into_inner();
-        finish_hts_file(output, "sync BAM", &self.path)?;
+        let bam_file = finish_hts_file(output, "sync BAM", &self.path)?;
+        drop(self.pending_index);
+        let index = index.complete(
+            &self.path,
+            bam_file,
+            self.reference_sequence_count,
+            self.records,
+        )?;
         index.write(index_path, self.reference_sequence_count)?;
         Ok(BamWriterStats {
             records: self.records,
@@ -394,54 +513,52 @@ fn build_sam_header(
     library: &LibraryMetadata,
 ) -> Result<sam::Header, BamOutputError> {
     let mut text = String::from("@HD\tVN:1.6\tSO:coordinate\n");
-    use std::fmt::Write as _;
     for contig in reference.contigs() {
-        writeln!(
-            &mut text,
-            "@SQ\tSN:{}\tLN:{}\tM5:{}",
+        text.push_str(&format!(
+            "@SQ\tSN:{}\tLN:{}\tM5:{}\n",
             contig.name,
             contig.base_length,
             hex_lower(&contig.m5)
-        )
-        .map_err(|_| BamOutputError::Projection("SAM header formatting failed".to_owned()))?;
+        ));
     }
-    let read_group = read_group_id(library);
-    write!(&mut text, "@RG\tID:{read_group}")
-        .map_err(|_| BamOutputError::Projection("SAM header formatting failed".to_owned()))?;
+    text.push_str("@RG\tID:");
+    text.push_str(read_group_id(library));
     for (tag, label) in [
         ("SM", library.sample_label.as_deref()),
         ("LB", library.library_label.as_deref()),
         ("PL", library.platform.map(SamPlatform::as_str)),
     ] {
         if let Some(label) = label {
-            write!(&mut text, "\t{tag}:{label}").map_err(|_| {
-                BamOutputError::Projection("SAM header formatting failed".to_owned())
-            })?;
+            text.push('\t');
+            text.push_str(tag);
+            text.push(':');
+            text.push_str(label);
         }
     }
+    text.push_str("\n@PG\tID:CITLALI\tPN:CITLALI\tVN:");
+    text.push_str(crate::version());
+    text.push_str("\tCL:");
+    for (i, arg) in std::env::args_os().enumerate() {
+        if i != 0 {
+            text.push(' ');
+        }
+        text.extend(
+            arg.to_string_lossy()
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c }),
+        );
+    }
     text.push('\n');
-    writeln!(
-        &mut text,
-        "@PG\tID:CITLALI\tPN:CITLALI\tVN:{}\tCL:{}",
-        crate::version(),
-        command_line()
-    )
-    .map_err(|_| BamOutputError::Projection("SAM header formatting failed".to_owned()))?;
     text.parse::<sam::Header>().map_err(|error| {
         BamOutputError::Projection(format!("SAM header validation failed: {error}"))
     })
 }
 
-/// The invocation as one header field. Separators inside arguments become spaces.
-fn command_line() -> String {
-    std::env::args_os()
-        .map(|argument| argument.to_string_lossy().replace(char::is_control, " "))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 /// None for a record without a position. An unmapped mate has that of its mapped mate.
-fn index_alignment_context(record: &BamRecord) -> Result<Option<AlignmentContext>, BamOutputError> {
+fn index_alignment_context(
+    record: &BamRecord<impl AsRef<[u8]>>,
+    mapped: bool,
+) -> Result<Option<AlignmentContext>, BamOutputError> {
     let Ok(contig) = usize::try_from(record.ref_id()) else {
         return Ok(None);
     };
@@ -451,7 +568,6 @@ fn index_alignment_context(record: &BamRecord) -> Result<Option<AlignmentContext
         .ok_or_else(|| BamOutputError::Projection("placed BAM record has no position".into()))?;
     let last = Position::new(record.end as usize)
         .ok_or_else(|| BamOutputError::Projection("invalid BAM alignment end".into()))?;
-    let mapped = record.flag() & Flags::UNMAPPED.bits() == 0;
     Ok(Some((contig, first, last, mapped)))
 }
 
@@ -459,9 +575,7 @@ fn index_alignment_context(record: &BamRecord) -> Result<Option<AlignmentContext
 mod tests {
     use super::super::index::{CSI_DEPTH, CSI_MIN_SHIFT};
     use super::*;
-    use crate::output::bam::encode::{
-        encode, BamProjectedRecord, CigarCode, CigarOp, ProjectedRecord,
-    };
+    use crate::output::bam::encode::{encode, CigarCode, CigarOp, ProjectedRecord};
 
     const CSI: BamIndexKind = BamIndexKind::Csi {
         min_shift: CSI_MIN_SHIFT,
@@ -472,43 +586,62 @@ mod tests {
         Position::new(value).unwrap()
     }
 
-    fn row(qname: String, contig: i32, pos: i32, cigar: &[(CigarCode, u32)]) -> BamProjectedRecord {
-        let cigar: Vec<_> = cigar
-            .iter()
-            .map(|&(code, len)| CigarOp { code, len })
-            .collect();
-        BamProjectedRecord {
-            conversion: None,
-            equal_best: false,
-            multi_source: false,
-            record: ProjectedRecord {
-                qname: qname.into_bytes(),
-                flag: if cigar.is_empty() {
-                    Flags::UNMAPPED.bits()
-                } else {
-                    0
+    struct Row {
+        qname: String,
+        ref_id: i32,
+        pos: i32,
+        cigar: Vec<CigarOp>,
+    }
+
+    fn row(qname: String, ref_id: i32, pos: i32, cigar: &[(CigarCode, u32)]) -> Row {
+        Row {
+            qname,
+            ref_id,
+            pos,
+            cigar: cigar
+                .iter()
+                .map(|&(code, len)| CigarOp { code, len })
+                .collect(),
+        }
+    }
+
+    impl Row {
+        fn encode(&self, group: &str) -> BamRecord {
+            encode(
+                &ProjectedRecord {
+                    conversion: None,
+                    equal_best: false,
+                    component: None,
+                    qname: self.qname.as_bytes(),
+                    flag: if self.cigar.is_empty() {
+                        Flags::UNMAPPED.bits()
+                    } else {
+                        0
+                    },
+                    ref_id: self.ref_id,
+                    pos: self.pos,
+                    end: super::super::encode::cigar_end(self.pos, &self.cigar),
+                    mapq: 60,
+                    cigar: &self.cigar,
+                    next_ref_id: -1,
+                    next_pos: -1,
+                    tlen: 0,
+                    seq: &[b'A'; 60],
+                    qual: &[30; 60],
+                    nm: Some(0),
+                    md: Some("60"),
+                    sa: None,
+                    mate_cigar: None,
+                    ordinal: 0,
                 },
-                ref_id: contig,
-                pos,
-                mapq: 60,
-                cigar,
-                next_ref_id: -1,
-                next_pos: -1,
-                tlen: 0,
-                seq: vec![b'A'; 60],
-                qual: vec![30; 60],
-                nm: Some(0),
-                md: Some("60".to_owned()),
-                sa: None,
-                mate_cigar: None,
-                segment_rank: 0,
-                ordinal: 0,
-            },
+                group,
+            )
+            .unwrap()
         }
     }
 
     #[test]
-    fn linear_index_reservation_covers_vector_growth() {
+    fn linear_index_bound_covers_vector_growth() {
         use noodles_csi::binning_index::index::reference_sequence::index::Index as _;
 
         // Grow through every window of the largest BAI contig. Check both
@@ -524,34 +657,6 @@ mod tests {
             let capacity = linear.capacity();
             let during_growth = capacity + if capacity != previous { previous } else { 0 };
             assert!(during_growth <= (3 * i).max(4));
-        }
-    }
-
-    #[test]
-    fn both_index_kinds_reserve_linear_slots() {
-        let window = 1_u64 << CSI_MIN_SHIFT;
-        let fixed = |kind| hts_base_bytes_for_lengths([], kind).unwrap();
-        for (length, bins, slots) in [
-            (1, 6, 4),
-            (window, 6, 4),
-            (window + 1, 7, 6),
-            (1 << 29, 37_449, 3 << 15),
-        ] {
-            for (kind, levels) in [(BamIndexKind::Bai, 0), (CSI, 1)] {
-                assert_eq!(
-                    hts_base_bytes_for_lengths([length], kind).unwrap() - fixed(kind),
-                    (bins + levels) * HTS_BIN_ENTRY_RESERVATION_BYTES
-                        + slots * size_of::<VirtualPosition>(),
-                );
-            }
-        }
-        for kind in [BamIndexKind::Bai, CSI] {
-            let one = |length| hts_base_bytes_for_lengths([length], kind).unwrap() - fixed(kind);
-            assert_eq!(
-                hts_base_bytes_for_lengths([1, window + 1], kind).unwrap() - fixed(kind),
-                one(1) + one(window + 1)
-            );
-            assert!(hts_base_bytes_for_lengths(std::iter::repeat_n(u64::MAX, 64), kind).is_err());
         }
     }
 
@@ -583,6 +688,7 @@ mod tests {
             assert_eq!(live(&index), 2 * (BLOCKS - 1));
             index.finish_block().unwrap();
             assert_eq!(live(&index), 2 * BLOCKS);
+            assert_eq!(index.footprint.chunks() as u64, live(&index));
             let index = index.indexer.build(1);
             let metadata = index.reference_sequences()[0].metadata().unwrap();
             assert_eq!(metadata.mapped_record_count(), BLOCKS * u64::from(RECORDS));
@@ -686,7 +792,7 @@ mod tests {
 
     /// Records on two contigs, with many at the bin boundaries of every level,
     /// an empty contig between them, unmapped mates and unplaced reads.
-    fn indexed_fixture() -> Vec<BamProjectedRecord> {
+    fn indexed_fixture() -> Vec<Row> {
         use CigarCode::{D, M};
         let mut state = 1_u32;
         let mut random = move |n: u32| {
@@ -797,8 +903,8 @@ mod tests {
         ];
         for state in states {
             let record = row("read".into(), 0, 5, &[(CigarCode::M, 60)]);
-            let mut record = encode(&record, "rg1").unwrap();
-            writer.write_record(&mut record, state).unwrap();
+            let record = record.encode("rg1");
+            writer.write_record(&record, state).unwrap();
         }
         writer
             .finish(&directory.path().join("out.bam.bai"))
@@ -808,15 +914,188 @@ mod tests {
         let header = reader.read_header().unwrap();
         let records: Vec<_> = reader.record_bufs(&header).map(Result::unwrap).collect();
         assert_eq!(records.len(), states.len());
-        for (record, state) in records.iter().zip(states) {
+        for ((record, state), expected) in records.iter().zip(states).zip([
+            "unresolved",
+            "singleton",
+            "resolved_group",
+            "resolved_group",
+        ]) {
             let duplicate = state == DuplicateState::Duplicate;
             assert_eq!(record.flags().is_duplicate(), duplicate);
             let (tag, value) = record.data().iter().last().unwrap();
             assert_eq!(tag.as_ref(), b"ZD");
             assert_eq!(
                 value,
-                &sam::alignment::record_buf::data::field::Value::from(state.tag())
+                &sam::alignment::record_buf::data::field::Value::from(expected)
             );
+        }
+    }
+
+    #[test]
+    fn exclusive_creation_leaves_existing_files_and_late_indexes_intact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let header: sam::Header = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:c\tLN:100\n"
+            .parse()
+            .unwrap();
+        for kind in [BamIndexKind::Bai, CSI] {
+            let path = tmp.path().join(format!("{}.bam", kind.extension()));
+            let index = path.with_added_extension(kind.extension());
+            std::fs::write(&path, b"existing").unwrap();
+            assert!(BamWriter::create_with_header(&path, header.clone(), 1, 0, kind).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+            let new_path = tmp.path().join(format!("new-{}.bam", kind.extension()));
+            let writer =
+                BamWriter::create_with_header(&new_path, header.clone(), 1, 0, kind).unwrap();
+            std::fs::write(&index, b"late").unwrap();
+            assert!(writer.finish(&index).is_err());
+            assert_eq!(std::fs::read(&index).unwrap(), b"late");
+        }
+    }
+
+    #[test]
+    fn sparse_and_packed_assignments_produce_identical_bam_and_bai() {
+        use crate::fragment_record::{AnalysisMode, RunSemanticCatalog};
+        use crate::output::bam::{BamConsumer, BamInput, BamOutputConfig};
+        use crate::runtime::external_sort::{ExternalSortConfig, SpillDiskTracker};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ref");
+        let fasta = tmp.path().join("ref.fa");
+        std::fs::write(&fasta, format!(">c\n{}\n", "A".repeat(100))).unwrap();
+        crate::reference::test_support::prepare_reference_base(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let catalog = RunSemanticCatalog::new(
+            reference.reference_id(),
+            AnalysisMode::Dna,
+            LibraryMetadata::new(false, Default::default()),
+        )
+        .unwrap();
+        let run = |bytes| {
+            let tracker = SpillDiskTracker::new();
+            let config = BamOutputConfig {
+                bam_path: tmp.path().join(format!("d-{bytes}.bam")),
+                external_sort: ExternalSortConfig {
+                    temp_root: tmp.path().join("sort"),
+                    run_budget_divisor: 2,
+                    merge_fan_in: 2,
+                },
+                compression_level: 6,
+                output_threads: 4,
+            };
+            let mut consumer = BamConsumer::new_with_capacity(
+                &reference,
+                &catalog,
+                BamInput::Archive,
+                config,
+                &Capacity::new(512 << 10).unwrap(),
+                Capacity::new(bytes).unwrap(),
+                Capacity::new(950 << 10).unwrap(),
+                &tracker,
+            )
+            .unwrap();
+            for (id, pos) in [(0, 25), (2, 10), (65536, 5), (65536, 20)] {
+                let mut record =
+                    row(format!("a{id}"), 0, pos, &[(CigarCode::M, 60)]).encode("citlali");
+                record.ordinal = id;
+                consumer.push(vec![record]).unwrap();
+            }
+            let mut states = consumer.duplicate_states().unwrap();
+            states.set(65536, DuplicateState::Duplicate).unwrap();
+            states.set(0, DuplicateState::Representative).unwrap();
+            let stats = consumer.finish_with_threads(4, states).unwrap();
+            assert_eq!(stats.records, 4);
+            assert_eq!(tracker.live_bytes(), 0);
+            assert_eq!(tracker.high_water_bytes() > 0, bytes == 16384);
+            (
+                std::fs::read(stats.path).unwrap(),
+                std::fs::read(stats.index_path).unwrap(),
+            )
+        };
+        assert_eq!(run(16384), run(16385));
+    }
+
+    #[test]
+    fn small_bam_uses_one_serial_stream_and_releases_it_before_bai() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ref");
+        let fasta = tmp.path().join("ref.fa");
+        std::fs::write(&fasta, format!(">c\n{}\n", "A".repeat(100))).unwrap();
+        crate::reference::test_support::prepare_reference_base(&fasta, &root).unwrap();
+        let reference = CanonicalReference::open(&root).unwrap();
+        let library = LibraryMetadata::new(false, Default::default());
+        let path = tmp.path().join("test.bam");
+        let make = |bytes| {
+            BamWriter::create(
+                &path,
+                &reference,
+                &library,
+                6,
+                3,
+                Capacity::new(bytes).unwrap(),
+                BamIndexKind::Bai,
+            )
+        };
+        assert!(make(BAM_STREAM + BLOCK_BYTES - 1).is_err());
+        assert!(!path.exists());
+        let mut writer = make(950 * 1024).unwrap();
+        assert!(!writer.writer.is_multithreaded());
+        assert_eq!(
+            writer.index.final_limit,
+            950 * 1024 - HTS_WRITE_BUFFER_BYTES
+        );
+        let rec = row("a".into(), 0, 0, &[(CigarCode::M, 60)]).encode("rg");
+        for _ in 0..3000 {
+            writer
+                .write_record(&rec, DuplicateState::Singleton)
+                .unwrap();
+        }
+        let stats = writer.finish(&path.with_added_extension("bai")).unwrap();
+        assert_eq!(stats.records, 3000);
+    }
+
+    #[test]
+    fn replay_preserves_index_bytes_and_rejects_insufficient_capacity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut text = "@HD\tVN:1.6\tSO:coordinate\n".to_owned();
+        for c in 0..4 {
+            text += &format!("@SQ\tSN:c{c}\tLN:{FIXTURE_LENGTH}\n");
+        }
+        let header: sam::Header = text.parse().unwrap();
+        let fixture = indexed_fixture();
+        for kind in [BamIndexKind::Bai, CSI] {
+            let mut expected = None;
+            for (i, limit) in [usize::MAX, 0, 0].into_iter().enumerate() {
+                let path = tmp
+                    .path()
+                    .join(format!("test-{}-{i}.bam", kind.extension()));
+                let index = path.with_added_extension(kind.extension());
+                let mut writer =
+                    BamWriter::create_with_header(&path, header.clone(), 1, 2, kind).unwrap();
+                writer.index.live_limit = limit;
+                if i == 2 {
+                    writer.index.final_limit = 1;
+                }
+                for record in &fixture {
+                    writer
+                        .write_record(&record.encode("rg"), DuplicateState::Singleton)
+                        .unwrap();
+                }
+                let result = writer.finish(&index);
+                if i == 2 {
+                    assert!(result
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("additional bytes"));
+                    assert!(!index.exists());
+                } else {
+                    result.unwrap();
+                    let bytes = std::fs::read(index).unwrap();
+                    if let Some(previous) = expected.take() {
+                        assert_eq!(bytes, previous);
+                    }
+                    expected = Some(bytes);
+                }
+            }
         }
     }
 
@@ -832,9 +1111,10 @@ mod tests {
         let spans: Vec<_> = indexed_fixture()
             .iter()
             .map(|r| {
-                let name = String::from_utf8(r.record.qname.clone()).unwrap();
-                let end = r.record.index_end().unwrap();
-                (name, r.record.ref_id, i64::from(r.record.pos), end)
+                let name = r.qname.clone();
+                let end = i64::from(super::super::encode::cigar_end(r.pos, &r.cigar))
+                    .max(i64::from(r.pos) + 1);
+                (name, r.ref_id, i64::from(r.pos), end)
             })
             .collect();
         let mut regions = Vec::new();
@@ -878,10 +1158,7 @@ mod tests {
                 BamWriter::create_with_header(&bam_path, header.clone(), 0, workers, kind).unwrap();
             for record in indexed_fixture() {
                 writer
-                    .write_record(
-                        &mut encode(&record, "rg1").unwrap(),
-                        DuplicateState::Singleton,
-                    )
+                    .write_record(&record.encode("rg1"), DuplicateState::Singleton)
                     .unwrap();
             }
             writer.finish(&index_path).unwrap();
@@ -931,7 +1208,7 @@ mod tests {
         .unwrap();
 
         let high_pos: i32 = (1 << 29) + 100;
-        let make_records = || -> Vec<BamProjectedRecord> {
+        let make_records = || -> Vec<Row> {
             // Write 2,500 records so the BGZF stream spans multiple 64 KiB blocks.
             (0..2500_i32)
                 .map(|i| {
@@ -949,7 +1226,7 @@ mod tests {
                 BamWriter::create_with_header(&bam_path, header.clone(), 6, workers, CSI).unwrap();
             for rec in make_records() {
                 writer
-                    .write_record(&mut encode(&rec, "rg1").unwrap(), DuplicateState::Singleton)
+                    .write_record(&rec.encode("rg1"), DuplicateState::Singleton)
                     .unwrap();
             }
             let stats = writer.finish(&csi_path).unwrap();

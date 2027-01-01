@@ -20,19 +20,19 @@ use noodles_csi::{
 
 use super::cpg_counts::CpgRank;
 use crate::output::bgzf::{
-    acquire_worker_memory, workers_for_background_threads, BgzfWriter, PendingIndexQueue,
+    workers_for_background_threads, workers_for_capacity, BgzfWriter, PendingIndexQueue,
 };
 use crate::reference::CanonicalReference;
 use crate::runtime::external_sort::{
     ExternalSortConfig, ExternalSorter, SortEncoder, SortRecordCodec, SpillDiskTracker,
 };
-use crate::runtime::memory::MemoryBudget;
+use crate::runtime::memory::Capacity;
 
 pub(super) const MAX_PATTERN_CPGS: usize = 4096;
 const INDEX_MIN_SHIFT: u8 = 12;
 // A depth of ten consumes 30 bits of path in CSI's 32-bit bin IDs.
 const INDEX_MAX_DEPTH: u8 = 10;
-const PAT_IO_BUFFER_BYTES: usize = 64 * 1024;
+const PAT_IO_BUFFER_BYTES: usize = 8 * 1024;
 
 type PatSorter<'a> = ExternalSorter<'a, PatternRow, PatternCodec>;
 
@@ -40,7 +40,7 @@ pub(super) struct PatOutput<'a> {
     /// Shared with the CpG counts.
     pub(super) rank: Rc<CpgRank<'a>>,
     sorter: PatSorter<'a>,
-    memory: &'a MemoryBudget,
+    output: Capacity,
     path: PathBuf,
     compression_level: u32,
     molecules: u64,
@@ -56,30 +56,65 @@ pub(crate) struct PatStats {
     pub(crate) skipped_long: u64,
 }
 
+/// Build one pattern as calls arrive in canonical forward order. The
+/// array reducer already has the global ordinal of every CpG it counts.
+#[derive(Default)]
+pub(super) struct Pattern {
+    start: u64,
+    previous: u64,
+    bases: Vec<u8>,
+    skipped: bool,
+}
+
+impl Pattern {
+    pub(super) fn add(&mut self, coordinate: u64, ordinal: u64, base: u8) -> Result<(), String> {
+        if self.skipped {
+            return Ok(());
+        }
+        if self.bases.is_empty() {
+            self.start = ordinal;
+        } else if coordinate <= self.previous {
+            return Err("PAT calls are not strictly coordinate-sorted".into());
+        }
+        // CpgRank checks that each ordinal lies in its own block's
+        // range. Those ranges are ordered, as are positions within a block.
+        let offset = ordinal - self.start;
+        if offset >= MAX_PATTERN_CPGS as u64 {
+            self.skipped = true;
+            return Ok(());
+        }
+        self.bases.resize(offset as usize, b'.');
+        self.bases.push(base);
+        self.previous = coordinate;
+        Ok(())
+    }
+}
+
 impl<'a> PatOutput<'a> {
     pub(super) fn new(
         reference: &'a CanonicalReference,
         path: PathBuf,
         compression_level: u32,
         config: &ExternalSortConfig,
-        memory: &'a MemoryBudget,
+        memory: &Capacity,
         spill: &'a SpillDiskTracker,
     ) -> Result<Self, String> {
+        let rank = Rc::new(CpgRank::build(reference, memory)?);
+        let sorting = memory.after(CpgRank::bytes(reference))?;
         Ok(Self {
-            rank: Rc::new(CpgRank::build(
-                reference,
-                memory
-                    .reserve_now(CpgRank::bytes(reference))
-                    .map_err(|e| format!("PAT rank checkpoints: {e}"))?,
-            )?),
-            sorter: ExternalSorter::new(PatternCodec, config, memory, spill)
+            rank,
+            sorter: ExternalSorter::new(PatternCodec, config, &sorting, spill)
                 .map_err(|e| e.to_string())?,
-            memory,
+            output: *memory,
             path,
             compression_level,
             molecules: 0,
             skipped_long: 0,
         })
+    }
+
+    pub(super) fn set_output_capacity(&mut self, output: Capacity) {
+        self.output = output;
     }
 
     /// Called CpGs in canonical forward coordinates, sorted and deduplicated
@@ -89,32 +124,30 @@ impl<'a> PatOutput<'a> {
         contig: u64,
         calls: impl IntoIterator<Item = (u64, u8)>,
     ) -> Result<(), String> {
-        let mut calls = calls.into_iter();
-        let Some((first, base)) = calls.next() else {
-            return Ok(());
-        };
-        let start = self.rank.ordinal(contig, first)?;
-        let mut pattern = vec![base];
-        let mut previous = first;
+        let mut pattern = Pattern::default();
         for (coordinate, base) in calls {
-            if coordinate <= previous {
-                return Err("PAT calls are not strictly coordinate-sorted".into());
+            pattern.add(coordinate, self.rank.ordinal(contig, coordinate)?, base)?;
+            if pattern.skipped {
+                break;
             }
-            let offset = self.rank.ordinal(contig, coordinate)? - start;
-            if offset >= MAX_PATTERN_CPGS as u64 {
-                self.skipped_long += 1;
-                return Ok(());
-            }
-            pattern.resize(offset as usize, b'.');
-            pattern.push(base);
-            previous = coordinate;
+        }
+        self.push_pattern(contig, pattern)
+    }
+
+    pub(super) fn push_pattern(&mut self, contig: u64, pattern: Pattern) -> Result<(), String> {
+        if pattern.skipped {
+            self.skipped_long += 1;
+            return Ok(());
+        }
+        if pattern.bases.is_empty() {
+            return Ok(());
         }
         self.sorter
             .push(PatternRow {
                 contig,
                 // PAT counts CpGs from one.
-                start: start + 1,
-                pattern,
+                start: pattern.start + 1,
+                pattern: pattern.bases,
             })
             .map_err(|e| e.to_string())?;
         self.molecules += 1;
@@ -124,8 +157,8 @@ impl<'a> PatOutput<'a> {
     pub(super) fn finish(self, output_threads: usize) -> Result<PatStats, String> {
         let Self {
             rank,
-            mut sorter,
-            memory,
+            sorter,
+            output,
             path,
             compression_level,
             molecules,
@@ -138,10 +171,9 @@ impl<'a> PatOutput<'a> {
         let sink_bytes = pat_sink_bytes(reference, rank.total, depth, molecules)?;
         // The CpG counts were dropped before, so this releases the checkpoints.
         drop(rank);
-        let _sink_credit = sorter
-            .reserve_for_sink(sink_bytes)
-            .map_err(|e| e.to_string())?;
-
+        output
+            .check(sink_bytes)
+            .map_err(|e| format!("PAT index: {e}"))?;
         let index_path = path.with_extension("gz.csi");
         let pat_partial = partial_path(&path);
         let csi_partial = partial_path(&index_path);
@@ -155,13 +187,13 @@ impl<'a> PatOutput<'a> {
         }
 
         let desired_workers = workers_for_background_threads(output_threads.saturating_sub(1));
-        let sort_headroom = sorter.spilled_finish_headroom_bytes();
-        let (worker_count, _worker_credit) =
-            acquire_worker_memory(memory, desired_workers, true, sort_headroom);
-
+        let worker_count =
+            workers_for_capacity(output.limit_bytes() - sink_bytes, desired_workers, true);
+        let mut created = [false; 2];
         let write_result = (|| -> Result<u64, String> {
             let pat_file =
                 File::create_new(&pat_partial).map_err(|e| format!("create PAT: {e}"))?;
+            created[0] = true;
             let mut pat = BgzfWriter::new(
                 BufWriter::with_capacity(PAT_IO_BUFFER_BYTES, pat_file),
                 compression_level,
@@ -175,16 +207,22 @@ impl<'a> PatOutput<'a> {
                 .map_err(|e| format!("reserve PAT index queue: {e}"))?;
             let mut names = ReferenceSequenceNames::new();
             let mut current_contig = None;
-            let mut pending: Option<(PatternRow, u64)> = None;
-            let mut row_buf = Vec::with_capacity(256);
+            // The full sort key identifies one PAT row. Only a distinct
+            // pattern needs to survive the merge callback.
+            let mut pending = Vec::new();
+            pending
+                .try_reserve_exact(16 + MAX_PATTERN_CPGS)
+                .map_err(|e| e.to_string())?;
+            let mut count = 0_u64;
             let mut patterns = 0;
             {
-                let mut emit = |row: PatternRow, count: u64| -> Result<(), String> {
+                let mut emit = |key: &[u8], count: u64| -> Result<(), String> {
+                    let (contig_id, rank, pattern) = decode_pattern(key)?;
                     let (reference_sequence_id, name) = match current_contig {
-                        Some((contig, id, name)) if contig == row.contig => (id, name),
+                        Some((contig, id, name)) if contig == contig_id => (id, name),
                         _ => {
                             let name = reference
-                                .contig_by_internal_id(row.contig)
+                                .contig_by_internal_id(contig_id)
                                 .map_err(|e| e.to_string())?
                                 .name
                                 .as_str();
@@ -195,19 +233,17 @@ impl<'a> PatOutput<'a> {
                             }
                             let id = names.len();
                             names.insert(name.into());
-                            current_contig = Some((row.contig, id, name));
+                            current_contig = Some((contig_id, id, name));
                             (id, name)
                         }
                     };
-                    let pattern = std::str::from_utf8(&row.pattern).map_err(|e| e.to_string())?;
-                    row_buf.clear();
-                    writeln!(&mut row_buf, "{name}\t{}\t{pattern}\t{count}", row.start)
-                        .map_err(|e| format!("format PAT: {e}"))?;
                     let start = pat.position();
-                    pat.write_all(&row_buf)
+                    write!(pat, "{name}\t{rank}\t")
+                        .and_then(|()| pat.write_all(pattern))
+                        .and_then(|()| writeln!(pat, "\t{count}"))
                         .map_err(|e| format!("write PAT: {e}"))?;
                     let end = pat.position();
-                    let site = usize::try_from(row.start)
+                    let site = usize::try_from(rank)
                         .ok()
                         .and_then(Position::new)
                         .ok_or("PAT CpG rank exceeds platform position range")?;
@@ -227,21 +263,25 @@ impl<'a> PatOutput<'a> {
                     Ok(())
                 };
                 sorter
-                    .finish(|row| {
-                        if let Some((previous, count)) = &mut pending {
-                            if *previous == row {
-                                *count = count.checked_add(1).ok_or("PAT count overflow")?;
-                                return Ok(());
-                            }
+                    .finish_borrowed(|key, _, _| {
+                        if key.len() > 16 + MAX_PATTERN_CPGS {
+                            return Err("invalid PAT spill row length".into());
                         }
-                        if let Some((previous, count)) = pending.replace((row, 1)) {
-                            emit(previous, count)?;
+                        if count != 0 && pending == key {
+                            count = count.checked_add(1).ok_or("PAT count overflow")?;
+                            return Ok(());
                         }
+                        if count != 0 {
+                            emit(&pending, count)?;
+                        }
+                        pending.clear();
+                        pending.extend_from_slice(key);
+                        count = 1;
                         Ok(())
                     })
                     .map_err(|e| e.to_string())?;
-                if let Some((row, count)) = pending {
-                    emit(row, count)?;
+                if count != 0 {
+                    emit(&pending, count)?;
                 }
             }
             pat.try_finish()
@@ -265,6 +305,7 @@ impl<'a> PatOutput<'a> {
             let index = index.set_header(header).build(name_count);
             let csi_file =
                 File::create_new(&csi_partial).map_err(|e| format!("create PAT CSI: {e}"))?;
+            created[1] = true;
             let mut writer =
                 csi::io::Writer::new(BufWriter::with_capacity(PAT_IO_BUFFER_BYTES, csi_file));
             writer
@@ -283,18 +324,21 @@ impl<'a> PatOutput<'a> {
             Ok(result) => result,
             Err(error) => {
                 // `pat` has been dropped above, joining any background threads before cleanup.
-                let _ = fs::remove_file(&pat_partial);
-                let _ = fs::remove_file(&csi_partial);
+                for (owned, file) in created.into_iter().zip([&pat_partial, &csi_partial]) {
+                    if owned {
+                        let _ = fs::remove_file(file);
+                    }
+                }
                 return Err(error);
             }
         };
 
-        if let Err(e) = fs::rename(&pat_partial, &path) {
+        if let Err(e) = crate::runtime::publish::move_exclusive(&pat_partial, &path) {
             let _ = fs::remove_file(&pat_partial);
             let _ = fs::remove_file(&csi_partial);
             return Err(format!("publish PAT: {e}"));
         }
-        if let Err(e) = fs::rename(&csi_partial, &index_path) {
+        if let Err(e) = crate::runtime::publish::move_exclusive(&csi_partial, &index_path) {
             let _ = fs::remove_file(&csi_partial);
             return Err(format!("publish PAT CSI: {e}"));
         }
@@ -317,7 +361,8 @@ fn pat_sink_bytes(
 ) -> Result<usize, String> {
     // PAT and CSI BGZF writers run sequentially. Include the compression
     // workspace, buffered I/O, pending pattern payloads and CSI metadata.
-    const CODEC_BYTES: usize = 256 * 1024;
+    const CODEC_BYTES: usize =
+        crate::output::bgzf::SERIAL_BGZF + PAT_IO_BUFFER_BYTES + 4 * MAX_PATTERN_CPGS;
     const INDEX_ENTRY_BYTES: usize = 256;
     let contigs = reference.contigs();
     let contig_count = contigs.len() as u64;
@@ -370,7 +415,6 @@ fn finish_file(output: BufWriter<File>) -> Result<(), String> {
         .map_err(|e| format!("sync PAT output: {e}"))
 }
 
-#[derive(PartialEq, Eq)]
 struct PatternRow {
     contig: u64,
     start: u64,
@@ -400,24 +444,27 @@ impl SortRecordCodec<PatternRow> for PatternCodec {
     fn record_is_sort_key(&self) -> bool {
         true
     }
+}
 
-    fn decode_record(&self, bytes: &[u8]) -> Result<PatternRow, String> {
-        if bytes.len() <= 16 || bytes.len() > 16 + MAX_PATTERN_CPGS {
-            return Err("invalid PAT spill row length".into());
-        }
-        let pattern = &bytes[16..];
-        if !matches!(pattern.first(), Some(b'C' | b'T'))
-            || !matches!(pattern.last(), Some(b'C' | b'T'))
-            || !pattern.iter().all(|b| matches!(b, b'C' | b'T' | b'.'))
-        {
-            return Err("invalid PAT spill pattern".into());
-        }
-        Ok(PatternRow {
-            contig: u64::from_be_bytes(bytes[..8].try_into().unwrap()),
-            start: u64::from_be_bytes(bytes[8..16].try_into().unwrap()),
-            pattern: pattern.to_vec(),
-        })
+/// Decode each distinct key once, borrowing the pattern until it is written.
+fn decode_pattern(bytes: &[u8]) -> Result<(u64, u64, &[u8]), String> {
+    let Some((contig, rest)) = bytes.split_first_chunk::<8>() else {
+        return Err("invalid PAT spill row length".into());
+    };
+    let Some((start, pattern)) = rest.split_first_chunk::<8>() else {
+        return Err("invalid PAT spill row length".into());
+    };
+    if !matches!(pattern.first(), Some(b'C' | b'T'))
+        || !matches!(pattern.last(), Some(b'C' | b'T'))
+        || !pattern.iter().all(|b| matches!(b, b'C' | b'T' | b'.'))
+    {
+        return Err("invalid PAT spill pattern".into());
     }
+    Ok((
+        u64::from_be_bytes(*contig),
+        u64::from_be_bytes(*start),
+        pattern,
+    ))
 }
 
 #[cfg(test)]
@@ -428,6 +475,18 @@ mod tests {
 
     use super::*;
     use crate::reference::RANK_BLOCK;
+
+    #[test]
+    fn invalid_patterns_are_rejected_before_writing() {
+        for pattern in [&b""[..], b".C", b"T.", b"CNT", b"C\xffT"] {
+            let mut key = vec![0; 16];
+            key.extend_from_slice(pattern);
+            assert!(decode_pattern(&key).is_err());
+        }
+        let mut pattern = Pattern::default();
+        pattern.add(50, 3, b'C').unwrap();
+        assert!(pattern.add(50, 3, b'T').is_err());
+    }
 
     #[test]
     fn ranks_patterns_and_index_are_stable_across_spill() {
@@ -453,7 +512,7 @@ mod tests {
         let cached = CanonicalReference::open(&prepared).unwrap();
         assert_eq!(reference.reference_id(), cached.reference_id());
         assert_eq!(reference.contigs()[0].name, "chrZ");
-        let memory = MemoryBudget::new(1024 * 1024).unwrap();
+        let memory = Capacity::new(1024 * 1024).unwrap();
         let mut files = Vec::new();
 
         for (name, divisor, reference) in [
@@ -538,10 +597,7 @@ mod tests {
         let mut unordered = original.clone();
         unordered[8..16].copy_from_slice(&4_u64.to_le_bytes());
         std::fs::write(&rank, unordered).unwrap();
-        let build = || {
-            let credit = memory.reserve_now(CpgRank::bytes(&cached)).unwrap();
-            CpgRank::build(&cached, credit)
-        };
+        let build = || CpgRank::build(&cached, &memory);
         assert!(matches!(build(), Err(e) if e.contains("checkpoints or total")));
         // A stale cache can pass the structural checks but still assign
         // the same ordinal to two different CpGs across a block boundary.
@@ -582,7 +638,7 @@ mod tests {
         .unwrap();
         crate::reference::test_support::prepare_reference_base(&fasta, &artifact).unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
-        let memory = MemoryBudget::new(1024 * 1024).unwrap();
+        let memory = Capacity::new(1024 * 1024).unwrap();
         let spill = SpillDiskTracker::new();
         let config = ExternalSortConfig {
             temp_root: dir.to_owned(),
@@ -630,7 +686,7 @@ mod tests {
         std::fs::write(&fasta, format!(">chr1\n{}\n", "CG".repeat(4000))).unwrap();
         crate::reference::test_support::prepare_reference_base(&fasta, &artifact).unwrap();
         let reference = CanonicalReference::open(&artifact).unwrap();
-        let memory = MemoryBudget::new(64 * 1024 * 1024).unwrap();
+        let memory = Capacity::new(64 * 1024 * 1024).unwrap();
         let spill = SpillDiskTracker::new();
         let config = ExternalSortConfig {
             temp_root: dir.to_owned(),
@@ -668,7 +724,7 @@ mod tests {
 
         assert_eq!(results[0].0, results[1].0);
         assert_eq!(results[0].1, results[1].1);
-        assert_eq!(memory.snapshot().current_bytes, 0);
+        assert_eq!(spill.live_bytes(), 0);
 
         // Locate a physical BGZF boundary, then compare a query spanning it and
         // a query with no starts to the actual rows from a sequential scan.
