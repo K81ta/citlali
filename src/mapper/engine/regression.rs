@@ -1095,3 +1095,40 @@ fn directional_and_pbat_decisions_are_invariant_to_conversion_through_a_junction
         }
     }
 }
+
+#[test]
+fn dna_verification_and_affine_profiles_agree_on_iupac_bases() {
+    use super::{banded_sw, pipeline::COSTS, verify::Prepared, Arm};
+    use crate::fragment_record::ChemistryComparison::Dna;
+
+    let alphabet = b"ACGTRYSWKMBDHVN";
+    let fixture = Fixture::new(alphabet);
+    let start = fixture.reference.contigs()[1].base_offset;
+    for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
+        let arm = Arm {
+            orientation,
+            chemistry: Dna,
+        };
+        for &q in alphabet {
+            let raw = match orientation {
+                GenomicOrientation::Forward => q,
+                GenomicOrientation::Reverse => {
+                    crate::output::complement_base(q).to_ascii_lowercase()
+                }
+            };
+            let query = Prepared::new(arm, &[raw], &[40], &COSTS);
+            let profile = banded_sw::Profile::new(&query);
+            for (i, &r) in alphabet.iter().enumerate() {
+                let matches = q == r && b"ACGT".contains(&q);
+                let evidence = query
+                    .verify(&fixture.reference, (start + i as u64) as i64)
+                    .unwrap();
+                assert_eq!(evidence.mismatches[0], u64::from(!matches), "{q} vs {r}");
+                assert_eq!(
+                    profile.bases()[0] & banded_sw::convert(r, Dna) != 0,
+                    matches
+                );
+            }
+        }
+    }
+}
