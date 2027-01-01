@@ -26,7 +26,7 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
                 .filter(|&end| r2.is_some() || end < lengths[role.index()])
                 .map(|end| end as u64)
         });
-        let mapping_mask = FragmentEndMask::new(
+        let mut mapping_mask = FragmentEndMask::new(
             lengths.map(|n| n as u64),
             ends,
             interpretation.primer_lengths.map(|n| n as u64),
@@ -35,6 +35,21 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
                 interpretation.end_3p,
             )],
         );
+        // Keep instrument no-calls outside the observed span. Every path
+        // must use the same cycles when charging a terminal clip.
+        for read in raw.reads() {
+            let (lo, hi) = &mut mapping_mask.0[read.role().index()];
+            let missing = |i: u64| {
+                read.sequence()[i as usize].eq_ignore_ascii_case(&b'N')
+                    && read.quality()[i as usize] == b'!'
+            };
+            while *lo < *hi && missing(*lo) {
+                *lo += 1;
+            }
+            while *lo < *hi && missing(*hi - 1) {
+                *hi -= 1;
+            }
+        }
         Self {
             raw,
             interpretation,

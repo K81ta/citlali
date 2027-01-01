@@ -381,24 +381,15 @@ impl<'a> Job<'a> {
             if range.is_empty() {
                 continue;
             }
-            // Trim uncalled terminal cycles before allocating the span.
-            // Complementation preserves N, and offsets remain raw cycles.
             let read = evidence.read(role).unwrap();
-            let bases = read.sequence();
-            let quality = read.quality();
-            let informative =
-                |&i: &usize| !bases[i].eq_ignore_ascii_case(&b'N') || quality[i] > b'!';
-            let mut offsets = range.start as usize..range.end as usize;
-            let Some(lo) = offsets.find(informative) else {
-                continue;
-            };
-            let hi = offsets.rfind(informative).unwrap_or(lo);
-            let mut part = Query::single(hi + 1 - lo);
-            for i in lo..=hi {
+            let lo = range.start as usize;
+            let hi = range.end as usize;
+            let mut part = Query::single(hi - lo);
+            for i in lo..hi {
                 let offset = if role == ReadRole::R1 {
                     i
                 } else {
-                    hi - (i - lo)
+                    hi - 1 - (i - lo)
                 };
                 let mut raw = [None; 2];
                 raw[role.index()] = Some(offset as u32);

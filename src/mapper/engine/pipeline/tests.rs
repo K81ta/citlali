@@ -6,8 +6,6 @@ use crate::search::{SearchIndex, SearchSpace};
 const MATCH: AlignedOp = AlignedOp::Match { certain: true };
 
 pub(super) fn pair(template: &[u8], length: usize, errors: &[usize]) -> crate::input::InputBatch {
-    let dir = tempfile::tempdir().unwrap();
-    let paths = ["r1", "r2"].map(|name| dir.path().join(name));
     let mut mate: Vec<_> = template
         .iter()
         .rev()
@@ -20,14 +18,17 @@ pub(super) fn pair(template: &[u8], length: usize, errors: &[usize]) -> crate::i
         mate[i] = crate::output::complement_base(mate[i]);
         quality[i] = b'!' + 18;
     }
-    for (i, (bases, q)) in [
-        (&template[..length], vec![b'I'; length]),
-        (&mate[..], quality),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        std::fs::write(&paths[i], [b"@x\n", bases, b"\n+\n", &q, b"\n"].concat()).unwrap();
+    input_pair([
+        (&template[..length], &vec![b'I'; length]),
+        (&mate, &quality),
+    ])
+}
+
+fn input_pair(reads: [(&[u8], &[u8]); 2]) -> crate::input::InputBatch {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = ["r1", "r2"].map(|name| dir.path().join(name));
+    for (i, (bases, q)) in reads.into_iter().enumerate() {
+        std::fs::write(&paths[i], [b"@x\n", bases, b"\n+\n", q, b"\n"].concat()).unwrap();
     }
     InputReader::new(vec![FastqInput::paired(&paths[0], &paths[1])], 4096)
         .unwrap()
@@ -77,15 +78,7 @@ fn masked_spans_follow_the_original_cycles_through_touching_and_separated_ends()
 
 #[test]
 fn only_terminal_zero_quality_unknowns_leave_the_open_spans() {
-    let dir = tempfile::tempdir().unwrap();
-    let paths = ["r1", "r2"].map(|name| dir.path().join(name));
-    std::fs::write(&paths[0], b"@x\nNNANCGNN\n+\n!!I!II!I\n").unwrap();
-    std::fs::write(&paths[1], b"@x\nNNNGNNNN\n+\n!!!I!!!!\n").unwrap();
-    let batch = InputReader::new(vec![FastqInput::paired(&paths[0], &paths[1])], 4096)
-        .unwrap()
-        .next_batch()
-        .unwrap()
-        .unwrap();
+    let batch = input_pair([(b"NNANCGNN", b"!!I!II!I"), (b"NNNGNNNN", b"!!!I!!!!")]);
     let raw = batch.fragment(0).unwrap();
     let job = Job::new(
         raw,
@@ -129,7 +122,7 @@ fn clipped_projections_across_a_contig_boundary_remain_distinct() {
     );
 }
 
-fn template_winner(genome: &[u8]) -> emit::Hypothesis {
+fn with_dna<T>(genome: &[u8], run: impl FnOnce(MapperRunContext<'_>) -> T) -> T {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("idx");
     let fasta = dir.path().join("ref.fa");
@@ -144,16 +137,76 @@ fn template_winner(genome: &[u8]) -> emit::Hypothesis {
         mode: AnalysisMode::Dna,
         interpreter,
     };
-    let batch = pair(TEMPLATE, 75, &[]);
-    let raw = batch.fragment(0).unwrap();
-    let mut job = Job::new(raw, interpreter.interpret(raw));
-    Pipeline::default()
-        .search(std::slice::from_mut(&mut job), ctx)
-        .unwrap();
-    let result = Pipeline::default()
-        .solve(&mut job, ctx, 50, &mut Events::default())
-        .unwrap();
-    result.hits.into_iter().next().unwrap()
+    run(ctx)
+}
+
+fn template_winner(genome: &[u8]) -> emit::Hypothesis {
+    with_dna(genome, |ctx| {
+        let batch = pair(TEMPLATE, 75, &[]);
+        let raw = batch.fragment(0).unwrap();
+        let mut job = Job::new(raw, ctx.interpreter.interpret(raw));
+        Pipeline::default()
+            .search(std::slice::from_mut(&mut job), ctx)
+            .unwrap();
+        let result = Pipeline::default()
+            .solve(&mut job, ctx, 50, &mut Events::default())
+            .unwrap();
+        result.hits.into_iter().next().unwrap()
+    })
+}
+
+#[test]
+fn a_terminal_no_call_cannot_break_a_tie_between_overlap_and_separation() {
+    let shared = &TEMPLATE[..132];
+    let right: Vec<_> = shared[62..]
+        .iter()
+        .rev()
+        .copied()
+        .map(crate::output::complement_base)
+        .collect();
+    let fasta = [
+        b">overlap\n".as_slice(),
+        shared,
+        b"\n>apart\n",
+        &shared[..70],
+        b"TGACGCAGATTA",
+        &shared[62..],
+        b"\n",
+    ]
+    .concat();
+    with_dna(&fasta, |ctx| {
+        for (first, quality, expected) in
+            [(shared[0], b'I', 280), (b'N', b'#', 278), (b'N', b'!', 278)]
+        {
+            let mut left = shared[..70].to_vec();
+            left[0] = first;
+            let mut q = [b'I'; 70];
+            q[0] = quality;
+            let batch = input_pair([(&left, &q), (&right, &[b'I'; 70])]);
+            let raw = batch.fragment(0).unwrap();
+            let mut jobs = [(); 2].map(|_| Job::new(raw, ctx.interpreter.interpret(raw)));
+            let mut pipeline = Pipeline::default();
+            pipeline.search(&mut jobs, ctx).unwrap();
+            let [mut scoring, capture] = jobs;
+            let choices = pipeline
+                .solve(&mut scoring, ctx, 50, &mut Events::default())
+                .unwrap();
+            for contig in [0, 1] {
+                let best = choices
+                    .hits
+                    .iter()
+                    .filter(|h| h.sources.len() == 1 && h.sources[0].contig_id == contig)
+                    .map(|h| h.score)
+                    .max();
+                assert_eq!(best, Some(expected));
+            }
+            let hit = pipeline
+                .finish(capture, ctx, 50, &mut Events::default())
+                .unwrap();
+            assert_eq!(hit.as_record().mapq, 0);
+            assert!(hit.as_record().sources.is_empty());
+        }
+    });
 }
 
 #[test]
