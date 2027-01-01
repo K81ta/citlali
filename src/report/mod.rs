@@ -335,6 +335,39 @@ mod tests {
         );
     }
 
+    fn assert_chart_data(html: &str, json: &serde_json::Value) {
+        let mut expected = json.clone();
+        expected.as_object_mut().unwrap().remove("mode");
+        for (section, plotted) in [
+            (
+                "mapping_summary",
+                &[
+                    "single_end",
+                    "mapped",
+                    "read_qc",
+                    "insert_sizes",
+                    "fragment_lengths",
+                    "fragment_mapq",
+                ][..],
+            ),
+            (
+                "execution_summary",
+                &[
+                    "molecule_summary",
+                    "methylation_settings",
+                    "methylation_details",
+                    "mbias",
+                ][..],
+            ),
+        ] {
+            expected[section]
+                .as_object_mut()
+                .unwrap()
+                .retain(|k, _| plotted.contains(&k.as_str()));
+        }
+        assert_eq!(web::check_document(html), expected);
+    }
+
     fn test_report() -> WorkflowSummary {
         WorkflowSummary {
             mode: "dna",
@@ -419,7 +452,7 @@ mod tests {
             serde_json::from_slice(&std::fs::read(output.path().join("citlali.json")).unwrap())
                 .unwrap();
         let html = std::fs::read_to_string(output.path().join("citlali.html")).unwrap();
-        assert_eq!(web::check_document(&html), json);
+        assert_chart_data(&html, &json);
         assert_eq!(serde_json::to_value(report.clone()).unwrap(), json);
         assert!(html.contains("500.5 bp"));
         let mapping = &json["mapping_summary"];
@@ -520,10 +553,7 @@ mod tests {
         assert!(html.contains("CpY, ≥70%, ≥5 retained"));
         assert!(html.contains(">Removed M<"));
         assert_eq!(html, html::render(&report));
-        assert_eq!(
-            web::check_document(&html),
-            serde_json::to_value(&report).unwrap()
-        );
+        assert_chart_data(&html, &serde_json::to_value(&report).unwrap());
     }
 
     #[test]
@@ -539,7 +569,7 @@ mod tests {
 
     #[test]
     fn html_renders_typed_values_and_escapes_untrusted_metadata() {
-        let report = test_report();
+        let mut report = test_report();
         let html = html::render(&report);
         assert!(html.contains("Input</dt><dd class=\"n\">4<"));
         assert!(html.contains("Mapped</dt><dd class=\"n\">75.0%<"));
@@ -551,11 +581,23 @@ mod tests {
         assert!(html.contains("&lt;script&gt;"));
         assert!(!html.contains("<script>alert"));
         assert_eq!(html, html::render(&report));
-        assert_eq!(
-            web::check_document(&html),
-            serde_json::to_value(&report).unwrap()
-        );
+        assert_chart_data(&html, &serde_json::to_value(&report).unwrap());
         assert!(html.contains("Trim 5′</th><td>0</td><td>0</td>"));
+        report
+            .execution_summary
+            .per_contig
+            .contigs
+            .push(ContigReport {
+                name: "unplotted-control".to_owned(),
+                mapped_fragments: 1,
+                context_calls: None,
+            });
+        assert_eq!(html::render(&report), html);
+        assert_eq!(
+            serde_json::to_value(&report).unwrap()["execution_summary"]["per_contig"]["contigs"][0]
+                ["name"],
+            "unplotted-control"
+        );
         let mut single = report;
         single.mapping_summary.single_end = true;
         let html = html::render(&single);

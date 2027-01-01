@@ -63,7 +63,53 @@ pub(super) fn write(
     } else {
         include_str!("web/report.js")
     };
-    web::write(out, title, Body(summary, title), summary, js)
+    // Stream the chart inputs without cloning histogram or cycle data.
+    // In particular, the full per-contig table belongs only in citlali.json.
+    let m = &summary.mapping_summary;
+    let e = &summary.execution_summary;
+    let charts = ChartData {
+        mapping_summary: MappingCharts {
+            single_end: m.single_end,
+            mapped: m.mapped,
+            read_qc: &m.read_qc,
+            insert_sizes: &m.insert_sizes,
+            fragment_lengths: &m.fragment_lengths,
+            fragment_mapq: &m.fragment_mapq,
+        },
+        execution_summary: ExecutionCharts {
+            molecule_summary: e.molecule_summary.as_ref(),
+            methylation_settings: e.methylation_settings.as_ref(),
+            methylation_details: e.methylation_details.as_ref(),
+            mbias: e.mbias.as_ref(),
+        },
+    };
+    web::write(out, title, Body(summary, title), &charts, js)
+}
+
+#[derive(serde::Serialize)]
+struct ChartData<'a> {
+    mapping_summary: MappingCharts<'a>,
+    execution_summary: ExecutionCharts<'a>,
+}
+
+#[derive(serde::Serialize)]
+struct MappingCharts<'a> {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    single_end: bool,
+    mapped: u64,
+    read_qc: &'a super::ReadQc,
+    insert_sizes: &'a super::Histogram,
+    fragment_lengths: &'a super::FragmentLengthReport,
+    fragment_mapq: &'a [u64],
+}
+
+#[derive(serde::Serialize)]
+struct ExecutionCharts<'a> {
+    molecule_summary: Option<&'a super::MoleculeSummary>,
+    methylation_settings: Option<&'a super::MethylationSettings>,
+    methylation_details: Option<&'a MethylationDetails>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mbias: Option<&'a super::MbiasData>,
 }
 
 struct Body<'a>(&'a WorkflowSummary, &'a str);
