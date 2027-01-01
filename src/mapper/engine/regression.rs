@@ -1102,6 +1102,9 @@ fn dna_verification_and_affine_profiles_agree_on_iupac_bases() {
     use crate::fragment_record::ChemistryComparison::Dna;
 
     let alphabet = b"ACGTRYSWKMBDHVN";
+    let supports = [
+        "A", "C", "G", "T", "AG", "CT", "CG", "AT", "GT", "AC", "CGT", "AGT", "ACT", "ACG", "",
+    ];
     let fixture = Fixture::new(alphabet);
     let start = fixture.reference.contigs()[1].base_offset;
     for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
@@ -1109,7 +1112,7 @@ fn dna_verification_and_affine_profiles_agree_on_iupac_bases() {
             orientation,
             chemistry: Dna,
         };
-        for &q in alphabet {
+        for (&q, subset) in alphabet.iter().zip(supports) {
             let raw = match orientation {
                 GenomicOrientation::Forward => q,
                 GenomicOrientation::Reverse => {
@@ -1119,7 +1122,7 @@ fn dna_verification_and_affine_profiles_agree_on_iupac_bases() {
             let query = Prepared::new(arm, &[raw], &[40], &COSTS);
             let profile = banded_sw::Profile::new(&query);
             for (i, &r) in alphabet.iter().enumerate() {
-                let matches = q == r && b"ACGT".contains(&q);
+                let matches = subset.as_bytes().contains(&r);
                 let evidence = query
                     .verify(&fixture.reference, (start + i as u64) as i64)
                     .unwrap();
@@ -1130,5 +1133,36 @@ fn dna_verification_and_affine_profiles_agree_on_iupac_bases() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn a_partial_dna_call_keeps_its_support_across_a_deletion() {
+    use super::{
+        banded_sw::{self, Band, Profile},
+        pipeline::COSTS,
+        verify::Prepared,
+        Arm,
+    };
+    use crate::fragment_record::ChemistryComparison::Dna;
+    let mut genome = random(300);
+    genome[90] = b'A';
+    let mut read = [&genome[50..143], &genome[146..153]].concat();
+    let reference: Vec<_> = genome[50..153]
+        .iter()
+        .map(|&b| banded_sw::convert(b, Dna))
+        .collect();
+    let arm = Arm {
+        orientation: GenomicOrientation::Forward,
+        chemistry: Dna,
+    };
+    for (base, score) in [(b'A', 188), (b'R', 188), (b'Y', 180)] {
+        read[40] = base;
+        let query = Prepared::new(arm, &read, &[40; 100], &COSTS);
+        let trace = Band::align(&Profile::new(&query), &reference, 0, 0, &mut Vec::new()).unwrap();
+        assert_eq!(
+            (trace.read, trace.reference, trace.score),
+            (0..100, 0..103, score)
+        );
     }
 }

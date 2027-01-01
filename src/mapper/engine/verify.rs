@@ -55,8 +55,10 @@ const ACCEPTED: [[u8; 256]; 3] = {
     let mut i = 0;
     while i < 256 {
         if let Some(code) = base_code(i as u8) {
-            if code.is_power_of_two() {
+            if i != b'N' as usize {
                 table[ChemistryComparison::Dna as usize][i] = code;
+            }
+            if code.is_power_of_two() {
                 table[ChemistryComparison::C2T as usize][i] =
                     if code & 10 != 0 { 10 } else { code };
                 table[ChemistryComparison::G2A as usize][i] = if code & 5 != 0 { 5 } else { code };

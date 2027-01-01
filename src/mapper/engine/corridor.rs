@@ -63,7 +63,9 @@ fn words<const K: usize, const RADIX: usize>(sequence: &[u8], mut visit: impl Fn
     let mut length = 0;
     for (i, &symbol) in sequence.iter().enumerate() {
         let digit = symbol.trailing_zeros() as usize;
-        if digit >= RADIX {
+        // A partial DNA call cannot supply an exact word. Converted
+        // reference masks still carry their primary symbol in bit zero.
+        if digit >= RADIX || (RADIX == 4 && !symbol.is_power_of_two()) {
             length = 0;
             key = 0;
             continue;
@@ -454,6 +456,16 @@ mod tests {
         dna: Vec<u8>,
         reference: CanonicalReference,
         index: SearchIndex,
+    }
+
+    #[test]
+    fn partial_dna_calls_interrupt_exact_words_without_choosing_one_allele() {
+        let mut keys = Vec::new();
+        words::<2, 4>(&[1, 2, 5, 4, 8], |i, k| keys.push((i, k)));
+        assert_eq!(keys, [(0, 1), (3, 11)]);
+        keys.clear();
+        words::<2, 3>(&[1, 5, 4], |i, k| keys.push((i, k)));
+        assert_eq!(keys, [(0, 0), (1, 2)]);
     }
 
     fn fixture() -> &'static Fixture {

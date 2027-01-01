@@ -28,8 +28,8 @@ pub(super) fn max_ops(n: usize) -> usize {
 const _: () = assert!(MAX_BASES * MATCH as usize <= i16::MAX as usize);
 
 /// A reference symbol can admit more than one query symbol at a CpG.
-/// Zero denotes padding. Ambiguous query and reference bases use disjoint
-/// bits so two unknowns are still a mismatch.
+/// Zero denotes padding. An ambiguous reference has no definite match.
+/// DNA queries can carry a subset of the four definite bases.
 #[inline]
 pub(super) const fn convert(b: u8, chemistry: ChemistryComparison) -> u8 {
     if matches!(chemistry, ChemistryComparison::Dna) {
@@ -66,8 +66,13 @@ impl Profile {
             len,
         };
         for (dest, &b) in result.q[W..].iter_mut().zip(query.bases()) {
-            let code = convert(b, query.arm.chemistry);
-            *dest = if code == 16 { 32 } else { code };
+            // A partial DNA call such as R supports A or G in either
+            // verifier. Unknown queries use a bit absent from the reference.
+            let code = match query.arm.chemistry {
+                ChemistryComparison::Dna => super::verify::accepted(b, ChemistryComparison::Dna),
+                chemistry => convert(b, chemistry),
+            };
+            *dest = if matches!(code, 0 | 16) { 32 } else { code };
         }
         result.costs[W..W + len].copy_from_slice(query.penalties());
         result
