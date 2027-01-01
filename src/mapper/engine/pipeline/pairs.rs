@@ -17,18 +17,26 @@ pub(super) struct Product {
 }
 impl Product {
     fn path(left: &Hypothesis, right: &Hypothesis, score: i32, same: bool) -> Hypothesis {
-        let mut sources = left.sources.clone();
-        let mut tail = right.sources.iter().cloned();
+        let mut sources =
+            Vec::with_capacity(left.sources.len() + right.sources.len() - usize::from(same));
         if same {
-            let last = sources.last_mut().unwrap();
-            let next = tail.next().unwrap();
-            if last.orientation == GenomicOrientation::Forward {
-                last.intervals.extend(next.intervals);
+            let (a, prefix) = left.sources.split_last().unwrap();
+            let (b, suffix) = right.sources.split_first().unwrap();
+            sources.extend_from_slice(prefix);
+            let (first, last) = if a.orientation == GenomicOrientation::Forward {
+                (a, b)
             } else {
-                last.intervals.splice(0..0, next.intervals);
-            }
+                (b, a)
+            };
+            let mut intervals = Vec::with_capacity(first.intervals.len() + last.intervals.len());
+            intervals.extend_from_slice(&first.intervals);
+            intervals.extend_from_slice(&last.intervals);
+            sources.push(emit::source(a.contig_id, source_arm(a), intervals));
+            sources.extend_from_slice(suffix);
+        } else {
+            sources.extend_from_slice(&left.sources);
+            sources.extend_from_slice(&right.sources);
         }
-        sources.extend(tail);
         Hypothesis::new(score, sources)
     }
     pub(super) fn rivals(&self) -> impl Iterator<Item = Hypothesis> + '_ {
@@ -36,6 +44,64 @@ impl Product {
             .iter()
             .map(|&(score, i, j, same)| Self::path(&self.left[i], &self.right[j], score, same))
     }
+}
+
+// A mask changes contributors only at the two boundaries of each raw
+// range. Emit the same maximal runs as a column walk, including guards
+// and gaps between retained runs. Their allocation also prices shared paths.
+fn mask_matches(s: &mut AlignedSource, mask: crate::fragment::FragmentEndMask) -> Option<bool> {
+    let mut kept: Vec<AlignedInterval> = Vec::new();
+    let mut shared = false;
+    for i in &s.intervals {
+        if !i.is_match() {
+            return None;
+        }
+        let [a, b] = ReadRole::ALL.map(|role| {
+            let reverse = s.orientation.reverses(role);
+            let Some(raw) = i.read_range(role, reverse) else {
+                return 0..0;
+            };
+            let allowed = mask.range(role);
+            let lo = allowed.start.clamp(raw.start, raw.end);
+            let hi = allowed.end.clamp(raw.start, raw.end);
+            if reverse {
+                (raw.end - hi) as u32..(raw.end - lo) as u32
+            } else {
+                (lo - raw.start) as u32..(hi - raw.start) as u32
+            }
+        });
+        let mut cuts = [a.start, a.end, b.start, b.end];
+        cuts.sort_unstable();
+        for pair in cuts.windows(2) {
+            let (k, end) = (pair[0], pair[1]);
+            if k == end || (!a.contains(&k) && !b.contains(&k)) {
+                continue;
+            }
+            let [x, y] = emit::raw_at(s, i, k);
+            let raw = [x.filter(|_| a.contains(&k)), y.filter(|_| b.contains(&k))];
+            shared |= raw.iter().all(Option::is_some);
+            let pos = i.reference_start + u64::from(k);
+            if let Some(prev) = kept.last_mut()
+                && prev.reference_end() == pos
+                && prev.op == i.op
+                && prev.read_start.map(|x| x.is_some()) == raw.map(|x| x.is_some())
+            {
+                prev.length += end - k;
+            } else {
+                kept.push(AlignedInterval {
+                    op: i.op,
+                    length: end - k,
+                    reference_start: pos,
+                    read_start: raw,
+                });
+            }
+        }
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    s.intervals = kept;
+    Some(shared)
 }
 
 impl Job<'_> {
@@ -75,8 +141,8 @@ impl Job<'_> {
             }
         }
         // Reference agreement can establish a fragment end that was
-        // unknown when the seeds were taken. Project each raw cycle
-        // through that mask before scoring *any* copy of this alignment.
+        // unknown when the seeds were taken. Apply that mask before
+        // scoring any copy of this alignment.
         if ReadRole::ALL.iter().any(|&role| {
             let allowed = mask.range(role);
             sources.iter().any(|s| {
@@ -84,48 +150,11 @@ impl Job<'_> {
                     .any(|(_, r)| r.start < allowed.start || r.end > allowed.end)
             })
         }) {
+            let mut shared = false;
             for s in &mut sources {
-                if !s.intervals.iter().all(AlignedInterval::is_match) {
-                    return None;
-                }
-                let mut kept: Vec<AlignedInterval> = Vec::new();
-                for i in &s.intervals {
-                    for k in 0..i.length {
-                        let mut raw = emit::raw_at(s, i, k);
-                        for role in ReadRole::ALL {
-                            raw[role.index()] =
-                                raw[role.index()].filter(|&x| mask.retains(role, u64::from(x)));
-                        }
-                        if raw == [None, None] {
-                            continue;
-                        }
-                        let pos = i.reference_start + u64::from(k);
-                        if let Some(prev) = kept.last_mut()
-                            && prev.reference_end() == pos
-                            && prev.op == i.op
-                            && prev.read_start.map(|x| x.is_some()) == raw.map(|x| x.is_some())
-                        {
-                            prev.length += 1;
-                        } else {
-                            kept.push(AlignedInterval {
-                                op: i.op,
-                                length: 1,
-                                reference_start: pos,
-                                read_start: raw,
-                            });
-                        }
-                    }
-                }
-                if kept.is_empty() {
-                    return None;
-                }
-                s.intervals = kept;
+                shared |= mask_matches(s, mask)?;
             }
-            if !sources
-                .iter()
-                .flat_map(|s| &s.intervals)
-                .any(|i| i.read_start.iter().all(Option::is_some))
-            {
+            if !shared {
                 return None;
             }
         }
@@ -143,13 +172,28 @@ impl Job<'_> {
             limited: self.limited || left.limited || right.limited,
             ..Choices::default()
         };
+        if left.hits.is_empty() || right.hits.is_empty() {
+            result.hits = if left.hits.is_empty() {
+                right.hits
+            } else {
+                left.hits
+            };
+            return result;
+        }
         let discordant = -residual::separated_cost(ctx.reference.base_count(), gap);
-        let empty = [None::<(usize, usize, usize)>; 2];
-        let mut rows = vec![empty; left.hits.len()];
-        let mut cols = vec![empty; right.hits.len()];
+        // complete ranks each span in descending score order. Within each
+        // agreement class the first eligible partner is the maximum, including
+        // the original first-on-ties rule. Emit the union in (i, j) order.
+        debug_assert!([&left, &right]
+            .iter()
+            .all(|s| s.hits.is_sorted_by_key(|h| Reverse(h.score))));
+        let mut cols = vec![[false; 2]; right.hits.len()];
+        let mut rows = Vec::new();
+        let limit = shared_limit();
         let mut attempts = 0;
         let mut bytes = super::capacity::shared_paths();
         for (i, l) in left.hits.iter().enumerate() {
+            let mut row = [false; 2];
             let a = l.sources.last().unwrap();
             for (j, r) in right.hits.iter().enumerate() {
                 let b = &r.sources[0];
@@ -161,7 +205,7 @@ impl Job<'_> {
                 let concordant = agreement(a, b, gap);
                 let mut merged = false;
                 if overlap::possible(l, r) {
-                    if attempts == shared_limit() || bytes == 0 {
+                    if attempts == limit || bytes == 0 {
                         result.limited = true;
                         // Do not fabricate a discordance for a shared
                         // path whose joint edit cost was never examined.
@@ -184,47 +228,22 @@ impl Job<'_> {
                     continue;
                 }
                 let k = usize::from(concordant);
-                // Keep both maximizing witnesses for each observed span.
-                // Any omitted sum is dominated by representatives retaining
-                // the exact raw tuples both on its left and on its right.
-                if rows[i][k].is_none_or(|(_, old, _)| r.score > right.hits[old].score) {
-                    rows[i][k] = Some((i, j, k));
-                }
-                if cols[j][k].is_none_or(|(old, _, _)| l.score > left.hits[old].score) {
-                    cols[j][k] = Some((i, j, k));
+                if !row[k] || !cols[j][k] {
+                    row[k] = true;
+                    cols[j][k] = true;
+                    rows.push((
+                        fragment::disjoint(l.score, r.score, concordant, discordant),
+                        i,
+                        j,
+                        concordant,
+                    ));
                 }
             }
         }
-        let mut pairs = rows
-            .into_iter()
-            .chain(cols)
-            .flatten()
-            .flatten()
-            .collect::<Vec<_>>();
-        pairs.sort_unstable();
-        pairs.dedup();
-        if !pairs.is_empty() {
-            let mut rows = pairs
-                .into_iter()
-                .map(|(i, j, k)| {
-                    let same = k == 1;
-                    (
-                        fragment::disjoint(
-                            left.hits[i].score,
-                            right.hits[j].score,
-                            same,
-                            discordant,
-                        ),
-                        i,
-                        j,
-                        same,
-                    )
-                })
-                .collect::<Vec<_>>();
+        if let Some(max) = rows.iter().map(|x| x.0).max() {
             // The leading sum must also compete with the independently
             // measured overlaps and orphans. Materialize ties for their
             // canonical order, keeping every other plan for emission.
-            let max = rows.iter().map(|x| x.0).max().unwrap();
             let (winner, path) = rows
                 .iter()
                 .enumerate()
@@ -269,6 +288,7 @@ impl Pipeline {
         // Both directions use the same initial evidence. No proposal
         // made inside a window can seed or suppress another window.
         let lengths = [left.hits.len(), right.hits.len()];
+        let mut searched = [false; 2];
         for first in [true, false] {
             let (own, mate) = if first {
                 (&mut *left, &*right)
@@ -276,17 +296,23 @@ impl Pipeline {
                 (&mut *right, &*left)
             };
             let q = &job.separated()[usize::from(!first)];
-            if q.raw.len() > MAX_BASES || mate.hits.is_empty() {
+            let initial = &mate.hits[..lengths[usize::from(first)]];
+            if q.raw.len() > MAX_BASES || initial.is_empty() {
                 continue;
             }
             let mut windows = Vec::new();
-            for h in &mate.hits[..lengths[usize::from(first)]] {
+            for h in initial {
                 let anchor = if first {
                     &h.sources[0]
                 } else {
                     h.sources.last().unwrap()
                 };
                 let arm = source_arm(anchor);
+                let (before, edge) = inward_edge(anchor, first);
+                let key = (anchor.contig_id, arm, edge);
+                if windows.contains(&key) {
+                    continue;
+                }
                 let fits = |s: &AlignedSource| {
                     if first {
                         agreement(s, anchor, gap)
@@ -310,16 +336,12 @@ impl Pipeline {
                 if connected {
                     continue;
                 }
-                let (before, edge) = inward_edge(anchor, first);
-                let key = (anchor.contig_id, arm, edge);
-                if windows.contains(&key) {
-                    continue;
-                }
                 if windows.len() == scaled(2, 4) {
                     own.limited = true;
                     break;
                 }
                 windows.push(key);
+                searched[usize::from(!first)] = true;
                 events.corridor |= self.local_split(
                     q,
                     own,
@@ -344,29 +366,117 @@ impl Pipeline {
                 );
                 for hit in hits {
                     let score = hit_score(query, hit);
+                    if score < MIN_PLACEMENT_SCORE || score <= own.floor {
+                        continue;
+                    }
                     let Some(s) = q.hit_source(ctx.reference, arm, hit) else {
                         continue;
                     };
                     if !fits(&s) {
                         continue;
                     }
-                    if score >= MIN_PLACEMENT_SCORE {
-                        let before = own.hits.len();
-                        own.offer(score, vec![s]);
-                        if own.hits.len() > before {
-                            events.corridor = true;
-                            #[cfg(feature = "diagnostics")]
-                            crate::diagnostics::rescued(
-                                &own.hits[before].sources[0],
-                                if first { ReadRole::R1 } else { ReadRole::R2 },
-                            );
-                        }
+                    let before = own.hits.len();
+                    own.offer(score, vec![s]);
+                    if own.hits.len() > before {
+                        events.corridor = true;
+                        #[cfg(feature = "diagnostics")]
+                        crate::diagnostics::rescued(
+                            &own.hits[before].sources[0],
+                            if first { ReadRole::R1 } else { ReadRole::R2 },
+                        );
                     }
                 }
                 own.limited |= self.corridor.limited;
             }
         }
-        left.rank(ctx.reference);
-        right.rank(ctx.reference);
+        // An existing path can gain score through absorb. Keep the original
+        // prefixes intact until both directions have finished.
+        for (span, changed) in found.iter_mut().zip(searched) {
+            if changed {
+                span.rank(ctx.reference);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fragment::FragmentEndMask;
+
+    #[test]
+    fn projected_mask_preserves_each_cycle_and_guard_in_both_directions() {
+        for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
+            let arm = Arm {
+                orientation,
+                chemistry: ChemistryComparison::Dna,
+            };
+            for shared_only in [true, false] {
+                let raw = |k| {
+                    let x = if orientation == GenomicOrientation::Forward {
+                        k
+                    } else {
+                        7 - k
+                    };
+                    [
+                        (shared_only || x < 6).then_some(x),
+                        (shared_only || x >= 2).then_some(7 - x),
+                    ]
+                };
+                let original = emit::source(
+                    0,
+                    arm,
+                    [0, 2, 4, 6]
+                        .map(|k| AlignedInterval {
+                            op: AlignedOp::Match { certain: k < 4 },
+                            length: 2,
+                            reference_start: 100 + u64::from(k),
+                            read_start: raw(k),
+                        })
+                        .to_vec(),
+                );
+                for a in 0..=8 {
+                    for b in 0..=8 {
+                        for end in 0..=8 {
+                            let mask = FragmentEndMask::new([end, 8], [None; 2], [a, b], &[]);
+                            let expected = (0..8)
+                                .filter_map(|k| {
+                                    let cycles = ReadRole::ALL.map(|role| {
+                                        raw(k)[role.index()]
+                                            .filter(|&x| mask.retains(role, u64::from(x)))
+                                    });
+                                    (cycles != [None, None]).then_some((
+                                        100 + u64::from(k),
+                                        k < 4,
+                                        cycles,
+                                    ))
+                                })
+                                .collect::<Vec<_>>();
+                            let mut source = original.clone();
+                            let shared = mask_matches(&mut source, mask);
+                            if expected.is_empty() {
+                                assert_eq!(shared, None);
+                                continue;
+                            }
+                            assert_eq!(
+                                shared,
+                                Some(expected.iter().any(|x| x.2.iter().all(Option::is_some)))
+                            );
+                            let mut actual = Vec::new();
+                            for run in &source.intervals {
+                                for k in 0..run.length {
+                                    actual.push((
+                                        run.reference_start + u64::from(k),
+                                        run.is_certain(),
+                                        emit::raw_at(&source, run, k),
+                                    ));
+                                }
+                            }
+                            assert_eq!(actual, expected);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -1,8 +1,6 @@
-use super::keys::Keys;
 use super::verify::{Evidence, Prepared};
 use super::*;
 use crate::reference::CanonicalReference;
-use crate::search::meth::{for_each_syncmer_key, huff_sym_from_ascii};
 use crate::search::SearchIndex;
 
 const ARM: Arm = Arm {
@@ -15,7 +13,7 @@ fn random(state: &mut u64) -> usize {
     (*state >> 32) as usize
 }
 
-fn dna(n: usize) -> Vec<u8> {
+pub(super) fn dna(n: usize) -> Vec<u8> {
     let mut seed = 541;
     (0..n).map(|_| b"ACGT"[random(&mut seed) % 4]).collect()
 }
@@ -50,40 +48,6 @@ fn fixture(sequence: &[u8], boundary: usize, arm: Arm) -> (CanonicalReference, S
         .into_memory_meth();
     // Only immutable mappings survive the temporary fixture.
     (reference, search)
-}
-
-#[test]
-fn keys_preserve_offsets_and_quality_across_all_read_lengths() {
-    let seq = dna(MAX_BASES);
-    let mut keys = Keys::default();
-    for n in [MAX_BASES, 300, 256, 100, 70] {
-        let raw = &seq[..n];
-        let mut quality = vec![40; n];
-        let symbols: Vec<_> = raw
-            .iter()
-            .map(|&b| huff_sym_from_ascii(ARM.space(), b))
-            .collect();
-        let mut expected = vec![];
-        for_each_syncmer_key(&symbols, n, |k| expected.push(k));
-        if n == 256 {
-            assert!(expected.len() > 32);
-        }
-        if n == MAX_BASES {
-            assert!(expected.last().unwrap().start > 255);
-        }
-        keys.prepare(ARM, raw, &quality);
-        assert_eq!(keys.items().len(), expected.len());
-        for (&actual, key) in keys.items().iter().zip(&expected) {
-            assert_eq!(
-                (actual.start, actual.permuted, actual.end),
-                (key.start, key.permuted, key.dependency_end())
-            );
-        }
-        let last = expected.last().unwrap();
-        quality[last.dependency_end() - 1] = 0;
-        keys.prepare(ARM, raw, &quality);
-        assert_eq!(keys.items().last().unwrap().quality, 0);
-    }
 }
 
 fn oracle(

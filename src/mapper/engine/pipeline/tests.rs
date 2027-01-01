@@ -39,6 +39,69 @@ pub(super) fn pair(template: &[u8], length: usize, errors: &[usize]) -> crate::i
 pub(super) const TEMPLATE: &[u8] = b"CGTTGAGCGACCATAAGATCCCACGAGTTAAAGTAATCGTCGGACTTTCGTGTGTGTCTACCTTGTACAGAAACTAAAGGCCAGGTATAGTTCAGCTAGGTAAGGGCTTAGCGATTCGCGGCTACATGTAGAAGTCACTACCGATCATATAGTTTGCAGA";
 
 #[test]
+fn masked_spans_follow_the_original_cycles_through_touching_and_separated_ends() {
+    use crate::fragment::End3p;
+    let batch = pair(TEMPLATE, 70, &[]);
+    let raw = batch.fragment(0).unwrap();
+    for primers in [[0, 0], [3, 7], [70, 0], [0, 70], [70, 70]] {
+        let interpreter = FragmentInterpreter::new([MateAdapter::None; 2])
+            .with_primer_lengths(primers)
+            .with_trim_lengths_3p([4, 6], End3p::Read);
+        for length in [85, 129, 130, 131, 160] {
+            let mut interpretation = interpreter.interpret(raw);
+            interpretation.take_provisional_dna();
+            let interpretation = interpretation.with_reference_length(length);
+            let evidence = FragmentEvidenceView::new(raw, &interpretation);
+            let mask = evidence.mapping_mask();
+            let expected: Vec<_> = evidence
+                .observations_at(length)
+                .filter_map(|(pos, offsets)| {
+                    let raw = ReadRole::ALL.map(|role| {
+                        offsets[role.index()]
+                            .filter(|&x| mask.retains(role, x as u64))
+                            .map(|x| x as u32)
+                    });
+                    (raw != [None, None]).then_some((pos, raw))
+                })
+                .collect();
+            let job = Job::new(raw, interpretation);
+            let runs: Vec<_> = expected.chunk_by(|a, b| a.0 + 1 == b.0).collect();
+            assert_eq!(job.parts.len(), runs.len());
+            for (part, run) in job.parts.iter().zip(&runs) {
+                assert_eq!(part.joint.is_some(), runs.len() == 1);
+                assert!(part.raw.iter().copied().eq(run.iter().map(|x| x.1)));
+            }
+        }
+    }
+}
+
+#[test]
+fn only_terminal_zero_quality_unknowns_leave_the_open_spans() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = ["r1", "r2"].map(|name| dir.path().join(name));
+    std::fs::write(&paths[0], b"@x\nNNANCGNN\n+\n!!I!II!I\n").unwrap();
+    std::fs::write(&paths[1], b"@x\nNNNGNNNN\n+\n!!!I!!!!\n").unwrap();
+    let batch = InputReader::new(vec![FastqInput::paired(&paths[0], &paths[1])], 4096)
+        .unwrap()
+        .next_batch()
+        .unwrap()
+        .unwrap();
+    let raw = batch.fragment(0).unwrap();
+    let job = Job::new(
+        raw,
+        FragmentInterpreter::new([MateAdapter::None; 2]).interpret(raw),
+    );
+    let [a, b] = job.parts.as_slice() else {
+        panic!()
+    };
+    assert_eq!(a.bases, b"ANCGNN");
+    assert_eq!(a.phred, [40, 0, 40, 40, 0, 40]);
+    assert!(a.raw.iter().copied().eq((2..8).map(|i| [Some(i), None])));
+    assert_eq!(b.bases, b"C");
+    assert_eq!(b.raw, [[None, Some(3)]]);
+}
+
+#[test]
 fn clipped_projections_across_a_contig_boundary_remain_distinct() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("idx");
@@ -58,7 +121,7 @@ fn clipped_projections_across_a_contig_boundary_remain_distinct() {
         },
         support: 1,
         #[cfg(feature = "diagnostics")]
-        seed: None,
+        seed: trace::Support::Primary([0, 1]),
     };
     assert_ne!(
         anchor(0).location(&reference),
@@ -1007,17 +1070,19 @@ fn ungapped_runs_match_an_explicit_walk_over_every_column() {
     let reference = CanonicalReference::open(&root).unwrap();
     // R1, both mates and R2 contribute in turn to the joint span.
     let raw = |i: u32| [(i < 8).then_some(i), (i >= 3).then(|| 10 - i)];
-    let mut joint = Query::joint(11);
+    let mut joint = Query::single(11);
+    let mut observations = fragment::Joint::new();
     let mut single = Query::single(11);
     for i in 0..11 {
         joint.raw.push(raw(i));
         single.raw.push([Some(i), None]);
-        joint.joint.as_mut().unwrap().push(
+        observations.push(
             raw(i),
             (b'A', 30),
             (3..8).contains(&i).then_some((b'A', 30)),
         );
     }
+    joint.joint = Some(observations);
     for q in [&joint, &single] {
         for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
             let arm = Arm {
@@ -1692,7 +1757,7 @@ fn an_overlapping_decoy_cannot_screen_out_a_shared_deletion() {
             chemistry: ChemistryComparison::C2T,
         },
         #[cfg(feature = "diagnostics")]
-        seed: None,
+        seed: trace::Support::Primary([0, 1]),
     };
     let anchors = [anchor(0, 0), anchor(1, 0), anchor(0, 1), anchor(1, 1)];
     let (found, _) = pipeline.assemble(&job, &anchors, ctx, 500, &mut Events::default());

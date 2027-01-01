@@ -1,7 +1,7 @@
 //! Rescue an arm near a known mate. Each worker owns its scratch buffers.
 //! Short words rank diagonals, never certify a placement or absence.
 use super::banded_sw::{convert, Band, Profile, Trace, W};
-use super::{keys::Keys, verify::Prepared, ChemistryComparison, MAX_BASES};
+use super::{verify::Prepared, ChemistryComparison, MAX_BASES};
 use crate::fragment_record::AlignedOp;
 use crate::mapper::policy::scaled;
 use crate::reference::CanonicalReference;
@@ -221,18 +221,15 @@ impl Corridor {
         ) {
             return None;
         }
-        let band = Band::new(
+        self.dp_calls += 1;
+        Band::align(
             profile,
             &self.converted,
             (projected_start - origin as i64) as isize,
-        );
-        self.dp_calls += 1;
-        let score = band.score();
-        if score <= minimum.max(0) {
-            return None;
-        }
-        band.finish(score, &mut self.scratch)
-            .map(|t| Hit::new(t, origin))
+            minimum,
+            &mut self.scratch,
+        )
+        .map(|t| Hit::new(t, origin))
     }
 
     // Direct-address local words, with linked lists of all occurrences
@@ -291,15 +288,13 @@ impl Corridor {
             return;
         }
 
-        let mut keys = Keys::default();
-        keys.prepare(query.arm, query.bases(), query.penalties());
-        self.postings
-            .reserve_exact(keys.items().len() * POSTINGS_PER_KEY);
-        for key in keys.items() {
+        // Only offsets and tags matter here. Stream them without building
+        // a second list of quality-ranked seeds.
+        let mut budget = 0;
+        query.visit_keys(|key| {
             let bits = key.permuted;
             let run = index.isolate_tag_range(index.bucket_range(bits), index.tag(bits));
-            let lower = |position: u64| {
-                let mut range = run.clone();
+            let lower = |mut range: Range<usize>, position: u64| {
                 while !range.is_empty() {
                     let mid = range.start + range.len() / 2;
                     if index.coord_at(mid) < position {
@@ -311,15 +306,23 @@ impl Corridor {
                 range.start
             };
             let offset = key.start as u64;
-            let lo = lower(starts.start + offset);
-            let hi = lower(starts.end + offset);
+            let lo = lower(run.clone(), starts.start + offset);
+            let hi = lower(lo..run.end, starts.end + offset);
             self.limited |= hi - lo > POSTINGS_PER_KEY;
+            // Grow only for actual hits. Even geometric growth must fit
+            // the previous reservation of POSTINGS_PER_KEY per key.
+            budget += POSTINGS_PER_KEY;
+            let needed = self.postings.len() + (hi - lo).min(POSTINGS_PER_KEY);
+            if needed > self.postings.capacity() {
+                self.postings
+                    .reserve_exact((2 * needed).min(budget) - self.postings.len());
+            }
             self.postings.extend(
                 index
                     .iter_coords(lo..hi.min(lo + POSTINGS_PER_KEY))
                     .filter_map(|p| p.checked_sub(offset)),
             );
-        }
+        });
         self.postings.sort_unstable();
         self.peaks.reserve_exact(self.postings.len());
         for run in self.postings.chunk_by(|a, b| a == b) {
@@ -402,17 +405,11 @@ impl Corridor {
                 continue;
             };
             let d = (start - offset) as usize;
-            let band = Band::new(&profile, &self.converted, d as isize);
-            let score = band.score();
             self.dp_calls += 1;
-            if score == 0 {
-                continue;
-            }
-            let trace = band
-                .finish(score, &mut self.scratch)
-                .map(|t| Hit::new(t, offset));
-            if let Some(hit) = trace {
-                debug_assert_eq!(score, hit.score);
+            if let Some(trace) =
+                Band::align(&profile, &self.converted, d as isize, 0, &mut self.scratch)
+            {
+                let hit = Hit::new(trace, offset);
                 if !self.hits.contains(&hit) {
                     self.hits.push(hit);
                 }

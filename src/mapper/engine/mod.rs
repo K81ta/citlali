@@ -6,7 +6,6 @@ pub(crate) mod banded_sw;
 pub(crate) mod corridor;
 pub(crate) mod emit;
 mod fragment;
-pub(crate) mod keys;
 mod overlap;
 pub(crate) mod residual;
 pub(crate) mod verify;

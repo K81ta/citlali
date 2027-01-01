@@ -88,6 +88,7 @@ impl<'a, 'i> FragmentEvidenceView<'a, 'i> {
 
     /// R1 cycle x corresponds to R2 cycle spacing - 1 - x. The coordinate
     /// is signed, but both raw offsets always index the original reads.
+    #[cfg(test)]
     pub(crate) fn observations_at(
         self,
         spacing: usize,

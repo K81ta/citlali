@@ -13,7 +13,7 @@ pub(super) struct Trial {
     anchor: usize,
     read: usize,
     score: i32,
-    flank: [u32; 2],
+    flank: [i32; 2],
     potential: i32,
 }
 
@@ -54,38 +54,6 @@ impl Query {
             .map_or(0, |j| j.perfect() - self.perfect())
     }
 
-    fn project(
-        &self,
-        ctx: MapperRunContext<'_>,
-        evidence: Option<FragmentEvidenceView<'_, '_>>,
-        arm: Arm,
-        start: i64,
-        score: i32,
-        found: &mut Choices,
-    ) {
-        if score < MIN_PLACEMENT_SCORE {
-            return;
-        }
-        let all = 0..self.raw.len();
-        if let Some(source) = self.ungapped(ctx.reference, arm, start as u64, all.clone(), all) {
-            let physical = if let (Some(joint), Some(e)) = (&self.joint, evidence) {
-                if joint.canonical() && joint.clip_fee(e.mapping_mask()) == 0 {
-                    joint.perfect()
-                        - joint
-                            .projection_loss(ctx, arm, start as u64, [self.perfect() - score, 0])
-                            .into_iter()
-                            .sum::<i32>()
-                } else {
-                    fragment::score(ctx, e, std::slice::from_ref(&source))
-                }
-            } else {
-                score
-            };
-            // Nomination merged equal starts, and projections come first.
-            found.add(physical, vec![source]);
-        }
-    }
-
     fn measure_long(&self, ctx: MapperRunContext<'_>, arm: Arm, start: i64) -> Option<i32> {
         let mut total = 0;
         for (offset, tile) in self.tiles(arm) {
@@ -102,13 +70,6 @@ impl Query {
 }
 
 impl Job<'_> {
-    fn evidence(&self, m: usize) -> Option<FragmentEvidenceView<'_, '_>> {
-        self.parts[m]
-            .joint
-            .as_ref()
-            .map(|_| FragmentEvidenceView::new(self.raw, &self.interpretation))
-    }
-
     /// The cheap projection used to rank a dense posting set and the
     /// measured diagonals used for affine scheduling share the same
     /// comparison, physical rewards and half-read scores.
@@ -129,14 +90,22 @@ impl Job<'_> {
                         anchor: id,
                         read: 0,
                         score,
-                        flank: [u32::MAX; 2],
+                        flank: [i32::MAX; 2],
                         potential: score.max(0),
                     });
                 }
                 continue;
             }
             for (idx, read) in q.arms.iter().enumerate() {
-                let mut profile = std::cell::OnceCell::new();
+                let mut matching = anchors
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, a)| a.part == m && a.arm == read.arm)
+                    .peekable();
+                if matching.peek().is_none() {
+                    continue;
+                }
+                let mut profile = neutral.then(|| NeutralProfile::new(read, ctx.reference));
                 let flank = FlankProfile::new(read);
                 let arm = read.arm;
                 let reverse = arm.orientation == GenomicOrientation::Reverse;
@@ -149,11 +118,7 @@ impl Job<'_> {
                         }
                     }
                 }
-                for (id, a) in anchors
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, a)| a.part == m && a.arm == arm)
-                {
+                for (id, a) in matching {
                     // Overlap the two ends of a future reference window
                     // with scoring this one. An out-of-bounds hint is a no-op.
                     if let Some(next) = anchors.get(id + 8)
@@ -164,11 +129,9 @@ impl Job<'_> {
                         ctx.reference.prefetch(x + n as u64 - 1);
                     }
                     let start = a.start;
-                    let ranked = if neutral {
-                        profile.get_or_init(|| NeutralProfile::new(read, ctx.reference));
-                        profile.get_mut().unwrap().rank(start).or_else(|| {
-                            let ev = read.verify(ctx.reference, start)?;
-                            let mut ev = ev;
+                    let ranked = if let Some(profile) = &mut profile {
+                        profile.rank(start).or_else(|| {
+                            let mut ev = read.verify(ctx.reference, start)?;
                             residual::neutralize(read, start, &mut ev, ctx.reference);
                             let left = ev.prefix_cost(read, n / 2);
                             Some((q.perfect() - ev.cost as i32, [left, ev.cost - left]))
@@ -207,7 +170,7 @@ impl Job<'_> {
                         anchor: id,
                         read: idx,
                         score,
-                        flank: costs.map(|v| v.max(0) as u32),
+                        flank: costs,
                         potential,
                     });
                 }
@@ -222,23 +185,6 @@ impl Job<'_> {
             a.support = score;
         }
     }
-    fn diagonals(
-        &self,
-        anchors: &[seeds::Anchor],
-        ctx: MapperRunContext<'_>,
-        found: &mut [Choices; 3],
-    ) -> Vec<Trial> {
-        let mut trials = Vec::with_capacity(anchors.len());
-        self.scan(ctx, anchors, |t| {
-            let a = anchors[t.anchor];
-            let q = &self.parts[a.part];
-            let evidence = self.evidence(a.part);
-            q.project(ctx, evidence, a.arm, a.start, t.score, &mut found[a.part]);
-            trials.push(t);
-        });
-        trials
-    }
-
     fn schedule(
         &self,
         ctx: MapperRunContext<'_>,
@@ -246,16 +192,11 @@ impl Job<'_> {
         trials: &[Trial],
         gap: u64,
         found: &mut [Choices; 3],
+        mut top: i32,
     ) -> Vec<usize> {
         // Re-evaluate the partner after measuring every candidate
         // diagonal. Seed support alone need not predict its best partner.
         let mut partners = vec![seeds::Partner::default(); trials.len()];
-        let mut top = found
-            .iter()
-            .flat_map(|c| &c.hits)
-            .map(|h| h.score)
-            .max()
-            .unwrap_or(0);
         let potential = |i: usize| trials[i].potential;
         let spans = self.separated();
         if spans.len() == 2 {
@@ -330,18 +271,29 @@ impl Job<'_> {
         let split = residual::global_split(ctx.mode, ctx.reference.base_count());
         let profiles = [const { std::cell::OnceCell::new() }; 12];
         let mut work = Vec::with_capacity(trials.len());
+        let tolerance = if directional(ctx.mode) {
+            banded_sw::GAP_OPEN
+        } else {
+            0
+        };
         for (i, t) in trials.iter().enumerate() {
             let a = anchors[t.anchor];
             let q = &self.parts[a.part];
-            // Don't reserve a band for a projection that we keep as is.
-            // In directional libraries we accept up to one gap opening
-            // of loss. This can miss a competing clip at the very end.
-            let tolerance = if directional(ctx.mode) {
-                banded_sw::GAP_OPEN
-            } else {
-                0
-            };
-            if q.raw.len() > MAX_BASES || t.score >= q.perfect() - tolerance {
+            if q.raw.len() > MAX_BASES {
+                continue;
+            }
+            // Complete short spans have passed the verifier's contig check.
+            // Allocate their intervals only after both ends set the floor.
+            let choices = &mut found[a.part];
+            if q.joint.is_none() && t.score >= MIN_PLACEMENT_SCORE && t.score > choices.floor {
+                let c = &ctx.reference.contigs()[a.contig];
+                let all = 0..q.raw.len();
+                let source =
+                    q.ungapped_at(c, a.arm, a.start as u64 - c.base_offset, all.clone(), all);
+                choices.add(t.score, vec![source]);
+            }
+            // Directional libraries tolerate one gap opening on a projection.
+            if t.score >= q.perfect() - tolerance {
                 continue;
             }
             let score = potential(i) + partners[i].value as i32;
@@ -350,7 +302,7 @@ impl Job<'_> {
             if directional(ctx.mode)
                 && t.score != i32::MIN
                 && score < top - margin
-                && t.flank[0].min(t.flank[1]) > margin as u32
+                && t.flank[0].min(t.flank[1]) > margin
             {
                 continue;
             }
@@ -381,59 +333,68 @@ impl Job<'_> {
                 .cmp(&quality(y))
                 .then_with(|| location(x.0).cmp(&location(y.0)))
         });
-        if work.len() <= bands() {
+        let budget = bands();
+        if work.len() <= budget {
             return work.into_iter().map(|w| w.0).collect();
         }
         found[0].limited = true;
         // Blend whole-fragment and directional flank nominations within
         // one budget. A long clean wing can nominate a real split even
         // when its complete diagonal is implausible.
-        let mut selected = Vec::with_capacity(bands());
-        let mut eligible = vec![false; trials.len()];
+        let mut selected = Vec::with_capacity(budget);
+        let mut available = vec![false; trials.len()];
         for w in &work {
-            eligible[w.0] = true;
+            available[w.0] = true;
         }
-        let admit = |selected: &mut Vec<usize>, i: usize, limit: usize| {
-            if selected.contains(&i) {
+        let admit = |selected: &mut Vec<usize>, available: &mut [bool], i: usize, limit: usize| {
+            if !available[i] {
                 return;
             }
-            let partner = partners[i]
-                .index
-                .filter(|&j| eligible[j] && !selected.contains(&j));
+            let partner = partners[i].index.filter(|&j| available[j]);
             if selected.len() + 1 + usize::from(partner.is_some()) <= limit {
                 selected.push(i);
-                selected.extend(partner);
+                available[i] = false;
+                if let Some(j) = partner {
+                    selected.push(j);
+                    available[j] = false;
+                }
             }
         };
         for w in &work {
-            admit(&mut selected, w.0, bands() / 2);
+            if selected.len() == budget / 2 {
+                break;
+            }
+            admit(&mut selected, &mut available, w.0, budget / 2);
         }
         // The index in work already expresses the complete tie-break.
         // Rank the flanks without rebuilding the genomic order on each pass.
-        let mut order: Vec<_> = work
-            .iter()
-            .enumerate()
-            .map(|(rank, &(i, _, _))| {
+        let mut order = Vec::with_capacity(work.len() - selected.len());
+        for (rank, &(i, _, _)) in work.iter().enumerate() {
+            if available[i] {
                 let t = trials[i];
                 let d = t.diagonal(self, ctx, anchors[t.anchor]);
-                (rank, residual::flank_scores(&d, ctx.mode, ctx.reference))
-            })
-            .collect();
+                order.push((rank, residual::flank_scores(&d, ctx.mode, ctx.reference)));
+            }
+        }
         for side in [0, 1] {
             order.sort_unstable_by_key(|&(rank, scores)| {
                 (
                     Reverse(scores[side]),
-                    trials[work[rank].0].flank[side],
+                    trials[work[rank].0].flank[side].max(0),
                     rank,
                 )
             });
+            let limit = budget * (3 + side) / 4;
             for &(rank, _) in &order {
-                admit(&mut selected, work[rank].0, bands() * (3 + side) / 4);
+                if selected.len() == limit {
+                    break;
+                }
+                admit(&mut selected, &mut available, work[rank].0, limit);
             }
         }
-        for w in work {
-            admit(&mut selected, w.0, bands());
-        }
+        // The last flank visited every eligible index at full budget.
+        // Any rejected pair needed two slots with only one remaining.
+        // Admitting another index would have filled that final slot.
         selected
     }
 }
@@ -448,9 +409,57 @@ impl Pipeline {
         events: &mut Events,
     ) -> [Choices; 3] {
         self.corridor.neutral = ctx.mode == AnalysisMode::Meth;
-        let mut found = Default::default();
-        let trials = job.diagonals(anchors, ctx, &mut found);
-        let selected = job.schedule(ctx, anchors, &trials, gap, &mut found);
+        let mut found: [Choices; 3] = Default::default();
+        if anchors.is_empty() {
+            return found;
+        }
+        let joint = job.parts.first().and_then(|q| q.joint.as_ref());
+        let evidence = joint.map(|_| FragmentEvidenceView::new(job.raw, &job.interpretation));
+        let observation = |m: usize| evidence.filter(|_| job.parts[m].joint.is_some());
+        let exact = joint
+            .zip(evidence)
+            .filter(|(j, e)| j.canonical() && j.clip_fee(e.mapping_mask()) == 0);
+        let mut top = 0;
+        let mut trials = Vec::with_capacity(anchors.len());
+        job.scan(ctx, anchors, |t| {
+            trials.push(t);
+            if t.score < MIN_PLACEMENT_SCORE {
+                return;
+            }
+            let a = anchors[t.anchor];
+            let q = &job.parts[a.part];
+            let short = q.raw.len() <= MAX_BASES;
+            if short && q.joint.is_none() {
+                top = top.max(t.score);
+                return;
+            }
+            // A tiled verification can straddle contigs. Check the entire
+            // path before it contributes to the scheduling threshold.
+            let all = 0..q.raw.len();
+            let Some(source) = q.ungapped(ctx.reference, a.arm, a.start as u64, all.clone(), all)
+            else {
+                return;
+            };
+            let score = if let Some((j, _)) = exact.filter(|_| q.joint.is_some()) {
+                // Short scans already corrected both flanks. A tiled span
+                // has only its representative score at this point.
+                let loss: i32 = if short {
+                    t.flank.into_iter().sum()
+                } else {
+                    j.projection_loss(ctx, a.arm, a.start as u64, [q.perfect() - t.score, 0])
+                        .into_iter()
+                        .sum()
+                };
+                j.perfect() - loss
+            } else {
+                observation(a.part).map_or(t.score, |e| {
+                    fragment::score(ctx, e, std::slice::from_ref(&source))
+                })
+            };
+            top = top.max(score);
+            found[a.part].add(score, vec![source]);
+        });
+        let selected = job.schedule(ctx, anchors, &trials, gap, &mut found, top);
         let mut finalists: [Vec<Diagonal<'_>>; 3] = Default::default();
         let profiles = [const { std::cell::OnceCell::new() }; 12];
         for i in selected {
@@ -486,15 +495,22 @@ impl Pipeline {
                 );
                 for hit in std::iter::once(hit).chain(other.as_ref()) {
                     let score = hit_score(query, hit);
+                    if score < MIN_PLACEMENT_SCORE || (q.joint.is_none() && score <= found[m].floor)
+                    {
+                        continue;
+                    }
                     let Some(source) = q.hit_source(ctx.reference, a.arm, hit) else {
                         continue;
                     };
-                    found[m].offer_path(ctx, job.evidence(m), score, vec![source]);
+                    let score = observation(m).map_or(score, |e| {
+                        fragment::score(ctx, e, std::slice::from_ref(&source))
+                    });
+                    found[m].offer(score, vec![source]);
                 }
             }
         }
         for (m, q) in job.parts.iter().enumerate() {
-            Self::resolve_into(q, ctx, job.evidence(m), &finalists[m], &mut found[m]);
+            Self::resolve_into(q, ctx, observation(m), &finalists[m], &mut found[m]);
             found[m].rank(ctx.reference);
         }
         if job.separated().len() == 2 {

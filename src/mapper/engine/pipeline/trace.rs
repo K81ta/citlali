@@ -3,11 +3,17 @@ use super::*;
 use crate::diagnostics::{
     self as diag, AnchorOrigin, AnchorTrace, PlacementTrace, SpanTrace, WitnessTrace,
 };
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Support {
+    Primary([usize; 2]),
+    Injected([usize; 2]),
+}
+
 pub(super) struct TruthAnchor {
     pub(super) arm: Arm,
     pub(super) start: i64,
     pub(super) contig: u64,
-    query: Range<usize>,
+    pub(super) query: [usize; 2],
 }
 
 impl Query {
@@ -83,7 +89,7 @@ impl Query {
                         arm,
                         start,
                         contig: id,
-                        query: i - 7..i + 1,
+                        query: [i - 7, i + 1],
                     });
                 }
             }
@@ -98,16 +104,11 @@ pub(super) fn anchors(job: &Job<'_>, reference: &CanonicalReference) {
     let mut anchors = Vec::with_capacity(job.anchors.len());
     for a in &job.anchors {
         let part = &job.parts[a.part];
-        let (origin, query) = if let Some([start, end]) = a.seed {
-            (AnchorOrigin::Primary, start..end)
-        } else {
-            let injected = part
-                .injected
-                .iter()
-                .find(|i| i.start == a.start && i.arm == a.arm && i.contig == a.contig as u64)
-                .expect("an injected projection has a supporting truth interval");
-            (AnchorOrigin::Injected, injected.query.clone())
+        let (origin, [lo, hi]) = match a.seed {
+            Support::Primary(range) => (AnchorOrigin::Primary, range),
+            Support::Injected(range) => (AnchorOrigin::Injected, range),
         };
+        let query = lo..hi;
         let c = &reference.contigs()[a.contig];
         let start = (a.start + query.start as i64) as u64 - c.base_offset;
         let end = start + query.len() as u64;

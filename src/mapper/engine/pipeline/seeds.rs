@@ -2,7 +2,6 @@
 //! or alignment budget. R2 is already in fragment order, so the two spans
 //! must agree on both comparison and orientation.
 use super::*;
-use crate::mapper::engine::keys::Keys;
 use crate::search::meth::TagRun;
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
@@ -118,6 +117,33 @@ impl SpanFilter {
 }
 
 impl Seed {
+    fn visit(
+        read: &Prepared,
+        part: usize,
+        offset: usize,
+        alternate: bool,
+        mut visit: impl FnMut(Self),
+    ) {
+        read.visit_keys(|k| {
+            // Include a split terminal symbol in the dependency.
+            let end = k.dependency_end();
+            let quality = read.penalties()[k.start..end].iter().min().unwrap();
+            visit(Self {
+                part,
+                arm: read.arm,
+                key: k.permuted,
+                weight: u32::from(*quality),
+                run: TagRun {
+                    read_offset: offset + k.start,
+                    range: 0..0,
+                },
+                loaded: false,
+                views: [!alternate, alternate],
+                end: offset + end,
+            });
+        });
+    }
+
     fn half(&self, len: usize) -> usize {
         usize::from(self.run.read_offset + self.end >= len)
     }
@@ -216,7 +242,7 @@ impl Seed {
             arm: self.arm,
             support: self.weight * information,
             #[cfg(feature = "diagnostics")]
-            seed: Some([self.run.read_offset, self.end]),
+            seed: trace::Support::Primary([self.run.read_offset, self.end]),
         }
     }
 }
@@ -229,7 +255,7 @@ pub(super) struct Anchor {
     pub(super) arm: Arm,
     pub(super) support: u32,
     #[cfg(feature = "diagnostics")]
-    pub(super) seed: Option<[usize; 2]>,
+    pub(super) seed: trace::Support,
 }
 
 impl Anchor {
@@ -269,9 +295,12 @@ impl Pipeline {
         jobs: &mut [Job<'_>],
         ctx: MapperRunContext<'_>,
     ) -> SearchResult<()> {
-        let mut keys = Keys::default();
         for job in &mut *jobs {
             for (part, q) in job.parts.iter_mut().enumerate() {
+                if q.bases.len() <= MAX_BASES {
+                    q.arms
+                        .reserve_exact(if ctx.mode == AnalysisMode::Meth { 4 } else { 2 });
+                }
                 for &policy in ctx.mode.comparisons() {
                     for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
                         if !ctx.mode.allows(policy, orientation) {
@@ -283,23 +312,10 @@ impl Pipeline {
                         };
                         let index = search_index(ctx, arm);
                         let mut collect = |read: &Prepared, offset: usize, alternate: bool| {
-                            keys.prepare(arm, read.bases(), read.penalties());
-                            for &k in keys.items() {
-                                index.prefetch_dir(k.permuted);
-                                job.seeds.push(Seed {
-                                    part,
-                                    arm,
-                                    key: k.permuted,
-                                    weight: u32::from(k.quality),
-                                    run: TagRun {
-                                        read_offset: offset + k.start,
-                                        range: 0..0,
-                                    },
-                                    loaded: false,
-                                    views: [!alternate, alternate],
-                                    end: offset + k.end,
-                                });
-                            }
+                            Seed::visit(read, part, offset, alternate, |seed| {
+                                index.prefetch_dir(seed.key);
+                                job.seeds.push(seed);
+                            });
                         };
                         let n = q.bases.len();
                         if n <= MAX_BASES {
@@ -390,9 +406,6 @@ pub(super) struct Partner {
 }
 
 fn mates(votes: &[Anchor], partners: &mut [Partner], parts: &[Query], offset: usize, gap: u64) {
-    if parts.len() < 2 {
-        return;
-    }
     // Within a strand and contig the window moves monotonically. A deque
     // supplies its strongest partner without enumerating a dense product.
     let mut base = 0;
@@ -404,12 +417,17 @@ fn mates(votes: &[Anchor], partners: &mut [Partner], parts: &[Query], offset: us
             continue;
         }
         let pivot = group.partition_point(|a| a.part == offset);
+        let (left, right) = group.split_at(pivot);
+        let from = base;
+        base += group.len();
+        if left.is_empty() || right.is_empty() {
+            continue;
+        }
         let delta = distance(
             parts,
             group[0].arm.orientation == GenomicOrientation::Reverse,
             gap,
         );
-        let (left, right) = group.split_at(pivot);
         let (lo, hi) = (*delta.start(), *delta.end());
         let mut sweep =
             |own: &[Anchor], other: &[Anchor], from: usize, first: usize, low: i64, high: i64| {
@@ -439,11 +457,8 @@ fn mates(votes: &[Anchor], partners: &mut [Partner], parts: &[Query], offset: us
                     }
                 }
             };
-        if !left.is_empty() && !right.is_empty() {
-            sweep(left, right, base, base + pivot, lo, hi);
-            sweep(right, left, base + pivot, base, -hi, -lo);
-        }
-        base += group.len();
+        sweep(left, right, from, from + pivot, lo, hi);
+        sweep(right, left, from + pivot, from, -hi, -lo);
     }
 }
 
@@ -694,28 +709,35 @@ impl Job<'_> {
                     .filter(|r| r.arm.original_conversion() == conversion)
                 {
                     let own = |s: &&Seed| s.part == part && s.arm == read.arm && s.views[view];
-                    let absent = absent.iter().filter(own);
-                    let (loaded, open) = (
-                        seeds.iter().filter(own).filter(|s| s.loaded),
-                        seeds.iter().filter(own).filter(|s| !s.loaded),
-                    );
-                    let mut first = None;
-                    for seed in open {
-                        let known = loaded.clone().chain(first);
-                        let second = known.clone().next().is_some();
-                        if second {
-                            if disjoint(known.clone().chain(absent.clone()), SCANS) == SCANS {
-                                break;
-                            }
-                            if disjoint(known.chain([seed]), SCANS) < SCANS {
-                                continue;
-                            }
-                        }
+                    let mut open = seeds.iter().filter(own).filter(|s| !s.loaded);
+                    let Some(candidate) = open.next() else {
+                        continue;
+                    };
+                    let loaded = seeds.iter().filter(own).filter(|s| s.loaded);
+                    let (first, next) = if loaded.clone().next().is_none() {
+                        probes += candidate.extend(ctx, read, votes)?;
+                        (Some(candidate), open.next())
+                    } else {
+                        (None, Some(candidate))
+                    };
+                    let Some(next) = next else { continue };
+                    let known = loaded.chain(first);
+                    if disjoint(known.clone().chain(absent.iter().filter(own)), SCANS) == SCANS {
+                        continue;
+                    }
+                    // The known set is now fixed and has no disjoint pair.
+                    // A second scan must be disjoint from at least one member.
+                    let mut earliest_end = usize::MAX;
+                    let mut latest_start = 0;
+                    for s in known {
+                        earliest_end = earliest_end.min(s.end);
+                        latest_start = latest_start.max(s.run.read_offset);
+                    }
+                    if let Some(seed) = std::iter::once(next)
+                        .chain(open)
+                        .find(|s| earliest_end <= s.run.read_offset || s.end <= latest_start)
+                    {
                         probes += seed.extend(ctx, read, votes)?;
-                        if second {
-                            break;
-                        }
-                        first = Some(seed);
                     }
                 }
             }
@@ -853,33 +875,33 @@ impl Job<'_> {
             nominated < occurrences,
         );
         #[cfg(feature = "diagnostics")]
-        for (part, q) in self.parts.iter_mut().enumerate() {
-            q.injected.retain(|a| {
-                if self.anchors.iter().any(|v| {
-                    v.part == part
-                        && v.arm == a.arm
-                        && v.start == a.start
-                        && v.contig == a.contig as usize
-                }) {
-                    return false;
+        {
+            let before = self.anchors.len();
+            for (part, q) in self.parts.iter_mut().enumerate() {
+                for a in q.injected.drain(..) {
+                    if self.anchors.iter().any(|v| {
+                        v.part == part
+                            && v.arm == a.arm
+                            && v.start == a.start
+                            && v.contig == a.contig as usize
+                    }) {
+                        continue;
+                    }
+                    self.anchors.push(Anchor {
+                        start: a.start,
+                        contig: a.contig as usize,
+                        arm: a.arm,
+                        part,
+                        support: 0,
+                        seed: trace::Support::Injected(a.query),
+                    });
                 }
-                self.anchors.push(Anchor {
-                    start: a.start,
-                    contig: a.contig as usize,
-                    arm: a.arm,
-                    part,
-                    support: 0,
-                    seed: None,
-                });
-                true
-            });
-        }
-        // Injected anchors arrive in query order. Restore the same contiguous
-        // conversion groups as the posting loop, preserving within-group order.
-        #[cfg(feature = "diagnostics")]
-        if self.parts.iter().any(|q| !q.injected.is_empty()) {
-            self.anchors
-                .sort_by_key(|a| a.arm.original_conversion() as u8);
+            }
+            // Injection is in query order. Preserve that order within conversions.
+            if self.anchors.len() != before {
+                self.anchors
+                    .sort_by_key(|a| a.arm.original_conversion() as u8);
+            }
         }
         for a in &self.anchors {
             if let Ok(start) = u64::try_from(a.start) {
@@ -904,70 +926,92 @@ impl Job<'_> {
             b.support = b.support.saturating_add(a.support);
             true
         });
-        if votes.len() > capacity() {
+        let spans = self.separated();
+        let limit = capacity();
+        let dense = votes.len() > limit;
+        if dense {
             self.rank_dense(ctx, &mut votes);
         }
-        let mut partners = vec![Partner::default(); votes.len()];
-        mates(
-            &votes,
-            &mut partners,
-            self.separated(),
-            self.parts.len() - self.separated().len(),
-            gap,
-        );
-        events.joined |= partners.iter().any(|p| p.index.is_some());
-        if votes.len() > capacity() {
-            self.limited = true;
-            #[cfg(feature = "diagnostics")]
-            crate::diagnostics::anchor_budget_reached();
-            // Admit both endpoints of a proposal atomically. Affine
-            // scheduling will recompute partners from the measured scores.
-            self.consider_splits(ctx, gap, &mut partners, |i| (votes[i], votes[i].support));
-            let mut order = (0..votes.len()).collect::<Vec<_>>();
-            let strength = |i: usize| {
-                let a = votes[i];
-                let b = partners[i].value;
-                (
-                    Reverse(a.support.saturating_add(b)),
-                    Reverse(a.support.min(b)),
-                )
-            };
-            let location = |i: usize| {
-                let a = votes[i];
-                (a.location(ctx.reference), a.part, i)
-            };
-            let compare = |&i: &usize, &j: &usize| {
-                strength(i)
-                    .cmp(&strength(j))
-                    .then_with(|| location(i).cmp(&location(j)))
-            };
-            let mut kept = vec![false; votes.len()];
-            let end = self.anchors.len() + capacity();
-            // The index tie-break makes the order total. A two-end proposal
-            // may not fit the last slot, so keep the tail available.
-            order.select_nth_unstable_by(capacity(), compare);
-            let (head, tail) = order.split_at_mut(capacity());
-            for batch in [head, tail] {
-                batch.sort_unstable_by(compare);
-                for &i in batch.iter() {
-                    let ids = [Some(i), partners[i].index];
-                    let add = ids.iter().flatten().filter(|&&k| !kept[k]).count();
-                    if self.anchors.len() + add > end {
-                        continue;
-                    }
-                    for k in ids.into_iter().flatten() {
-                        if !kept[k] {
-                            kept[k] = true;
-                            self.anchors.push(votes[k]);
-                        }
-                    }
-                    if self.anchors.len() == end {
-                        return;
-                    }
+        let mut partners = Vec::new();
+        if spans.len() == 2 && (dense || events.joined == Some(false)) {
+            partners.resize(votes.len(), Partner::default());
+            mates(&votes, &mut partners, spans, self.parts.len() - 2, gap);
+            if events.joined == Some(false) {
+                events.joined = Some(partners.iter().any(|p| p.index.is_some()));
+            }
+        }
+        if !dense {
+            self.anchors.extend(votes);
+            return;
+        }
+        self.limited = true;
+        #[cfg(feature = "diagnostics")]
+        crate::diagnostics::anchor_budget_reached();
+        // Admit both endpoints of a proposal atomically. Affine
+        // scheduling will recompute partners from the measured scores.
+        self.consider_splits(ctx, gap, &mut partners, |i| (votes[i], votes[i].support));
+        let mut order = (0..votes.len()).collect::<Vec<_>>();
+        let strength = |i: usize| {
+            let a = votes[i];
+            let b = partners.get(i).map_or(0, |p| p.value);
+            (
+                Reverse(a.support.saturating_add(b)),
+                Reverse(a.support.min(b)),
+            )
+        };
+        let location = |i: usize| {
+            let a = votes[i];
+            (a.location(ctx.reference), a.part, i)
+        };
+        let compare = |&i: &usize, &j: &usize| {
+            strength(i)
+                .cmp(&strength(j))
+                .then_with(|| location(i).cmp(&location(j)))
+        };
+        let end = self.anchors.len() + limit;
+        // Index is the final tie-break. The first limit distinct indices
+        // fill the budget unless a two-end proposal needs the last slot.
+        order.select_nth_unstable_by(limit, compare);
+        let (head, tail) = order.split_at_mut(limit);
+        head.sort_unstable_by(compare);
+        self.anchors.reserve(limit);
+        if partners.is_empty() {
+            self.anchors.extend(head.iter().map(|&i| votes[i]));
+            return;
+        }
+        let mut kept = vec![false; votes.len()];
+        for &i in head.iter() {
+            let ids = [Some(i), partners[i].index];
+            let add = ids.iter().flatten().filter(|&&k| !kept[k]).count();
+            if self.anchors.len() + add > end {
+                continue;
+            }
+            for k in ids.into_iter().flatten() {
+                if !kept[k] {
+                    kept[k] = true;
+                    self.anchors.push(votes[k]);
                 }
             }
-        } else {
-            self.anchors.extend(votes);
+            if self.anchors.len() == end {
+                return;
+            }
+        }
+        // Only one slot remains. Find the first proposal that adds one
+        // endpoint, comparing by proposal rank even when i is already kept.
+        debug_assert_eq!(self.anchors.len() + 1, end);
+        let last = tail
+            .iter()
+            .filter_map(|&i| {
+                let mut missing = [Some(i), partners[i].index]
+                    .into_iter()
+                    .flatten()
+                    .filter(|&k| !kept[k]);
+                let k = missing.next()?;
+                missing.next().is_none().then_some((i, k))
+            })
+            .min_by(|a, b| compare(&a.0, &b.0));
+        if let Some((_, k)) = last {
+            self.anchors.push(votes[k]);
         }
     }
 }
@@ -978,6 +1022,159 @@ mod tests {
     use super::*;
     use crate::fragment::{adapters::MateAdapter, FragmentInterpreter};
     use crate::search::{SearchIndex, SearchSpace};
+
+    #[test]
+    fn seed_offsets_and_weights_cover_the_entire_key_dependency() {
+        use crate::search::meth::{
+            for_each_dna_syncmer_key, for_each_syncmer_key, huff_sym_from_ascii, SyncmerKey,
+        };
+        let end_of =
+            |k: &SyncmerKey| k.start + usize::from(k.matched_bp) + usize::from(k.split_terminal);
+        let bases = crate::mapper::engine::tests::dna(MAX_BASES);
+        for (orientation, chemistry) in [
+            (GenomicOrientation::Forward, ChemistryComparison::C2T),
+            (GenomicOrientation::Reverse, ChemistryComparison::G2A),
+            (GenomicOrientation::Reverse, ChemistryComparison::Dna),
+        ] {
+            let arm = Arm {
+                orientation,
+                chemistry,
+            };
+            for n in [MAX_BASES, 300, 256, 100, 70] {
+                let symbols: Vec<_> = bases[..n]
+                    .iter()
+                    .map(|&b| match chemistry {
+                        ChemistryComparison::Dna => SearchSpace::Dna.digit(b).unwrap(),
+                        _ => huff_sym_from_ascii(arm.space(), b),
+                    })
+                    .collect();
+                let mut expected = Vec::new();
+                if chemistry == ChemistryComparison::Dna {
+                    for_each_dna_syncmer_key(&symbols, n, |k| expected.push(k));
+                } else {
+                    for_each_syncmer_key(&symbols, n, |k| expected.push(k));
+                }
+                if n == 256 {
+                    assert!(expected.len() > 32);
+                }
+                let last = expected.last().unwrap();
+                if n == MAX_BASES {
+                    assert!(last.start > 255);
+                }
+                let mut quality = vec![40; n];
+                quality[end_of(last) - 1] = 0;
+                let mut raw = bases[..n].to_vec();
+                let mut phred = quality.clone();
+                if orientation == GenomicOrientation::Reverse {
+                    raw = raw
+                        .into_iter()
+                        .rev()
+                        .map(crate::output::complement_base)
+                        .collect();
+                    phred.reverse();
+                }
+                let read = Prepared::new(arm, &raw, &phred, &COSTS);
+                let mut actual = Vec::new();
+                Seed::visit(&read, 1, 19, true, |s| {
+                    actual.push((s.run.read_offset, s.key, s.end, s.weight))
+                });
+                let expected: Vec<_> = expected
+                    .iter()
+                    .map(|k| {
+                        let end = end_of(k);
+                        let q = *quality[k.start..end].iter().min().unwrap();
+                        (
+                            19 + k.start,
+                            k.permuted,
+                            19 + end,
+                            u32::from(COSTS[usize::from(q)]),
+                        )
+                    })
+                    .collect();
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn ranked_partners_match_the_cartesian_windows() {
+        let batch = pair(TEMPLATE, 70, &[]);
+        let raw = batch.fragment(0).unwrap();
+        let interpreter =
+            FragmentInterpreter::new([MateAdapter::None; 2]).with_primer_lengths([0, 5]);
+        let job = Job::new(raw, interpreter.interpret_meth(raw));
+        let parts = job.separated();
+        assert_eq!(parts.len(), 2);
+        for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
+            let arm = Arm {
+                orientation,
+                chemistry: ChemistryComparison::Dna,
+            };
+            for offset in [0, 1] {
+                let wing = 2 * banded_sw::W as i64;
+                for shift in [
+                    -1000,
+                    -120,
+                    -76 - wing,
+                    -75 - wing,
+                    0,
+                    80 + wing,
+                    81 + wing,
+                    120,
+                    1000,
+                ] {
+                    let mut votes = Vec::new();
+                    for contig in [0, 1] {
+                        for part in 0..=offset + 1 {
+                            for (start, support) in [(0, 2), (10, 5), (40, 5), (60, 1)] {
+                                votes.push(Anchor {
+                                    arm,
+                                    contig,
+                                    part,
+                                    support,
+                                    start: start + if part > offset { shift } else { 0 },
+                                    #[cfg(feature = "diagnostics")]
+                                    seed: trace::Support::Primary([0, 1]),
+                                });
+                            }
+                        }
+                    }
+                    let delta = match orientation {
+                        GenomicOrientation::Forward => -wing..=70 + 10 + wing,
+                        GenomicOrientation::Reverse => -(65 + 10 + wing)..=wing,
+                    };
+                    let expected: Vec<_> = votes
+                        .iter()
+                        .map(|a| {
+                            votes
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, b)| {
+                                    if a.part < offset
+                                        || b.part < offset
+                                        || a.part == b.part
+                                        || a.contig != b.contig
+                                    {
+                                        return false;
+                                    }
+                                    let d = if a.part == offset {
+                                        b.start - a.start
+                                    } else {
+                                        a.start - b.start
+                                    };
+                                    delta.contains(&d)
+                                })
+                                .min_by_key(|(i, b)| (Reverse(b.support), *i))
+                                .map(|(i, _)| i)
+                        })
+                        .collect();
+                    let mut partners = vec![Partner::default(); votes.len()];
+                    mates(&votes, &mut partners, parts, offset, 10);
+                    assert!(partners.iter().map(|p| p.index).eq(expected));
+                }
+            }
+        }
+    }
 
     #[test]
     fn support_must_be_independent_in_each_span_orientation_and_view() {

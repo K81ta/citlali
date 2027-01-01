@@ -1,7 +1,7 @@
 //! Mapping confidence from the score margins of a selected placement.
 
 /// Highest reportable MAPQ.
-const MAX_MAPQ: u8 = 60;
+pub(super) const MAX_MAPQ: u8 = 60;
 const MILLIPHRED_PER_NAT: u32 = 4343;
 
 /// Smallest score difference at which the reported MAPQ saturates.

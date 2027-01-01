@@ -94,49 +94,70 @@ impl Query {
         }
     }
 
-    fn joint(n: usize) -> Self {
-        Self {
-            joint: Some(fragment::Joint::new()),
-            ..Self::single(n)
-        }
+    fn push(&mut self, raw: Raw, (base, quality): (u8, u8)) {
+        self.raw.push(raw);
+        self.bases.push(base);
+        self.phred.push(quality);
     }
 
-    fn push(&mut self, evidence: FragmentEvidenceView<'_, '_>, raw: Raw) {
-        let mut best = None;
-        let mut other = None;
-        for role in ReadRole::ALL {
-            let Some(offset) = raw[role.index()] else {
-                continue;
-            };
-            let read = evidence.read(role).unwrap();
-            let i = offset as usize;
-            let q = read.quality()[i] - 33;
-            let b = read.sequence()[i].to_ascii_uppercase();
-            let b = if role == ReadRole::R2 {
-                crate::output::complement_base(b)
-            } else {
-                b
-            };
-            // On a quality tie prefer the earlier cycle, including R2's 5' end.
-            let rank = (
-                matches!(b, b'A' | b'C' | b'G' | b'T'),
-                q,
-                std::cmp::Reverse(i),
-            );
-            if best.is_none_or(|(old, _)| rank > old) {
-                other = best.replace((rank, b)).map(|((_, q, _), b)| (b, q));
-            } else {
-                other = Some((b, q));
-            }
-        }
-        let ((_, q, _), b) = best.unwrap();
-        if let Some(joint) = &mut self.joint {
-            joint.push(raw, (b, q), other);
-        }
-        self.raw.push(raw);
-        self.bases.push(b);
-        self.phred.push(q);
+    fn observation(read: crate::input::ReadView<'_>, role: ReadRole, i: usize) -> (u8, u8) {
+        let base = read.sequence()[i].to_ascii_uppercase();
+        let base = if role == ReadRole::R2 {
+            crate::output::complement_base(base)
+        } else {
+            base
+        };
+        (base, read.quality()[i] - 33)
     }
+
+    fn joint(evidence: FragmentEvidenceView<'_, '_>, spacing: usize) -> Option<Self> {
+        // Reflect R2 into fragment order. Touching masks form one span,
+        // but a gap between observations must never become an edit.
+        let mask = evidence.mapping_mask();
+        let [a, b] = ReadRole::ALL.map(|role| mask.range(role));
+        let n = spacing as i64;
+        let a = a.start as i64..a.end as i64;
+        let b = n - b.end as i64..n - b.start as i64;
+        let span = match (a.is_empty(), b.is_empty()) {
+            (true, true) => return None,
+            (false, true) => a.clone(),
+            (true, false) => b.clone(),
+            (false, false) if a.end < b.start || b.end < a.start => return None,
+            _ => a.start.min(b.start)..a.end.max(b.end),
+        };
+        let mut query = Self::single((span.end - span.start) as usize);
+        let mut joint = fragment::Joint::new();
+        for x in span {
+            let raw = [
+                a.contains(&x).then_some(x as u32),
+                b.contains(&x).then_some((n - 1 - x) as u32),
+            ];
+            let mut best = None;
+            let mut other = None;
+            for role in ReadRole::ALL {
+                let Some(i) = raw[role.index()] else { continue };
+                let obs = Self::observation(evidence.read(role).unwrap(), role, i as usize);
+                // Prefer a definite base, higher quality, then the earlier
+                // cycle. R1 wins an exact tie.
+                let rank = (
+                    matches!(obs.0, b'A' | b'C' | b'G' | b'T'),
+                    obs.1,
+                    Reverse(i),
+                );
+                if best.is_none_or(|(old, _)| rank > old) {
+                    other = best.replace((rank, obs)).map(|(_, old)| old);
+                } else {
+                    other = Some(obs);
+                }
+            }
+            let (_, best) = best.unwrap();
+            joint.push(raw, best, other);
+            query.push(raw, best);
+        }
+        query.joint = Some(joint);
+        Some(query)
+    }
+
     fn prepare(&self, arm: Arm) -> Prepared {
         prepare_query(arm, &self.bases, &self.phred, &COSTS)
     }
@@ -190,10 +211,21 @@ impl Query {
         range: Range<usize>,
         certain: Range<usize>,
     ) -> Option<AlignedSource> {
-        let (contig, mut at) = locate(reference, start)?;
+        let (contig, at) = locate(reference, start)?;
         if range.is_empty() || at + range.len() as u64 > contig.base_length {
             return None;
         }
+        Some(self.ungapped_at(contig, arm, at, range, certain))
+    }
+
+    fn ungapped_at(
+        &self,
+        contig: &ContigRecord,
+        arm: Arm,
+        mut at: u64,
+        range: Range<usize>,
+        certain: Range<usize>,
+    ) -> AlignedSource {
         let reverse = arm.orientation == GenomicOrientation::Reverse;
         let [lo, hi] = self
             .joint
@@ -201,7 +233,11 @@ impl Query {
             .map_or([0; 2], |joint| joint.cuts(reverse));
         let mut cuts = [lo, hi, certain.start, certain.end, range.end];
         cuts.sort_unstable();
-        let mut intervals = Vec::with_capacity(3);
+        let mut intervals = Vec::with_capacity(if self.joint.is_none() && range == certain {
+            1
+        } else {
+            3
+        });
         let mut q = range.start;
         for cut in cuts {
             let end = cut.min(range.end);
@@ -220,7 +256,7 @@ impl Query {
             at += (end - q) as u64;
             q = end;
         }
-        Some(emit::source(contig.internal_id, arm, intervals))
+        emit::source(contig.internal_id, arm, intervals)
     }
 
     fn source(
@@ -302,80 +338,28 @@ impl<'a> Job<'a> {
         let spacing = interpretation.length().filter(|_| raw.reads().len() == 2);
         interpretation = interpretation.resolve_ends(raw);
         let evidence = FragmentEvidenceView::new(raw, &interpretation);
-        let mut parts = Vec::with_capacity(raw.reads().len());
+        let mut parts = Vec::with_capacity(raw.reads().len() + usize::from(open.is_some()));
 
-        let mask = evidence.mapping_mask();
-        if let Some(spacing) = spacing {
-            let observations = evidence.observations_at(spacing);
-            let mut merged = Query::joint(observations.len());
-            let mut previous = None;
-            for (pos, offsets) in observations {
-                let raw = ReadRole::ALL.map(|role| {
-                    offsets[role.index()]
-                        .filter(|&n| mask.retains(role, n as u64))
-                        .map(|n| n as u32)
-                });
-                if raw == [None, None] {
-                    continue;
-                }
-                if previous.is_some_and(|p| p + 1 != pos) {
-                    merged = Query::default();
-                    break;
-                }
-                previous = Some(pos);
-                merged.push(evidence, raw);
-            }
-            if !merged.raw.is_empty() {
-                parts.push(merged);
-            }
+        if let Some(merged) = spacing.and_then(|n| Query::joint(evidence, n)) {
+            parts.push(merged);
         }
         // A physical length remains informative after trimming removes
         // all shared columns. Keep both surviving runs and their masks.
         if parts.is_empty() {
-            for role in ReadRole::ALL {
-                let range = mask.range(role);
-                if range.is_empty() {
-                    continue;
-                }
-                let mut part = Query::single((range.end - range.start) as usize);
-                for i in 0..range.end - range.start {
-                    let offset = if role == ReadRole::R1 {
-                        range.start + i
-                    } else {
-                        range.end - 1 - i
-                    };
-                    let mut raw = [None; 2];
-                    raw[role.index()] = Some(offset as u32);
-                    part.push(evidence, raw);
-                }
-                // Uncalled terminal cycles do not constrain the insert.
-                // Keep their original offsets for reference-based overlap.
-                let informative = |i: usize| part.bases[i] != b'N' || part.phred[i] > 0;
-                if let (Some(lo), Some(hi)) = (
-                    (0..part.raw.len()).find(|&i| informative(i)),
-                    (0..part.raw.len()).rfind(|&i| informative(i)),
-                ) {
-                    part.raw.truncate(hi + 1);
-                    part.bases.truncate(hi + 1);
-                    part.phred.truncate(hi + 1);
-                    part.raw.drain(..lo);
-                    part.bases.drain(..lo);
-                    part.phred.drain(..lo);
-                    parts.push(part);
-                }
-            }
+            Self::append_separated(&mut parts, evidence);
         }
         if parts.is_empty()
             && let Some(other) = open
         {
-            return Self::new(raw, other);
+            interpretation = other;
+            Self::append_separated(&mut parts, FragmentEvidenceView::new(raw, &interpretation));
         }
         // Register reversible overlap and open geometry together. Both
         // use the same posting, nomination and affine budgets. A known
         // insert split into two masked runs already has both observations.
         if parts.first().is_some_and(|p| p.joint.is_some()) {
             if let Some(other) = open {
-                parts.extend(Self::new(raw, other).parts);
+                Self::append_separated(&mut parts, FragmentEvidenceView::new(raw, &other));
             }
         } else {
             open = None;
@@ -390,6 +374,40 @@ impl<'a> Job<'a> {
             limited: false,
         }
     }
+    fn append_separated(parts: &mut Vec<Query>, evidence: FragmentEvidenceView<'_, '_>) {
+        let mask = evidence.mapping_mask();
+        for role in ReadRole::ALL {
+            let range = mask.range(role);
+            if range.is_empty() {
+                continue;
+            }
+            // Trim uncalled terminal cycles before allocating the span.
+            // Complementation preserves N, and offsets remain raw cycles.
+            let read = evidence.read(role).unwrap();
+            let bases = read.sequence();
+            let quality = read.quality();
+            let informative =
+                |&i: &usize| !bases[i].eq_ignore_ascii_case(&b'N') || quality[i] > b'!';
+            let mut offsets = range.start as usize..range.end as usize;
+            let Some(lo) = offsets.find(informative) else {
+                continue;
+            };
+            let hi = offsets.rfind(informative).unwrap_or(lo);
+            let mut part = Query::single(hi + 1 - lo);
+            for i in lo..=hi {
+                let offset = if role == ReadRole::R1 {
+                    i
+                } else {
+                    hi - (i - lo)
+                };
+                let mut raw = [None; 2];
+                raw[role.index()] = Some(offset as u32);
+                part.push(raw, Query::observation(read, role, offset));
+            }
+            parts.push(part);
+        }
+    }
+
     fn separated(&self) -> &[Query] {
         let first = usize::from(self.parts.first().is_some_and(|p| p.joint.is_some()));
         &self.parts[first..]
@@ -435,21 +453,6 @@ impl Choices {
             same.absorb(h);
         } else {
             self.hits.push(h);
-        }
-    }
-
-    fn offer_path(
-        &mut self,
-        ctx: MapperRunContext<'_>,
-        evidence: Option<FragmentEvidenceView<'_, '_>>,
-        score: i32,
-        sources: Vec<AlignedSource>,
-    ) {
-        if score >= MIN_PLACEMENT_SCORE {
-            self.offer(
-                evidence.map_or(score, |e| fragment::score(ctx, e, &sources)),
-                sources,
-            );
         }
     }
 

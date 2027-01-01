@@ -1,5 +1,6 @@
 use super::{Arm, ChemistryComparison, GenomicOrientation, Penalties, MAX_BASES};
 use crate::reference::{base_code, occupied, packed_base_at, CanonicalReference};
+use crate::search::meth::{for_each_key, symbol, SyncmerKey};
 use crate::search::ContigCursor;
 
 const WORDS: usize = (MAX_BASES + 1).div_ceil(16);
@@ -159,6 +160,16 @@ impl Prepared {
         &self.penalties[..self.len]
     }
 
+    /// Both whole-fragment seeding and split discovery use reference-facing bases.
+    pub(super) fn visit_keys(&self, visit: impl FnMut(SyncmerKey)) {
+        let space = self.arm.space();
+        let mut symbols = [0; MAX_BASES];
+        for (dst, &base) in symbols.iter_mut().zip(self.bases()) {
+            *dst = symbol(space, base);
+        }
+        for_each_key(space, &symbols[..self.len], self.len, visit);
+    }
+
     /// Measure the complete projection. An overhang can still support a
     /// clipped or split path through `partial`.
     pub(crate) fn verify(
@@ -255,6 +266,11 @@ impl Prepared {
         self.partial(reference, start as i64, start..start + self.len as u64)
     }
 
+    fn mismatch(&self, reference: &CanonicalReference, pos: u64, i: usize) -> bool {
+        let code = packed_base_at(reference.packed_bases(), pos);
+        !code.is_power_of_two() || code & accepted(self.bases[i], self.arm.chemistry) == 0
+    }
+
     /// Retain an overhanging seed as a potential arm. Outside this contig
     /// all columns are forbidden, even where packed neighbours would match.
     pub(super) fn partial(
@@ -268,16 +284,11 @@ impl Prepared {
             let x = (start + i as i64) as u64;
             if !span.contains(&x) {
                 mark(&mut result.outside, i);
-                mark(&mut result.mismatches, i);
-                result.cost += u32::from(self.penalties[i]);
+            } else if !self.mismatch(reference, x, i) {
                 continue;
             }
-            let code = packed_base_at(reference.packed_bases(), x);
-            let accept = accepted(self.bases[i], self.arm.chemistry);
-            if !code.is_power_of_two() || code & accept == 0 {
-                result.cost += u32::from(self.penalties[i]);
-                mark(&mut result.mismatches, i);
-            }
+            result.cost += u32::from(self.penalties[i]);
+            mark(&mut result.mismatches, i);
         }
         result
     }
@@ -324,9 +335,15 @@ impl<'a> FlankProfile<'a> {
         let count = (phase + q.len).div_ceil(16);
         let bytes = &reference.packed_bases()[(start / 2) as usize..];
         let fallback = || {
-            let ev = q.scalar(reference, start);
-            let left = ev.prefix_cost(q, q.len / 2);
-            Some([left, ev.cost - left])
+            // locate() certified the whole span. Accumulate both costs
+            // directly without constructing and rescanning mismatch masks.
+            let mut costs = [0, 0];
+            for (i, &penalty) in q.penalties().iter().enumerate() {
+                if q.mismatch(reference, start + i as u64, i) {
+                    costs[usize::from(i >= q.len / 2)] += u32::from(penalty);
+                }
+            }
+            Some(costs)
         };
         if !q.packable {
             return fallback();
@@ -547,7 +564,7 @@ mod tests {
         ] {
             for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
                 for len in [1, 15, 16, 17, 31, 32, 47, MAX_BASES] {
-                    for max in [8, 15] {
+                    for max in [8, 15, 255] {
                         let costs = std::array::from_fn(|i| (i % (max + 1)) as u8);
                         let phred: Vec<_> = (0..len).map(|i| (i + 1) as u8).collect();
                         let q = Prepared::new(
@@ -560,13 +577,16 @@ mod tests {
                             &costs,
                         );
                         for start in (-1..=100).chain(460..=481) {
-                            let wanted = q.verify(&reference, start).map(|ev| ev.cost);
+                            let wanted = q.verify(&reference, start).map(|ev| {
+                                let left = ev.prefix_cost(&q, len / 2);
+                                [left, ev.cost - left]
+                            });
                             let ranked = FlankProfile::new(&q).score(
                                 &reference,
                                 &mut ContigCursor::new(&reference),
                                 start,
                             );
-                            assert_eq!(ranked.map(|[left, right]| left + right), wanted);
+                            assert_eq!(ranked, wanted);
                         }
                     }
                 }

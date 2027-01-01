@@ -142,7 +142,8 @@ pub(super) fn alternate_start(
         *base = convert(reference.base_at(pos).ok()?, ChemistryComparison::Dna);
     }
     let projected = (hit.reference.start - first) as isize - hit.read.start as isize;
-    let band = Band::new(profile, &window, projected);
+    let mut padded = MaybeUninit::uninit();
+    let band = Band::new(profile, &window, projected, &mut padded);
     scratch.reserve_exact((profile.len * WIDTH).saturating_sub(scratch.len()));
     scratch.resize(profile.len * WIDTH, 0);
     // A clipped query starts below row zero. The preceding row must stop
@@ -170,33 +171,55 @@ pub(super) fn alternate_start(
 impl<'a> Band<'a> {
     /// The projection is the zero-based start of an ungapped query relative
     /// to the supplied (already converted) reference. It may be negative.
-    pub(super) fn new(profile: &'a Profile, reference: &'a [u8], projected: isize) -> Self {
+    fn new(
+        profile: &'a Profile,
+        reference: &'a [u8],
+        projected: isize,
+        padded: &'a mut MaybeUninit<[u8; PADDED]>,
+    ) -> Self {
+        // Screen and traceback use the same window. Materialize it only
+        // when a contig boundary truncates the band.
+        let origin = projected - W as isize;
+        let len = profile.len + 2 * W;
+        let skip = origin.min(0).unsigned_abs();
+        let available = reference.get(origin.max(0) as usize..).unwrap_or_default();
+        let reference = if skip == 0 && available.len() >= len {
+            &available[..len]
+        } else {
+            let padded = padded.write([0; PADDED]);
+            let n = len.saturating_sub(skip).min(available.len());
+            if n != 0 {
+                padded[skip..skip + n].copy_from_slice(&available[..n]);
+            }
+            &padded[..len]
+        };
         Self {
             profile,
             reference,
-            origin: projected - W as isize,
+            origin,
         }
     }
 
-    // Most projections need no padding. Only materialize truncated windows.
-    fn forward<'b>(&'b self, padded: &'b mut MaybeUninit<[u8; PADDED]>) -> &'b [u8] {
-        let len = self.profile.len + 2 * W;
-        let start = self.origin.max(0) as usize;
-        let skip = self.origin.min(0).unsigned_abs();
-        let available = self.reference.get(start..).unwrap_or_default();
-        if skip == 0 && available.len() >= len {
-            return &available[..len];
+    pub(super) fn align(
+        profile: &Profile,
+        reference: &[u8],
+        projected: isize,
+        minimum: i32,
+        scratch: &mut Vec<u8>,
+    ) -> Option<Trace> {
+        let mut padded = MaybeUninit::uninit();
+        let band = Band::new(profile, reference, projected, &mut padded);
+        let optimum = band.score();
+        if optimum <= minimum {
+            return None;
         }
-        let padded = padded.write([0; PADDED]);
-        let n = len.saturating_sub(skip).min(available.len());
-        if n != 0 {
-            padded[skip..skip + n].copy_from_slice(&available[..n]);
-        }
-        &padded[..len]
+        let trace = band.finish(optimum, scratch)?;
+        debug_assert_eq!(trace.score, optimum);
+        Some(trace)
     }
 
     #[inline]
-    pub(super) fn score(&self) -> i32 {
+    fn score(&self) -> i32 {
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
             // SAFETY: the CPU feature is checked at runtime.
@@ -218,8 +241,7 @@ impl<'a> Band<'a> {
         last: usize,
         target: i32,
     ) -> End {
-        let mut padded = MaybeUninit::uninit();
-        let reference = self.forward(&mut padded);
+        let reference = self.reference;
         let mut h = [0i16; WIDTH + 1];
         let mut up = [0i16; WIDTH + 1];
         let mut best = End::default();
@@ -293,12 +315,11 @@ impl<'a> Band<'a> {
     /// A maximal local run on the nominated diagonal supplies the entire
     /// traceback if it achieves the screened optimum. This also preserves
     /// separate equal-scoring copies closer together than the band width.
-    pub(super) fn finish(&self, optimum: i32, scratch: &mut Vec<u8>) -> Option<Trace> {
+    fn finish(&self, optimum: i32, scratch: &mut Vec<u8>) -> Option<Trace> {
         if optimum == 0 {
             return None;
         }
-        let mut padded = MaybeUninit::uninit();
-        let reference = self.forward(&mut padded);
+        let reference = self.reference;
         let mut score = 0;
         let mut start = 0;
         for (i, &q) in self.profile.bases().iter().enumerate() {
@@ -328,7 +349,7 @@ impl<'a> Band<'a> {
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 is available and the screen supplied the optimum.
-            let end = unsafe { self.trace_avx2(reference, scratch, optimum as i16) };
+            let end = unsafe { self.trace_avx2(scratch, optimum as i16) };
             return self.trace_from(scratch, end);
         }
         let end = self.scalar::<true>(scratch);
@@ -390,7 +411,8 @@ impl<'a> Band<'a> {
     /// a gap from a left step always costs more than extending it.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn trace_avx2(&self, reference: &[u8], trace: &mut [u8], optimum: i16) -> End {
+    unsafe fn trace_avx2(&self, trace: &mut [u8], optimum: i16) -> End {
+        let reference = self.reference;
         use std::arch::x86_64::*;
         let zero = _mm256_setzero_si256();
         let splat = _mm256_set1_epi16;
@@ -552,8 +574,7 @@ impl<'a> Band<'a> {
             let p = bytes[at..at + W].as_ptr().cast();
             _mm256_cvtepu8_epi16(unsafe { _mm_loadu_si128(p) })
         };
-        let mut padded = MaybeUninit::uninit();
-        let reference = self.forward(&mut padded);
+        let reference = self.reference;
         let reverse = _mm_setr_epi8(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
         let mut even = zero;
         let mut odd = zero;
@@ -656,7 +677,13 @@ mod tests {
                 (len, 0),
                 (0, len),
             ] {
-                let band = Band::new(&profile, &reference[lo..len - hi], W as isize - lo as isize);
+                let mut padded = MaybeUninit::uninit();
+                let band = Band::new(
+                    &profile,
+                    &reference[lo..len - hi],
+                    W as isize - lo as isize,
+                    &mut padded,
+                );
                 let expected = band.scalar::<false>(&mut []).score;
                 // SAFETY: checked AVX2 support above.
                 assert_eq!(unsafe { band.avx2() }, expected, "n={n}, lo={lo}, hi={hi}");
@@ -727,7 +754,8 @@ mod tests {
                 }
             }
             let shift = (next() % 41) as isize - 20;
-            let band = Band::new(&profile, &reference, shift);
+            let mut padded = MaybeUninit::uninit();
+            let band = Band::new(&profile, &reference, shift, &mut padded);
             scalar.resize(n * WIDTH, 0);
             simd.resize(n * WIDTH, 0);
             let end = band.scalar::<true>(&mut scalar);
@@ -746,10 +774,8 @@ mod tests {
                 }
             }
             if optimum > 0 {
-                let mut padded = MaybeUninit::uninit();
                 // SAFETY: AVX2 checked above, optimum obtained from scalar DP.
-                let actual =
-                    unsafe { band.trace_avx2(band.forward(&mut padded), &mut simd, optimum) };
+                let actual = unsafe { band.trace_avx2(&mut simd, optimum) };
                 assert_eq!(band.trace_from(&simd, actual), expected, "trial {trial}");
             }
         }
@@ -766,7 +792,8 @@ mod tests {
             .iter()
             .map(|&b| convert(b, arm.chemistry))
             .collect();
-        let band = Band::new(&profile, &reference, shift);
+        let mut padded = MaybeUninit::uninit();
+        let band = Band::new(&profile, &reference, shift, &mut padded);
         let expected = band.scalar::<false>(&mut []).score;
         assert_eq!(
             band.score(),
@@ -778,7 +805,10 @@ mod tests {
         let mut scratch = vec![0; raw.len() * WIDTH];
         let end = band.scalar::<true>(&mut scratch);
         let trace = band.trace_from(&scratch, end);
-        let fast = band.finish(i32::from(expected), &mut Vec::new());
+        let mut scratch = Vec::new();
+        let optimum = i32::from(expected);
+        assert!(Band::align(&profile, &reference, shift, optimum, &mut scratch).is_none());
+        let fast = Band::align(&profile, &reference, shift, optimum - 1, &mut scratch);
         assert_eq!(fast.as_ref().map_or(0, |t| t.score), i32::from(expected));
         assert_eq!(trace.as_ref().map_or(0, |t| t.score), i32::from(expected));
         for result in trace.iter().chain(&fast) {

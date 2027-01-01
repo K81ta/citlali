@@ -7,7 +7,7 @@ use crate::fragment_record::{
     ChemistryComparison, FragmentRecord,
 };
 use crate::input::ReadRole;
-use crate::mapper::mapq::{fixed_score, MapqEvidence};
+use crate::mapper::mapq::{fixed_score, margin_phred, MapqEvidence, MAX_MAPQ};
 use crate::mapper::record::build_record_shell;
 #[cfg(any(test, feature = "diagnostics"))]
 use crate::mapper::{model::SegmentTransitionKind, record::PlacementEvidence};
@@ -282,8 +282,10 @@ fn same_origin(a: &AlignedSource, b: &AlignedSource) -> bool {
     }
     ReadRole::ALL.into_iter().all(|role| {
         let observed = |s: &AlignedSource| {
-            s.read_ranges(role)
-                .map(|(_, r)| r.end - r.start)
+            s.intervals
+                .iter()
+                .filter(|r| r.read_start[role.index()].is_some())
+                .map(|r| u64::from(r.length))
                 .sum::<u64>()
         };
         let n = observed(a);
@@ -292,7 +294,7 @@ fn same_origin(a: &AlignedSource, b: &AlignedSource) -> bool {
 }
 
 /// Retaining one diagonal cannot excuse moving a whole split arm onto
-/// another one. Small changes at a breakpoint remain subject to agrees().
+/// another one. Small changes at a breakpoint remain subject to column agreement.
 fn retains_source(selected: &AlignedSource, rival: &Hypothesis) -> bool {
     let Some(kept) = rival.sources.iter().position(|s| same_origin(selected, s)) else {
         return false;
@@ -396,18 +398,22 @@ fn record_state_dependent_mask(
     else {
         return;
     };
-    let display = (violations < conversion_violations(record, reference, sources)).then_some(other);
     crate::diagnostics::state_dependent_mask(|| {
         // Count physical columns withheld solely because retention cannot
         // break a three-letter tie. Exact repeats still compete in both
         // interpretations. No comparison here changes the selected record.
-        let shown = display.unwrap_or(best);
-        let fewest = conversion_violations(record, reference, &shown.sources);
-        let (incompatible, others): (Vec<_>, Vec<_>) = std::iter::once(best)
-            .chain(close.iter().copied())
-            .partition(|r| {
+        let selected = conversion_violations(record, reference, sources);
+        let shown = if violations < selected { other } else { best };
+        let fewest = selected.min(violations);
+        let (mut incompatible, mut others): (Vec<_>, Vec<_>) =
+            close.iter().copied().partition(|r| {
                 same_copy_layout(r) && conversion_violations(record, reference, &r.sources) > fewest
             });
+        if selected > fewest {
+            incompatible.push(best);
+        } else {
+            others.push(best);
+        }
         if incompatible.is_empty() {
             return 0;
         }
@@ -419,14 +425,20 @@ fn record_state_dependent_mask(
             let mut source = source.clone();
             mask_insertions(record, &mut source);
             for run in source.intervals.iter().filter(|run| run.is_certain()) {
-                for offset in 0..run.length {
-                    if others.iter().all(|r| agrees(&source, run, offset, r))
-                        && incompatible
-                            .iter()
-                            .any(|r| !agrees(&source, run, offset, r))
-                    {
-                        withheld += 1;
+                let mut pos = run.reference_start;
+                while pos < run.reference_end() {
+                    // Every inspected comparison stays constant through
+                    // the earliest boundary, including a short-circuit.
+                    let mut end = run.reference_end();
+                    let mut agrees = |r: &&Hypothesis| {
+                        let (same, until) = agreement_span(&source, run, pos, r);
+                        end = end.min(until);
+                        same
+                    };
+                    if others.iter().all(&mut agrees) && !incompatible.iter().all(agrees) {
+                        withheld += end - pos;
                     }
+                    pos = end;
                 }
             }
         }
@@ -434,21 +446,40 @@ fn record_state_dependent_mask(
     });
 }
 
-/// Require the same raw observations, even when a competitor puts another
-/// observation of the same nucleotide at this reference coordinate.
-fn agrees(source: &AlignedSource, run: &AlignedInterval, offset: u32, rival: &Hypothesis) -> bool {
-    let pos = run.reference_start + u64::from(offset);
-    let raw = raw_at(source, run, offset);
-    rival.sources.iter().any(|other| {
-        source.contig_id == other.contig_id
-            && source.orientation == other.orientation
-            && source.chemistry == other.chemistry
-            && other.intervals.iter().any(|i| {
-                i.is_certain()
-                    && (i.reference_start..i.reference_end()).contains(&pos)
-                    && raw_at(other, i, (pos - i.reference_start) as u32) == raw
-            })
-    })
+// Within two certain runs of the same orientation, both raw cycles
+// advance in lockstep. Compare once at the first common position. A
+// split rival can cover disjoint parts of the run in any source order.
+fn agreement_span(
+    source: &AlignedSource,
+    run: &AlignedInterval,
+    pos: u64,
+    rival: &Hypothesis,
+) -> (bool, u64) {
+    let mut next = run.reference_end();
+    for other in &rival.sources {
+        if source.contig_id != other.contig_id
+            || source.orientation != other.orientation
+            || source.chemistry != other.chemistry
+        {
+            continue;
+        }
+        for i in other.intervals.iter().filter(|i| i.is_certain()) {
+            let start = pos.max(i.reference_start);
+            let end = run.reference_end().min(i.reference_end());
+            if start >= end || start >= next {
+                continue;
+            }
+            if raw_at(source, run, (start - run.reference_start) as u32)
+                == raw_at(other, i, (start - i.reference_start) as u32)
+            {
+                if start == pos {
+                    return (true, end);
+                }
+                next = start;
+            }
+        }
+    }
+    (false, next)
 }
 
 #[derive(Default)]
@@ -544,13 +575,31 @@ impl SourceEvidence {
         if !close || self.shared.as_ref().is_some_and(Vec::is_empty) {
             return;
         }
+        let runs = selected.intervals.iter().filter(|r| r.is_certain());
         let mask = self
             .shared
-            .get_or_insert_with(|| vec![true; certain_columns(selected).count()]);
+            .get_or_insert_with(|| vec![true; runs.clone().map(|r| r.length as usize).sum()]);
         let mut any = false;
-        for (keep, (run, offset)) in mask.iter_mut().zip(certain_columns(selected)) {
-            *keep = *keep && agrees(selected, run, offset, rival);
-            any |= *keep;
+        let mut remaining = mask.as_mut_slice();
+        for run in runs {
+            let (columns, rest) = remaining.split_at_mut(run.length as usize);
+            remaining = rest;
+            let mut offset = 0;
+            while offset < columns.len() {
+                if !columns[offset] {
+                    offset += 1;
+                    continue;
+                }
+                let pos = run.reference_start + offset as u64;
+                let (agrees, end) = agreement_span(selected, run, pos, rival);
+                let until = (end - run.reference_start) as usize;
+                if agrees {
+                    any = true;
+                } else {
+                    columns[offset..until].fill(false);
+                }
+                offset = until;
+            }
         }
         if !any {
             mask.clear();
@@ -558,7 +607,7 @@ impl SourceEvidence {
     }
 }
 
-fn confidence(best: i32, runner: Option<i32>, atoms: u64) -> MapqEvidence {
+fn confidence(best: i32, runner: Option<i32>, atoms: u64, cap: u8) -> MapqEvidence {
     MapqEvidence {
         #[cfg(any(test, feature = "diagnostics"))]
         physical_atoms: atoms,
@@ -567,7 +616,7 @@ fn confidence(best: i32, runner: Option<i32>, atoms: u64) -> MapqEvidence {
         ..MapqEvidence::new(
             fixed_score(best),
             runner.map(fixed_score),
-            atoms.min(60) as u8,
+            atoms.min(u64::from(cap)) as u8,
         )
     }
 }
@@ -896,6 +945,13 @@ pub(crate) fn capture<'a>(
                 mask_insertions(&record, selected);
             }
         }
+        // A conversion tie withholds every source. Keep the original
+        // support and fragment rivals for diagnostics, but no source mask.
+        let atoms = sources.iter().map(aligned).sum();
+        let direction_tie = direction == Some(0);
+        if direction_tie {
+            sources.clear();
+        }
         let mut measured: Vec<SourceEvidence> = (0..sources.len())
             .map(|_| SourceEvidence::default())
             .collect();
@@ -920,18 +976,12 @@ pub(crate) fn capture<'a>(
         }
         // A missing seed is no evidence for a conversion. Bound confidence
         // by its measured support without inventing a competing placement.
-        let direction_tie = direction == Some(0);
-        let confidence = |runner, atoms| {
-            let mut ev = confidence(best.score, runner, atoms);
-            if let Some(margin) = direction {
-                ev.support_cap = ev.support_cap.min(
-                    crate::mapper::mapq::margin_phred(fixed_score(margin), 0).clamp(0, 60) as u8,
-                );
-            }
-            ev
-        };
+        let cap = direction.map_or(MAX_MAPQ, |margin| {
+            margin_phred(fixed_score(margin), 0).clamp(0, i128::from(MAX_MAPQ)) as u8
+        });
+        let confidence = |runner, atoms| confidence(best.score, runner, atoms, cap);
         record.equal_best_distinct_identity = direction_tie || runner == Some(best.score);
-        let ev = confidence(runner, sources.iter().map(aligned).sum());
+        let ev = confidence(runner, atoms);
         record.mapq = ev.mapq(record.equal_best_distinct_identity);
         #[cfg(any(test, feature = "diagnostics"))]
         {
@@ -945,7 +995,7 @@ pub(crate) fn capture<'a>(
         sources.retain_mut(|selected| {
             let ev = measured.next().unwrap();
             let shared = ev.shared.as_ref().map(|mask| shared_ranges(selected, mask));
-            if direction_tie || !supported_span(selected, shared.as_deref(), split) {
+            if !supported_span(selected, shared.as_deref(), split) {
                 return false;
             }
             // The original evidence decides which placement wins. Withheld
@@ -981,9 +1031,13 @@ pub(crate) fn capture<'a>(
         record.sources = sources;
         #[cfg(any(test, feature = "diagnostics"))]
         for pair in record.sources.windows(2) {
-            let same_mate = ReadRole::ALL
-                .into_iter()
-                .any(|role| pair.iter().all(|s| s.read_ranges(role).next().is_some()));
+            let same_mate = ReadRole::ALL.into_iter().any(|role| {
+                pair.iter().all(|s| {
+                    s.intervals
+                        .iter()
+                        .any(|r| r.read_start[role.index()].is_some())
+                })
+            });
             diagnostics.transitions.push(if same_mate {
                 SegmentTransitionKind::ObservedSplit
             } else {
@@ -1418,6 +1472,39 @@ mod tests {
             }
             let ranges = shared_ranges(&selected, evidence.shared.as_ref().unwrap());
             assert_eq!(ranges, [101..103, 105..109, far + 3..far + 5]);
+        }
+    }
+
+    #[test]
+    fn split_rivals_agree_only_on_the_same_raw_pairs_in_either_orientation() {
+        for orientation in [GenomicOrientation::Forward, GenomicOrientation::Reverse] {
+            let arm = Arm { orientation, ..ARM };
+            let run = interval(100, Some(40), Some(40), 32);
+            let selected = source(0, arm, vec![run]);
+            let part = |offset, length| AlignedInterval {
+                reference_start: 100 + u64::from(offset),
+                read_start: raw_at(&selected, &run, offset),
+                length,
+                ..run
+            };
+            let mut wrong = part(8, 9);
+            wrong.read_start[1] = None;
+            let mut guarded = part(21, 3);
+            guarded.op = AlignedOp::Match { certain: false };
+            let mut rival = Hypothesis::new(
+                50,
+                vec![
+                    source(0, arm, vec![part(17, 4), guarded, part(24, 8)]),
+                    source(0, arm, vec![part(2, 6), wrong]),
+                ],
+            );
+            for _ in 0..2 {
+                let mut evidence = SourceEvidence::default();
+                evidence.observe(&selected, &rival, true);
+                let ranges = shared_ranges(&selected, evidence.shared.as_ref().unwrap());
+                assert_eq!(ranges, [102..108, 117..121, 124..132]);
+                rival.sources.reverse();
+            }
         }
     }
 

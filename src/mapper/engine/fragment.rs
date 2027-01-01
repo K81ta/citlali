@@ -183,12 +183,11 @@ impl Joint {
                 != verify::accepted(c.other.0, chemistry)
                 && matches!(c.other.0, b'A' | b'C' | b'G' | b'T')
         };
-        if !self.corrections.iter().any(different) {
-            return None;
-        }
+        let mut changes = self.corrections.iter().filter(|c| different(c)).peekable();
+        changes.peek()?;
         let mut bases = bases.to_vec();
         let mut phred = phred.to_vec();
-        for c in self.corrections.iter().filter(|c| different(c)) {
+        for c in changes {
             bases[c.offset as usize] = c.other.0;
             phred[c.offset as usize] = c.other.1;
         }
@@ -319,6 +318,11 @@ fn evaluate<const MARGIN: bool>(
                 }
                 Some((evidence.read(role).unwrap(), reverse, range))
             });
+            // The affine charge and the observed span already account
+            // for a private insertion. Only shared insertions have a loss.
+            if run.op == AlignedOp::Insertion && reads.iter().any(Option::is_none) {
+                continue;
+            }
             for k in 0..u64::from(run.length) {
                 let mut obs = reads.iter().flatten().map(|(read, reverse, range)| {
                     let i = if *reverse {

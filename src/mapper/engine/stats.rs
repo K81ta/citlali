@@ -3,13 +3,23 @@ use std::sync::Mutex;
 
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Events {
-    pub joined: bool,
+    // Only telemetry needs a partner search when every anchor survives.
+    pub joined: Option<bool>,
     pub dp: bool,
     pub corridor: bool,
     pub split: bool,
     pub alternative_geometry: bool,
     pub long_postings: bool,
     pub search_limited: bool,
+}
+
+impl Events {
+    pub(crate) fn new(collect_stats: bool) -> Self {
+        Self {
+            joined: collect_stats.then_some(false),
+            ..Self::default()
+        }
+    }
 }
 
 const NAMES: [&str; 7] = [
@@ -31,7 +41,7 @@ impl Counts {
     pub(crate) fn add(&mut self, events: Events) {
         self.total += 1;
         for (count, flag) in self.counts.iter_mut().zip([
-            events.joined,
+            events.joined == Some(true),
             events.dp,
             events.corridor,
             events.split,

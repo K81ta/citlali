@@ -139,17 +139,13 @@ struct Profile {
     max_suffix: Option<i32>,
 }
 
-/// Score the two possible sides of an observed junction in physical order.
-/// Scheduling needs only the maxima. The final split decision also retains
-/// the cumulative scores to compare compatible breakpoint positions.
-fn profile(
+fn cumulative_scores(
     d: &Diagonal<'_>,
     mode: AnalysisMode,
     reference: &CanonicalReference,
     score: &mut [i32],
-) -> (Range<usize>, Option<i32>, Option<i32>) {
+) -> Range<usize> {
     let mut span = d.query.bases().len()..0;
-    let (mut max_prefix, mut max_suffix) = (None, None);
     let len = d.query.bases().len();
     let mut evidence = d.evidence;
     if mode == AnalysisMode::Meth {
@@ -169,6 +165,21 @@ fn profile(
                 0
             };
     }
+    span
+}
+
+/// Score the two possible sides of an observed junction in physical order.
+/// Scheduling needs only the maxima. The final split decision also retains
+/// the cumulative scores to compare compatible breakpoint positions.
+fn profile(
+    d: &Diagonal<'_>,
+    mode: AnalysisMode,
+    reference: &CanonicalReference,
+    score: &mut [i32],
+) -> (Range<usize>, Option<i32>, Option<i32>) {
+    let len = d.query.bases().len();
+    let span = cumulative_scores(d, mode, reference, score);
+    let (mut max_prefix, mut max_suffix) = (None, None);
     // Each breakpoint requires at least MIN_ARM bases and
     // points on each side. Maximize independently, ignoring i <= j
     // when checking each side for sufficient support.
@@ -217,24 +228,24 @@ impl Profile {
     fn valid(&self, r: Range<usize>) -> bool {
         self.span.start <= r.start && self.span.end >= r.end
     }
+}
 
-    // Linear local alignment over the portion within the contig.
-    fn clip(&self, end: usize) -> Option<(i32, Range<usize>)> {
-        let mut best = None;
-        let mut left = self.span.start;
-        for right in left + MIN_ARM..=end.min(self.span.end) {
-            let start = right - MIN_ARM;
-            let cost = |i: usize| self.score[i] + CLIP_OPEN * i32::from(i > 0);
-            if cost(start) < cost(left) {
-                left = start;
-            }
-            let score = self.score[right] - self.score[left] - ends(left..right, end);
-            if score > 0 && best.as_ref().is_none_or(|(s, _)| *s < score) {
-                best = Some((score, left..right));
-            }
+// Linear local alignment over the portion within the contig.
+fn clip(score: &[i32], span: &Range<usize>, end: usize) -> Option<(i32, Range<usize>)> {
+    let mut best = None;
+    let mut left = span.start;
+    for right in left + MIN_ARM..=end.min(span.end) {
+        let start = right - MIN_ARM;
+        let cost = |i: usize| score[i] + CLIP_OPEN * i32::from(i > 0);
+        if cost(start) < cost(left) {
+            left = start;
         }
-        best
+        let score = score[right] - score[left] - ends(left..right, end);
+        if score > 0 && best.as_ref().is_none_or(|(s, _)| *s < score) {
+            best = Some((score, left..right));
+        }
     }
+    best
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,84 +338,101 @@ pub(super) fn resolve(
         return false;
     };
     let n = first.query.bases().len();
-    let profiles: Vec<_> = arms
-        .iter()
-        .map(|d| Profile::new(d, mode, reference))
-        .collect();
     let local = arms.iter().any(|d| d.local);
-    if !local {
-        for (d, p) in arms.iter().zip(&profiles) {
-            if let Some((score, r)) = p.clip(n)
-                && r.len() < n
-                && score > minimum
-            {
-                visit(score, &[piece(d, r.clone(), r)]);
+    let global = global_split(mode, reference.base_count());
+    let split = 2 * n as i32 - global;
+    let mut emit_clip = |d: &Diagonal<'_>, scores: &[i32], span: &Range<usize>| {
+        if let Some((score, r)) = clip(scores, span, n)
+            && r.len() < n
+            && score > minimum
+        {
+            visit(score, &[piece(d, r.clone(), r)]);
+        }
+    };
+    // Without an eligible junction only independent clips remain.
+    // Local rescue emits junctions only. A single diagonal cannot form
+    // a two-way split, but the DNA three-way pass may reuse it.
+    let triple =
+        !local && mode == AnalysisMode::Dna && n >= 3 * MIN_ARM && split - global > minimum;
+    if n < 2 * MIN_ARM || split <= minimum || (arms.len() == 1 && !triple) {
+        if !local && n > MIN_ARM {
+            let mut score = [0; super::MAX_BASES + 1];
+            for d in arms {
+                let span = cumulative_scores(d, mode, reference, &mut score);
+                emit_clip(d, &score, &span);
             }
         }
+        return false;
     }
-    let global = global_split(mode, reference.base_count());
-    // A junction costs the same wherever it lies.
-    let split = 2 * n as i32 - global;
-    if n >= 2 * MIN_ARM && split > minimum {
-        for (a, pa) in arms.iter().zip(&profiles) {
-            let Some(prefix) = pa.max_prefix else {
+    let profiles: Vec<_> = arms
+        .iter()
+        .map(|d| {
+            let p = Profile::new(d, mode, reference);
+            if !local {
+                emit_clip(d, &p.score, &p.span);
+            }
+            p
+        })
+        .collect();
+    for (a, pa) in arms.iter().zip(&profiles) {
+        let Some(prefix) = pa.max_prefix else {
+            continue;
+        };
+        for (b, pb) in arms.iter().zip(&profiles) {
+            let Some(suffix) = pb.max_suffix else {
                 continue;
             };
-            for (b, pb) in arms.iter().zip(&profiles) {
-                let Some(suffix) = pb.max_suffix else {
-                    continue;
-                };
-                if prefix + suffix - global <= minimum
-                    || (local && a.local == b.local)
-                    || a.query.arm.original_conversion() != b.query.arm.original_conversion()
-                    || (a.query.arm == b.query.arm
-                        && a.projected_start == b.projected_start
-                        && a.evidence == b.evidence)
+            if prefix + suffix - global <= minimum
+                || (local && a.local == b.local)
+                || a.query.arm.original_conversion() != b.query.arm.original_conversion()
+                || (a.query.arm == b.query.arm
+                    && a.projected_start == b.projected_start
+                    && a.evidence == b.evidence)
+            {
+                continue;
+            }
+            if let Some(j) = junction(pa, pb, n, global, MIN_ARM) {
+                // Guard the two bases beside each extremal breakpoint:
+                // chance matches can extend a bisulfite arm across a CpG.
+                // A contig boundary constrains how far the opposite arm
+                // could extend. Keep the representative CIGAR unchanged.
+                let guard = if mode == AnalysisMode::Dna { 0 } else { 2 };
+                let left = j.left - guard.min(j.left.saturating_sub(pb.span.start));
+                let right = j.fixed_right + guard.min(pa.span.end.saturating_sub(j.fixed_right));
+                // An internal run of microhomology can shift a junction
+                // without changing its score. Minimize worst displacement
+                // for display only when the central cut is itself optimal.
+                // Keep uncertainty over the full interval on both arms.
+                let mid = j.left.midpoint(j.fixed_right);
+                let (end, start) = if j.left == j.right
+                    && mid <= pa.span.end
+                    && pa.score[mid] >= MIN_ARM as i32
+                    && pb.score[n] - pb.score[mid] >= MIN_ARM as i32
+                    && pa.score[mid] + pb.score[n] - pb.score[mid] - global == j.score
                 {
-                    continue;
-                }
-                if let Some(j) = junction(pa, pb, n, global, MIN_ARM) {
-                    // Guard the two bases beside each extremal breakpoint:
-                    // chance matches can extend a bisulfite arm across a CpG.
-                    // A contig boundary constrains how far the opposite arm
-                    // could extend. Keep the representative CIGAR unchanged.
-                    let guard = if mode == AnalysisMode::Dna { 0 } else { 2 };
-                    let left = j.left - guard.min(j.left.saturating_sub(pb.span.start));
-                    let right =
-                        j.fixed_right + guard.min(pa.span.end.saturating_sub(j.fixed_right));
-                    // An internal run of microhomology can shift a junction
-                    // without changing its score. Minimize worst displacement
-                    // for display only when the central cut is itself optimal.
-                    // Keep uncertainty over the full interval on both arms.
-                    let mid = j.left.midpoint(j.fixed_right);
-                    let (end, start) = if j.left == j.right
-                        && mid <= pa.span.end
-                        && pa.score[mid] >= MIN_ARM as i32
-                        && pb.score[n] - pb.score[mid] >= MIN_ARM as i32
-                        && pa.score[mid] + pb.score[n] - pb.score[mid] - global == j.score
-                    {
-                        (mid, mid)
-                    } else {
-                        (j.left, j.right)
-                    };
-                    visit(
-                        j.score,
-                        &[piece(a, 0..end, 0..left), piece(b, start..n, right..n)],
-                    );
-                }
+                    (mid, mid)
+                } else {
+                    (j.left, j.right)
+                };
+                visit(
+                    j.score,
+                    &[piece(a, 0..end, 0..left), piece(b, start..n, right..n)],
+                );
             }
         }
     }
     // A strong internal DNA segment can leave two independently seeded
     // flanks. A two-way breakpoint cannot represent that placement. Extend
     // each end of the internal clip, paying for both additional origins.
-    if !local && mode == AnalysisMode::Dna && n >= 3 * MIN_ARM && split - global > minimum {
+    if triple {
         // Budget triple junction evaluations before scoring, independently
         // of the number or score of the already measured two-piece paths.
         let mut triples = crate::mapper::policy::scaled(64, 4);
         for (mid, pm) in arms.iter().zip(&profiles) {
-            let Some((_, r)) = pm.clip(n) else { continue };
-            if r.start < MIN_ARM || n - r.end < MIN_ARM || r.len() < MIN_ARM {
+            let Some((_, r)) = clip(&pm.score, &pm.span, n) else {
+                continue;
+            };
+            if r.start < MIN_ARM || n - r.end < MIN_ARM {
                 continue;
             }
             let middle = pm.score[r.end] - pm.score[r.start];
@@ -614,6 +642,29 @@ mod tests {
             assert_eq!(clip.pieces[0].read, 0..32);
             assert_eq!(ends(clip.pieces[0].read.clone(), 64), 6);
         }
+    }
+
+    #[test]
+    fn clip_only_pass_keeps_input_order_and_strict_floor() {
+        let reference = reference(&[b'A'; 96]);
+        let q = query(OT, &[[b'A'; 24].as_slice(), &[b'G'; 8]].concat());
+        let mut arms = [verify(&reference, &q, 48), verify(&reference, &q, 0)];
+        let clips = |arms: &[Diagonal<'_>], minimum| {
+            let mut result = Vec::new();
+            let limited = super::resolve(
+                &reference,
+                AnalysisMode::MethDirectional,
+                arms,
+                minimum,
+                |score, pieces| result.push((score, pieces[0].start, pieces[0].read.clone())),
+            );
+            assert!(!limited);
+            result
+        };
+        assert_eq!(clips(&arms, 41), [(42, 48, 0..24), (42, 0, 0..24)]);
+        assert!(clips(&arms, 42).is_empty());
+        arms[1].local = true;
+        assert!(clips(&arms, 41).is_empty());
     }
 
     #[test]

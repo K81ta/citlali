@@ -971,6 +971,27 @@ fn a_shorter_alignment_on_the_same_diagonal_still_disputes_the_last_cycle() {
 }
 
 #[test]
+fn optional_seed_join_counts_leave_sparse_placements_unchanged() {
+    let template = random(160);
+    let fixture = Fixture::new(&template);
+    let ctx = fixture.context(AnalysisMode::Dna);
+    let batch = adapter_pair(&template[..75], &rc(&template[85..]));
+    let raw = batch.fragment(0).unwrap();
+    let mut pipeline = Pipeline::default();
+    let mut jobs = [false, true].map(|_| Job::new(raw, ctx.interpreter.interpret(raw)));
+    pipeline.search(&mut jobs, ctx).unwrap();
+    let [untracked, tracked] = jobs;
+    let mut off = Events::default();
+    let mut on = Events::new(true);
+    let a = pipeline.finish(untracked, ctx, 10, &mut off).unwrap();
+    let b = pipeline.finish(tracked, ctx, 10, &mut on).unwrap();
+    assert!(!a.as_record().search_limited);
+    assert_eq!(off.joined, None);
+    assert_eq!(on.joined, Some(true));
+    assert_eq!(a.as_record(), b.as_record());
+}
+
+#[test]
 fn separated_repeat_lists_have_a_unique_joint_placement_in_both_orders() {
     let raw = random(160);
     let mut filler = Vec::new();
@@ -1011,10 +1032,12 @@ fn separated_repeat_lists_have_a_unique_joint_placement_in_both_orders() {
                 pipeline
                     .search(std::slice::from_mut(&mut job), ctx)
                     .unwrap();
-                let mut events = Events::default();
+                let mut events = Events::new(true);
                 let placement = pipeline.finish(job, ctx, 10, &mut events).unwrap();
                 let record = placement.as_record();
-                assert!(events.long_postings && events.joined && record.search_limited);
+                assert!(
+                    events.long_postings && events.joined == Some(true) && record.search_limited
+                );
                 assert_eq!(record.sources.len(), 1);
                 let src = &record.sources[0];
                 assert_eq!(f.reference.contigs()[src.contig_id as usize].name, "truth");
