@@ -1,21 +1,26 @@
 function coveragePlot(details) {
   const hist = details.site_depth_histogram;
-  const keys = bins(hist);
-  const denominator = 2 * details.cpg_coverage.reference_cpgs;
-  let running = 0;
-  const covered = keys.map((_, i) => (running += hist[keys[keys.length - i - 1]] || 0)).reverse();
   let view = 0;
   const range = histogramWindow(byId("depth"), hist, "×", () => draw(view));
+  const keys = range.bins;
+  const denominator = 2 * details.cpg_coverage.reference_cpgs;
+  let running = 0;
+  const covered = new Array(keys.length);
+  for (let i = keys.length - 1; i >= 0; i--) {
+    running += hist[keys[i]] || 0;
+    covered[i] = running;
+  }
   const show = workspace(byId("depth"), "cpg-depth");
   const draw = (cumulative) =>
     show(() => {
       view = cumulative;
       if (!range.total) return [];
-      const values = keys.map((k, i) =>
-        cumulative ? ratio(covered[i], denominator) : hist[k] || 0,
-      );
       const end = range.end();
-      const data = keys.filter((k) => k <= end).map((k, i) => [k, values[i]]);
+      const data = [];
+      for (const [i, k] of keys.entries()) {
+        if (k > end) break;
+        data.push([k, cumulative ? ratio(covered[i], denominator) : hist[k] || 0]);
+      }
       return [
         {
           caption: [cumulative ? "Reference CpG cytosines covered at or above depth" : "CpG depth"],
@@ -24,7 +29,7 @@ function coveragePlot(details) {
             max: end + 0.5,
             x: "Depth (×)",
             y: cumulative
-              ? percentAxis(Math.min(100, 5 * niceStep(maximum(values) / 5)))
+              ? percentAxis(Math.min(100, 5 * niceStep(ratio(covered[0], denominator) / 5)))
               : axis("CpG cytosines", undefined, true),
             series: [
               cumulative
