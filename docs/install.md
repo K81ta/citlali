@@ -50,6 +50,12 @@ Record the Git commit for a development build. Multiple commits can report the s
 
 ## Size a workstation or cluster job
 
+For a full human library, budget for disk space as well as memory. In a run of [HG002 WGBS SRR13051103](https://www.ebi.ac.uk/ena/browser/view/SRR13051103) with CITLALI `c11c6cc`, the original 57,642,732 pairs occupied 7.88 GB as compressed FASTQ. Preparing GRCh38 with both the methylation and ordinary DNA indexes took 8.61 GB on disk. The temporary files reached 17.02 GB at the largest sampled point. The final BAM, index, fragment archive, coverage tables and reports together took 17.61 GB. Temporary space varies with the library and the requested outputs. Allow room for the temporary and final files to overlap.
+
+We tested that workload on a larger Linux host with a 13 GiB memory limit for the job, including the file cache, and swap disabled. That leaves about 2 GB for the system on a 16 GB PC. Reference preparation and mapping from raw FASTQ both completed after clearing the relevant files from cache. The static Linux build used 16 mapping threads and reached 6.65 GB peak resident memory during mapping. Total memory charged to the job reached the limit as the cache filled. Use the scheduler's memory accounting as well as peak RSS to decide how many jobs to run together.
+
+### Earlier measurements for individual indexes
+
 The following measurements come from the [PR #370 benchmark](https://github.com/K81ta/citlali/pull/370) at commit `ac130e1` on an AMD Ryzen 9 9950X. Each row describes a reference prepared for one mode. Disk includes the prepared reference and index. Peak resident memory (RSS) and disk use decimal GB.
 
 | Reference and mode | Disk | Prepare peak RSS | Prepare, 16 threads | 4 threads | 1 thread | Map peak RSS |
@@ -61,7 +67,7 @@ The following measurements come from the [PR #370 benchmark](https://github.com/
 
 Preparation ran once per thread count. Mapping used 100,000 read pairs per library and a 12 GB memory budget. The human samples were WGBS and ordinary DNA. The mouse methylation runs used PBAT libraries with the same index used for WGBS.
 
-These workloads fit comfortably on a 16 GB machine. Allow extra disk space for FASTQs, results and temporary sorting files. Test a representative sample before scheduling several jobs per node. [Resource settings](troubleshooting.md#size-a-cluster-job) let you limit each job separately.
+Test a representative sample before scheduling several jobs per node. [Resource settings](troubleshooting.md#size-a-cluster-job) let you limit each job separately.
 
 ## Upgrade a prepared reference
 
