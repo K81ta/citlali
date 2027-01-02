@@ -14,3 +14,49 @@ trim-galore = "==2.7.0"
 art = "==2016.06.05"
 mason = "==2.0.13"
 perl = ">=5.38"
+
+# Keep legacy runtimes and incompatible HTSlib versions out of the portable suite.
+[feature.panel]
+platforms = ["linux-64"]
+
+[feature.panel.dependencies]
+python = ">=3.11"
+samtools = "==1.24"
+bwameth = "==0.2.10"
+bwa = "==0.7.19"
+minibwa = "==0.7"
+methyldackel = "==0.6.2"
+abismal = "==3.3.0"
+dnmtools = "==1.5.1"
+bwa-mem2 = "==2.3"
+hisat-3n = "==0.0.3"
+fastp = "==1.4.0"
+cutadapt = "==5.2"
+adapterremoval = "==3.0.2"
+
+[feature.gembs]
+platforms = ["linux-64"]
+[feature.gembs.dependencies]
+gembs = "==3.5.5_IHEC"
+setuptools = "<81"
+
+[feature.bsbolt]
+platforms = ["linux-64"]
+[feature.bsbolt.dependencies]
+python = "3.10.*"
+setuptools = "<81"
+[feature.bsbolt.pypi-dependencies]
+bsbolt = "==1.6.1"
+
+[feature.bsmap]
+platforms = ["linux-64"]
+[feature.bsmap.dependencies]
+bsmap = "==2.90"
+samtools = "==0.1.19"
+python = "2.7.*"
+
+[environments]
+panel = { features = ["panel"], no-default-feature = true }
+gembs = { features = ["gembs"], no-default-feature = true }
+bsbolt = { features = ["bsbolt"], no-default-feature = true }
+bsmap = { features = ["bsmap"], no-default-feature = true }

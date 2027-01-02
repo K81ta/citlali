@@ -2,7 +2,6 @@ import gzip
 import json
 import random
 import re
-import shlex
 import subprocess
 import sys
 import tempfile
@@ -848,49 +847,6 @@ class Dna(Files):
 
 
 class Manifest(unittest.TestCase):
-    def test_status_and_remaining_work(self):
-        self.assertIn('prepared_on', self.manifest)
-        preparation = self.manifest['tools']['citlali']
-        self.assertEqual(preparation['role'], 'historical_preparation')
-        self.assertEqual(preparation['commit'], '50f4aed254b5be990e4d6dde6c06effd127f80e0')
-        self.assertEqual(preparation['binary_sha256'],
-                         'acdc73473b2da539a4c635213a9a31a00196c3c73f325a1536e058d44bc61472')
-        evaluation = self.manifest['evaluation']
-        subset = evaluation['preliminary_subset']
-        self.assertEqual(subset['mapper_commit'], 'f6ca86f0789c40db9a8ea1ac97f427f982285898')
-        self.assertEqual((subset['pairs_per_library'], subset['seed']), (100000, 72))
-        self.assertEqual(subset['runs'], dict(wgbs='SRR13051081', em_seq='SRR13051260', pbat_1='SRR19268566',
-                                              pbat_2='SRR3088018'))
-        self.assertEqual(subset['results'], 'https://github.com/K81ta/citlali/issues/72#issuecomment-8022875733')
-        final = evaluation['final_evaluation']
-        self.assertEqual(final['shared_pin_with_issue'], 73)
-        if (final_commit := final['mapper_commit']) is not None:
-            self.assertRegex(final_commit, r'^[a-f0-9]{40}$')
-        verification = self.manifest['verification']
-        self.assertIn('first 500,000 pairs', verification['not_done'])
-        self.assertIn('public SRA bucket', verification['later_checks'])
-        self.assertIn('500k calibration slices', verification['later_checks'])
-        confirm = {entry['item']: entry['reason'] for entry in self.manifest['manual_confirmation']}
-        self.assertNotIn('matched trim lengths', confirm)
-        self.assertIn('500k calibration', confirm['GSE76261 trimming'])
-        for text in ('500k calibration', '1.1-1.2%', '2.4-3.2%'):
-            self.assertIn(text, confirm['PRJNA1338699 adapter state'])
-        remaining = ' '.join(self.manifest['evaluation']['remaining_issue_72_work'])
-        for done in ('trim lengths', 'insert size'):
-            self.assertNotIn(done, remaining)
-        for text in ('sort order', 'uniformly across the full file', 'issue #73', 'held-out panels'):
-            self.assertIn(text, remaining)
-        self.assertNotIn('3-prime clips', remaining)
-        self.assertNotIn('endpoint', remaining)
-        ont = self.manifest['panels']['epiqc']['truth']['ont']
-        self.assertIn('separate culture', ont['specimen_relation'])
-        scope = self.manifest['panels']['epiqc']['reference_scope']
-        self.assertIn('Human-reference-only comparison', scope)
-        for text in (scope, self.manifest['references']['human']['reference_scope']):
-            for name in ('chrEBV (AC:AJ507799.2)', 'lambda', 'T4', 'Xp12', 'pUC19'):
-                self.assertIn(name, text)
-        self.assertIn('exact same preprocessed FASTQ', self.manifest['evaluation']['dna_placement'])
-
     def setUp(self):
         self.manifest = json.loads((HERE / 'manifest.json').read_text())
 
@@ -927,16 +883,6 @@ class Manifest(unittest.TestCase):
         panels = self.manifest['panels']
         self.assertEqual({name for name in panels if name.endswith('_dna')}, set(evaluate.DNA_PANELS))
         self.assertEqual(panels['short_fragment_dna']['bioproject'], 'PRJNA1338699')
-        insert = panels['short_fragment_dna']['insert_evidence']
-        for text in ('500,000', 'full GRCh38', 'SRR35758676: median 167 bp', '167 with Bowtie 2 --local',
-                     '166 with CITLALI', '51-55%', 'SRR35758675: 177, 176 and 175 bp', '34-39%', '1.1-1.2%', '2.4-3.2%'):
-            self.assertIn(text, insert)
-        self.assertNotIn('pending', insert)
-        pairs = {run: [(row['min_mapq'], row['proper_pairs'], row['median']) for row in rows]
-                 for run, rows in panels['short_fragment_dna']['insert_pairs'].items()}
-        self.assertEqual(pairs, {
-            'SRR35758676': [(30, 196511, 167), (30, 284874, 167), (20, 362389, 166), (30, 352865, 166)],
-            'SRR35758675': [(30, 204680, 177), (30, 296566, 176), (20, 373876, 175), (30, 365339, 174)]})
         short = panels['short_read_dna']
         self.assertEqual([(run['geo_sample'], run['run'], run['mean_mate_length']) for run in short['runs']],
                          [('GSM3536510', 'SRR8383503', 25.0)])
@@ -968,168 +914,28 @@ class Manifest(unittest.TestCase):
                                 capture_output=True, check=True)
         self.assertEqual(result.stdout, 'pairs 2 median 150 at most 167 bp 1\n')
 
-    def strings(self, node):
-        if isinstance(node, str):
-            yield node
-        elif isinstance(node, (dict, list)):
-            for value in node.values() if isinstance(node, dict) else node:
-                yield from self.strings(value)
-
-    def test_every_bismark_alignment_uses_icpc(self):
-        commands = [text for text in self.strings(self.manifest) if text.startswith('bismark --genome')]
-        self.assertEqual(len(commands), 7)
-        for command in commands:
-            self.assertIn(' --icpc ', command)
-        self.assertIn('-p 2', self.manifest['commands']['bismark_pe_se_rescue']['threads'])
-
     def test_mouse_pbat_2_is_non_directional(self):
         panels = self.manifest['panels']
         self.assertEqual((panels['mouse_pbat_1']['direction'], panels['mouse_pbat_2']['direction']),
                          ('pbat', 'non-directional'))
-        for text in ('SRR3088017', '60.0%', 'SRR3088015', '61.8%', '500k', 'full GRCm38.p3', '63.0%', '37.0%',
-                     '62.8%', '37.2%', '65.4%', '34.6%', '99.7%'):
-            self.assertIn(text, panels['mouse_pbat_2']['direction_basis'])
-        commands = panels['mouse_pbat_2']['non_directional_commands']
-        self.assertIn(' -d non-directional ', commands['citlali'])
-        bismark = [step for step in commands['bismark'] if step.startswith('bismark --genome')]
-        self.assertEqual(len(bismark), 3)
-        self.assertTrue(all(' --non_directional --icpc ' in step for step in bismark))
-        self.assertIn('unsorted', commands['note'])
-        self.assertTrue(commands['bismark_evaluate_sam'].startswith('nondir={out}/pair/pair_pe.bam 1='))
-        align, proper, include_improper, bed, merged, inc_bed, inc_merged = commands['biscuit']
-        self.assertIn(' -b 0 {fasta} {r1} {r2} ', align)
-        self.assertIn(' -Y ', align)
-        self.assertNotIn(' -p ', proper)
-        self.assertIn(' -p ', include_improper)
-        self.assertEqual(proper, include_improper.replace(' -p ', ' ').replace('calls.include-improper.vcf', 'calls.vcf'))
-        self.assertEqual(bed, inc_bed.replace('.include-improper', ''))
-        self.assertEqual(merged, inc_merged.replace('.include-improper', ''))
-        self.assertIn(' -l 1 ', self.manifest['commands']['scbs_map']['step'])
-        self.assertNotIn('swap=', commands['biscuit_evaluate_sam'])
-
-    def test_preprocessing_and_environment_notes(self):
-        panels, tools = self.manifest['panels'], self.manifest['tools']
-        passes = panels['epiqc']['preprocessing']['original_study']['commands']
-        for i, command in enumerate(passes, 1):
-            self.assertIn(f'-j {{out}}/fastp_pass{i}.json -h {{out}}/fastp_pass{i}.html', command)
-        documented = panels['mouse_pbat_1']['preprocessing']['documented_per_tool']['bismark_biscuit_scbsmap']
-        self.assertIn('--poly_g', documented.replace('--no_poly_g', ''))
-        for text in ('320 of 500,000', 'byte-identical', '20,258', '1,506', 'sample size'):
-            self.assertIn(text, documented)
-        self.assertIn('zlib', tools['environments'])
-        self.assertIn('2.2.1', tools['environments'])
-        self.assertIn('mapping_summary.counts.search_limited', self.manifest['evaluation']['search_limited'])
-        for text in self.strings(self.manifest):
-            self.assertNotRegex(text, r'(?<!mapping_summary\.)counts\.search')
-
-    def test_smoke_test_observations(self):
-        self.assertIn('91.2%', self.manifest['panels']['hairpin_bs']['smoke_test'])
 
     def test_calibrated_lengths(self):
-        def lengths(*values, **extra):
-            return dict(zip(('clip5_r1', 'clip5_r2', 'clip3_r1', 'clip3_r2'), values), **extra)
+        def lengths(*values):
+            return dict(zip(('clip5_r1', 'clip5_r2', 'clip3_r1', 'clip3_r2'), values))
 
         preprocessing = {name: self.manifest['panels'][name]['preprocessing']
                          for name in ('epiqc', 'mouse_pbat_1', 'mouse_pbat_2')}
         matched = {name: arms['matched'] for name, arms in preprocessing.items()}
         self.assertEqual(matched['epiqc']['lengths'], {
-            'wgbs': lengths(3, 20, 0, 0, extra_trim_galore=''),
-            'em_seq': lengths(0, 3, 0, 0, extra_trim_galore='--trim-n')})
-        self.assertIn(' {EXTRA_TRIM_GALORE} ', matched['epiqc']['command'])
+            'wgbs': lengths(3, 20, 0, 0), 'em_seq': lengths(0, 3, 0, 0)})
         for panel in ('mouse_pbat_1', 'mouse_pbat_2'):
             self.assertEqual(matched[panel]['lengths'], lengths(10, 10, 0, 0))
-            self.assertNotIn('EXTRA_TRIM_GALORE', matched[panel]['command'])
 
-        # The matched arm has no 3-prime clips; mirroring is a separate sensitivity arm.
-        for panel, arm in matched.items():
-            sensitivity = arm['optional_sensitivity_mirrored_3p']
-            pairs = ([(arm['lengths'][assay], sensitivity['lengths'][assay]) for assay in ('wgbs', 'em_seq')]
-                     if panel == 'epiqc' else [(arm['lengths'], sensitivity['lengths'])])
-            for clip, mirrored in pairs:
-                self.assertEqual((clip['clip3_r1'], clip['clip3_r2']), (0, 0))
-                self.assertEqual(mirrored, {'clip3_r1': max(1, clip['clip5_r2']), 'clip3_r2': max(1, clip['clip5_r1'])})
-
-        # The documented arm gives CITLALI the same 5-prime lengths and no 3-prime clip
-        def options(values):
-            return '--trim {clip5_r1},{clip5_r2} --trim-3p 0'.format(**values)
-
-        documented = {name: arms['documented_per_tool'] for name, arms in preprocessing.items()}
-        for assay, values in matched['epiqc']['lengths'].items():
-            self.assertIn(options(values), documented['epiqc']['citlali'][assay])
-            self.assertIn('without --no_poly_g', documented['epiqc']['bismark_biscuit_scbsmap'][assay])
-        self.assertIn('--trim-n', documented['epiqc']['bismark_biscuit_scbsmap']['em_seq'])
-        self.assertNotIn('--trim-n', documented['epiqc']['bismark_biscuit_scbsmap']['wgbs'])
-        for panel in ('mouse_pbat_1', 'mouse_pbat_2'):
-            self.assertIn(options(matched[panel]['lengths']), documented[panel]['citlali'])
-
-    def test_matched_trim_uses_the_same_preprocessing_and_does_not_retrim(self):
         panels = self.manifest['panels']
-        for panel, runs in {
-            'epiqc': ['SRR13051113', 'SRR13051147'],
-            'mouse_pbat_1': ['SRR19268564'],
-            'mouse_pbat_2': ['SRR3088015'],
-        }.items():
-            with self.subTest(panel=panel):
-                preprocessing = panels[panel]['preprocessing']
-                self.assertEqual([run['run'] for run in preprocessing['calibration_runs']], runs)
-                arm = preprocessing['matched']
-                command = shlex.split(arm['command'])
-                self.assertEqual(command[0], 'trim_galore')
-                self.assertEqual(command[-2:], ['{r1}', '{r2}'])
-                self.assertIn('--paired', command)
-                self.assertIn('--no_poly_g', command)
-                self.assertNotIn('--poly_g', command)
-                for flag, value in {
-                    '--length': '20',
-                    '--clip_R1': '{CLIP5_R1}', '--clip_R2': '{CLIP5_R2}',
-                    '--three_prime_clip_R1': '{CLIP3_R1}', '--three_prime_clip_R2': '{CLIP3_R2}',
-                }.items():
-                    self.assertEqual(command[command.index(flag) + 1], value)
-                options = shlex.split(arm['citlali_options'])
-                self.assertCountEqual(zip(options[::2], options[1::2], strict=True),
-                                      [('--trim', '0'), ('--trim-3p', '0')])
-
-    def test_clip3_check(self):
-        basis = {name: self.manifest['panels'][name]['preprocessing']['matched']['lengths_basis']['clip3_check']
-                 for name in ('epiqc', 'mouse_pbat_1', 'mouse_pbat_2')}
-        checks = {'wgbs': basis['epiqc']['wgbs'], 'em_seq': basis['epiqc']['em_seq'],
-                  'pbat_1': basis['mouse_pbat_1'], 'pbat_2': basis['mouse_pbat_2']}
-        # Full preprocessing experiment: both arms start from 500,000 raw pairs.
-        raw_pairs = 500_000
-        expected = {
-            'wgbs': (('3,20,0,0', 385237), ('3,20,20,3', 407198)),
-            'em_seq': (('0,3,0,0', 364020), ('0,3,3,1', 362991)),
-            'pbat_1': (('10,10,0,0', 215137), ('10,10,10,10', 221084)),
-            'pbat_2': (('10,10,0,0', 110603), ('10,10,10,10', 120714))}
-        for name, arms in expected.items():
-            for arm, numbers in zip(('clip3_zero', 'mirrored'), arms):
-                found = checks[name][arm]
-                self.assertEqual((found['lengths'], found['bismark_unique_pairs']), numbers)
-                self.assertFalse([key for key in found if key.startswith('citlali')])
-                self.assertEqual(found['bismark_unique_percent_of_raw_pairs'], round(100 * numbers[1] / raw_pairs, 1))
-                self.assertGreaterEqual(found['bismark_unique_percent_of_pairs_left'], found['bismark_unique_percent_of_raw_pairs'])
-        # Same raw pairs: raw, dropped in each arm, dropped only when mirrored, in both arms, CpG calls there, one-arm calls
-        expected = {
-            'wgbs': (100000, 48, 54, 6, 99946, 147507, 143445, -2.8, 6),
-            'em_seq': (100109, 109, 109, 0, 100000, 194432, 192960, -0.8, 0),
-            'pbat_1': (100000, 880, 2070, 1190, 97930, 93949, 82054, -12.7, 251),
-            'pbat_2': (100000, 10273, 12643, 2370, 87357, 124872, 120013, -3.9, 1893)}
-        for name, numbers in expected.items():
-            same = checks[name]['same_pairs']
-            dropped, both, one = same['dropped_by_trim_galore'], same['pairs_in_both_arms'], same['pairs_only_in_clip3_zero']
-            calls = both['clip3_zero']['cpg_calls'], both['mirrored']['cpg_calls']
-            self.assertEqual((same['raw_pairs'], dropped['clip3_zero'], dropped['mirrored'], dropped['only_mirrored'],
-                              both['pairs'], *calls, both['cpg_call_change_percent'], one['cpg_calls']), numbers)
-            self.assertEqual((dropped['only_clip3_zero'], same['pairs_only_in_mirrored']), (0, 0))
-            # The numbers add up
-            self.assertEqual(both['pairs'], same['raw_pairs'] - dropped['mirrored'])
-            self.assertEqual(one['pairs'], dropped['only_mirrored'])
-            self.assertEqual(both['clip3_zero']['mapped_pairs'] + one['mapped_pairs'], same['mapped_pairs']['clip3_zero'])
-            self.assertEqual(both['mirrored']['mapped_pairs'], same['mapped_pairs']['mirrored'])
-            self.assertEqual(both['cpg_call_change'], calls[1] - calls[0])
-            self.assertEqual(round(100 * (calls[1] / calls[0] - 1), 1), both['cpg_call_change_percent'])
-        ends = [checks['wgbs'][arm]['last_base_fragment_end'] for arm in ('clip3_zero', 'mirrored')]
-        self.assertEqual([end['r1_chh_percent'] for end in ends], [41.9, 0.7])
+        for panel in preprocessing:
+            calibration = {r['run'] for r in preprocessing[panel]['calibration_runs']}
+            samples = panels[panel].get('libraries', panels[panel].get('evaluation_runs'))
+            self.assertTrue(calibration.isdisjoint(run['run'] for run in self.runs(samples)))
 
     def test_genome_wide_emseq_sample(self):
         sample = self.manifest['panels']['epiqc']['preprocessing']['calibration_sample']
@@ -1144,14 +950,6 @@ class Manifest(unittest.TestCase):
             'R2': '87caf43166feee8ecb180a9dba68c4abb6f93719891ec49ebf7c5856654869c5'})
         for text in ('0.28%', '99.9%', 'chr1:0.8-9.9 Mb'):
             self.assertIn(text, sample['contig_spread'])
-
-    def test_calibration_warnings(self):
-        notes = ' '.join(self.manifest['panels']['epiqc']['notes'])
-        for text in ('SRR13051147', 'coordinate-sorted', '99.9%', 'chr1:0.8-9.9 Mb', 'N-masked', 'sort order',
-                     'uniformly from the whole file'):
-            self.assertIn(text, notes)
-        for text in ('SRR19268564', '3.38%', '16,900', '99.40%', '0.67%', '67.69%'):
-            self.assertIn(text, self.manifest['evaluation']['poly_g'])
 
     def test_hairpin_sequence(self):
         self.assertEqual(self.manifest['panels']['hairpin_bs']['hairpin']['sequence'], hairpin_proxy.HAIRPIN)

@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from compare import aligned_bases, load_calls
+from scoring import aligned_bases, load_calls
 from simulate import revcomp
 
 
@@ -55,3 +55,40 @@ class SoftClippedSplit(unittest.TestCase):
                 if include_improper:
                     expected.update({('A', 10, 'M'): 1, ('B', 16, 'U'): 1, ('B', 105, 'M'): 1})
                 self.assertEqual(load_calls(d / 'calls.bed'), expected)
+
+
+class Matrix(unittest.TestCase):
+    def test_protocol_eligibility(self):
+        from compare import workflows
+
+        def tools(name, paired=True, suite='main'):
+            return {t for t, _ in workflows(name, paired, suite)}
+
+        self.assertEqual(tools('wgbs'), tools('em-seq'))
+        self.assertEqual(tools('pbat'), tools('wgbs'))
+        self.assertEqual(tools('pbat-mixed'), tools('wgbs-mixed'))
+        self.assertEqual(tools('pbat') - tools('pbat', False), {'bwa-meth', 'minibwa'})
+        self.assertEqual(tools('pbat', False), tools('pbat-mixed'))
+        self.assertEqual(tools('wgbs', suite='trimmers'), {'bismark', 'minibwa'})
+        self.assertEqual(tools('pbat-mixed', suite='trimmers'), {'bismark'})
+        self.assertEqual(tools('rrbs', suite='trimmers'), set())
+        self.assertEqual({t for _, t in workflows('rrbs', True, 'main')}, {'trim-galore'})
+        self.assertEqual(tools('dna'), {'citlali', 'minibwa-dna', 'bwa-mem2', 'bowtie2'})
+
+    def test_native_count_coordinates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'calls'
+            for fmt, line in (
+                ('coverage', 'chr 11 11 60 3 2'),
+                ('bedgraph', 'track type=bedGraph\nchr 10 11 60 3 2'),
+                ('cgmap', 'chr C 11 CG CG 0.6 3 5'),
+                ('methratio', 'chr pos strand context ratio eff C CT\nchr 11 + CG 0.6 5 3 5'),
+                ('dnmtools', 'chr 10 + CpG 0.6 5'),
+            ):
+                with self.subTest(fmt=fmt):
+                    path.write_text(line + '\n')
+                    self.assertEqual(load_calls(path, fmt), {('chr', 10, 'M'): 3, ('chr', 10, 'U'): 2})
+            path.write_text('Contig Pos0 Pos1 Ref Call Flags Meth non_conv conv\n'
+                            'chr 10 11 C C . . 3 0\nchr 12 13 G G . . 0 2\n'
+                            'chr 21 22 T C . . 0 1\nchr 23 24 G G . . 1 0\n')
+            self.assertEqual(load_calls(path, 'mextr'), {('chr', 10, 'M'): 3, ('chr', 11, 'U'): 2})

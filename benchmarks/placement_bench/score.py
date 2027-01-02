@@ -1012,12 +1012,21 @@ def bismark_calls(paths):
 
 
 def read_bismark(run, truths):
-    kept = group_alignments(sorted(run.glob('*/dedup.deduplicated.bam')), truths)
-    everything = [p for p in sorted(run.glob('*/*.bam')) if p.name != 'dedup.deduplicated.bam']
+    # The protocol runner writes a single alignment directly under run.
+    # A separate paired-end rescue experiment has one subdirectory per arm.
+    arms = [run] if any(run.glob('*.bam')) else sorted(path for path in run.iterdir() if path.is_dir())
+    everything, calls, discarded = [], [], {}
+    for arm in arms:
+        dedup = arm / 'dedup.deduplicated.bam'
+        originals = [p for p in arm.glob('*.bam') if p != dedup]
+        everything.extend(originals)
+        calls.extend(bismark_calls(sorted(arm.glob('CpG_*.txt.gz'))))
+        if dedup.exists():
+            kept = group_alignments([dedup], truths)
+            discarded.update((a.name, None) for path in originals for a in read_bam(path) if a.name not in kept)
     if not everything:
         raise FileNotFoundError(f'no Bismark BAM in {run}')
-    discarded = {a.name: None for path in everything for a in read_bam(path) if a.name not in kept}
-    return group_alignments(everything, truths), list(bismark_calls(sorted(run.glob('*/CpG_*.txt.gz')))), discarded
+    return group_alignments(everything, truths), calls, discarded
 
 
 def epibed_calls(path, reference_strand):
@@ -1044,12 +1053,12 @@ def pileup_totals(path, reference_strand):
     return totals
 
 
-def make_epibed(run, fasta, pbat):
+def make_epibed(run, fasta):
     """Extract the epiBED with the filters that `../compare.py` gives to `biscuit pileup`."""
     snps, out = run / 'snp.bed', run / 'epiread.bed'
     with open(snps, 'w') as target:
         subprocess.run(['biscuit', 'vcf2bed', '-t', 'snp', run / 'calls.vcf'], stdout=target, check=True)
-    subprocess.run(['biscuit', 'epiread', '-@', '2', '-5', '0', '-3', '0', *(['-p'] if pbat else []), '-B', snps,
+    subprocess.run(['biscuit', 'epiread', '-@', '2', '-5', '0', '-3', '0', '-B', snps,
                     '-o', out, fasta.path, run / 'marked.bam'], check=True)
     return out
 
@@ -1062,7 +1071,7 @@ def read_biscuit(run, truths, fasta):
     alignments = group_alignments([run / 'marked.bam'], truths)
     epibed = run / 'epiread.bed'
     if not epibed.exists():
-        make_epibed(run, fasta, next(iter(truths.values())).row['mode'] == 'pbat')
+        make_epibed(run, fasta)
     calls, totals = list(epibed_calls(epibed, strand)), pileup_totals(run / 'calls.bed', strand)
     sums = Counter(((c.contig, c.position, c.strand), c.state) for c in calls)
     difference = sum(abs(sums[k] - totals[k]) for k in sums.keys() | totals.keys())
