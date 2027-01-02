@@ -112,6 +112,8 @@ jobs:
           key: ${{ runner.os }}-docs-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-docs-${{ env.RUSTUP_TOOLCHAIN }}-
+      - name: Test the benchmark matrix and scoring
+        run: python3 -m unittest discover -s benchmarks -v
       - name: Test the real-data validation scripts
         run: python3 -m unittest discover -s benchmarks/real_validation -v
       - name: Test the third-party license bundler

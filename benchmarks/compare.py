@@ -1,260 +1,267 @@
 #!/usr/bin/env python3
-"""Run CITLALI, Bismark and BISCUIT on simulated reads and score them against the truth."""
+"""Run fixed comparisons on simulated panels or a real FASTQ library."""
 
 import argparse
-import gzip
+import csv
+import hashlib
+import json
 import os
 import shlex
+import shutil
 import subprocess
-from collections import Counter
+import sys
+import time
 from pathlib import Path
 
-from simulate import CONDITIONS, load_fasta, open_text, revcomp, write_panel
+import aligners
+import other_callers
+from scoring import observations, score
+from simulate import CONDITIONS, load_fasta, open_text, write_panel
+from trimming import trim
 
-TOOLS = ('citlali', 'bismark', 'biscuit')
+HERE = Path(__file__).resolve().parent
+DIRECTIONS = {name: v[0] for name, v in CONDITIONS.items()} | {'em-seq': 'directional', 'dna': 'dna'}
+DEFAULTS = ('wgbs', 'wgbs-mixed', 'pbat', 'pbat-mixed', 'rrbs')
+COMMON = ('citlali', 'bismark', 'biscuit', 'bsbolt', 'abismal', 'gembs', 'bsmap', 'hisat-3n')
+DIRECTIONAL = ('bwa-meth', 'minibwa')
+DNA = ('citlali', 'bwa-mem2', 'bowtie2', 'minibwa-dna')
+TRIMMERS = ('trim-galore', 'cutadapt', 'fastp', 'adapterremoval', 'none')
+SWAP = ('biscuit', 'bsbolt', 'bsmap', *DIRECTIONAL)
+ISOLATED = ('bsbolt', 'gembs', 'bsmap')
+ENVS = HERE / '.pixi/envs'
 
 
-class Runner:
-    """Run shell command lines and keep them, with their messages, in one log."""
-
-    def __init__(self, log):
-        self.log = log
-
-    def __call__(self, command):
-        with open(self.log, 'a') as log:
-            print(f'$ {command}', file=log, flush=True)
-            subprocess.run(['bash', '-o', 'pipefail', '-ec', command], stdout=log, stderr=log, check=True)
+def workflows(library, paired, suite):
+    """Declare eligibility independently of which executables happen to be installed."""
+    direction = DIRECTIONS[library]
+    if direction == 'dna':
+        return [(tool, 'raw') for tool in DNA] if suite == 'main' else []
+    tools = COMMON
+    if direction == 'directional' or (direction == 'pbat' and paired):
+        tools += DIRECTIONAL
+    if suite == 'trimmers':
+        if library == 'rrbs':
+            return []
+        return [(tool, trimmer) for tool in ('bismark', 'minibwa') if tool in tools for trimmer in TRIMMERS]
+    rows = [(tool, 'trim-galore') for tool in tools]
+    if library != 'rrbs':
+        rows.insert(0, ('citlali', 'internal'))
+    return rows
 
 
 def q(*paths):
-    return ' '.join(shlex.quote(str(path)) for path in paths)
+    return shlex.join(map(str, paths))
 
 
-def prepare(sh, citlali, reference, index, threads, tools):
-    (index / 'fasta').mkdir(parents=True)
-    fasta = index / 'fasta/reference.fa'
-    with open_text(reference) as source, open(fasta, 'w') as target:
-        target.writelines(source)
-    if 'citlali' in tools:
-        sh(f'{q(citlali)} prepare {q(fasta)} -i meth -t {threads} -o {q(index / "citlali")}')
-    if 'bismark' in tools:
-        sh(f'bismark prepare {q(index / "fasta")}')
-    if 'biscuit' in tools:
-        sh(f'samtools faidx {q(fasta)} && biscuit index {q(fasta)}')
+class Runner:
+    def __init__(self, out, tool):
+        self.out = out
+        envs = ['default', 'panel']
+        if tool in ('bsbolt', 'gembs'):
+            envs.insert(0, tool)
+        elif tool == 'bsmap':
+            envs.append(tool)  # only methratio.py needs the legacy samtools
+        self.path = os.pathsep.join([*(str(ENVS / env / 'bin') for env in envs), os.environ['PATH']])
+
+    def __call__(self, command):
+        with (self.out / 'commands.log').open('a') as log:
+            print(f'$ {command}', file=log, flush=True)
+            subprocess.run(['bash', '-o', 'pipefail', '-ec', command], cwd=self.out,
+                           env=dict(os.environ, PATH=self.path), stdout=log, stderr=log, check=True)
 
 
-def run_citlali(sh, citlali, index, panel, out, direction, clip, threads):
-    sh(f'{q(citlali)} run meth -r {q(index / "citlali")} -1 {q(panel / "R1.fastq.gz")} -2 {q(panel / "R2.fastq.gz")} '
-       f'-d {direction} --trim {clip} -t {threads} -o {q(out / "run")}')
-    return [out / 'run/alignments.bam'], out / 'run/methylation.cov.gz'
+def bismark(sh, fasta, reads, out, direction, threads, dedup):
+    sh(f'bismark prepare {q(fasta.parent)}')
+    paired = len(reads) == 2
+    mode = {'directional': '', 'pbat': '--pbat', 'non-directional': '--non_directional'}[direction]
+    inputs = f'-1 {q(reads[0])} -2 {q(reads[1])}' if paired else q(reads[0])
+    # Bismark launches one Bowtie 2 process per candidate strand.
+    per_process = threads // (4 if direction == 'non-directional' else 2)
+    parallel = f'-p {per_process}' if per_process >= 2 else ''
+    sh(f'bismark --genome {q(fasta.parent)} --icpc {parallel} --basename reads -o . --temp_dir . {mode} {inputs}')
+    bam = 'reads_pe.bam' if paired else 'reads.bam'
+    layout = '-p' if paired else '-s'
+    if dedup:
+        sh(f'bismark dedup {layout} --bam --outfile dedup {bam}')
+    source = 'dedup.deduplicated.bam' if dedup else bam
+    sh(f'bismark extract {layout} --gzip {source}')
+    sh('bismark bedgraph -o merged.bedGraph.gz --dir . CpG_*.txt.gz')
+    return out / bam, out / 'merged.bismark.cov.gz', 'coverage'
 
 
-def run_bismark(sh, _, index, reads, out, direction, clip, threads):
-    genome = q(index / 'fasta')
+def biscuit(sh, fasta, reads, out, direction, threads, dedup):
+    ref = q(fasta)
+    sh(f'samtools faidx {ref} && biscuit index {ref}')
+    mode = {'directional': 1, 'pbat': 3, 'non-directional': 0}[direction]
+    mark = f'| dupsifter -O dupsifter.stat {ref} - ' if dedup else ''
+    sh(f'biscuit align -@ {threads} -Y -b {mode} {ref} {q(*reads)} {mark}'
+       f'| samtools sort -@ {threads} --write-index -o marked.bam -')
+    sh(f'biscuit pileup -@ {threads} -5 0 -3 0 -o calls.vcf {ref} marked.bam')
+    sh('biscuit vcf2bed -t cg -c calls.vcf > calls.bed')
+    return out / 'marked.bam', out / 'calls.bed', 'bedgraph'
 
-    def arm(name, options, files, paired):
-        folder = out / name
+
+def run(args, tool, library, reads, out, clips, trimmer):
+    sh = Runner(out, tool)
+    direction = DIRECTIONS[library]
+    paired = len(reads) == 2
+    dedup = paired and library not in ('rrbs', 'dna')
+    fasta = out / 'ref/reference.fa'
+    fasta.parent.mkdir()
+    fasta.hardlink_to(args.out / 'reference.fa')
+    if paired and direction == 'pbat' and tool in SWAP:
+        reads, direction = reads[::-1], 'directional'
+    t = args.threads
+    if tool == 'citlali':
+        mode = 'dna' if direction == 'dna' else 'meth'
+        sh(f'{q(args.citlali)} prepare {q(fasta)} -i {mode} -t {t} -o index')
+        inputs = f'-1 {q(reads[0])}' + (f' -2 {q(reads[1])}' if paired else '')
+        options = '' if mode == 'dna' else f'-d {direction}'
+        if trimmer in ('trim-galore', 'raw'):
+            options += ' --adapter none --trim 0'
+        elif any(clips):
+            options += ' --trim ' + ','.join(map(str, clips))
+        if not dedup:
+            options += ' --no-dedup'
+        sh(f'{q(args.citlali)} run {mode} -r index {inputs} {options} -t {t} -o run')
+        calls = out / 'run/methylation.cov.gz' if mode == 'meth' else None
+        return out / 'run/alignments.bam', calls, 'coverage' if calls else None
+    if tool == 'bismark':
+        return bismark(sh, fasta, reads, out, direction, t, dedup)
+    if tool == 'biscuit':
+        return biscuit(sh, fasta, reads, out, direction, t, dedup)
+    module = other_callers if tool in ISOLATED else aligners
+    return module.run(sh, tool, fasta, reads, out, direction, t, dedup)
+
+
+def count_reads(path):
+    with open_text(path) as lines:
+        return sum(1 for _ in lines) // 4
+
+
+def compare(args, library, jobs, genome):
+    root = args.out / library
+    root.mkdir()
+    panel = root / 'reads'
+    if args.reads:
+        raw, clips = args.reads, args.clips
+    else:
+        write_panel(genome, library, args.pairs, args.seed, panel, single=args.single)
+        raw = [panel / 'R1.fastq.gz'] if args.single else [panel / 'R1.fastq.gz', panel / 'R2.fastq.gz']
+        clips = (CONDITIONS[library][2],) * len(raw)
+    n = count_reads(raw[0])
+    trimmed = {'internal': (raw, n, 0), 'raw': (raw, n, 0)}
+    for tool, trimmer in jobs:
+        if trimmer not in trimmed:
+            folder = root / trimmer
+            folder.mkdir()
+            start = time.monotonic()
+            reads = trim(Runner(folder, trimmer), trimmer, raw, folder, clips, library == 'rrbs', args.threads)
+            seconds = round(time.monotonic() - start, 3)
+            trimmed[trimmer] = reads, count_reads(reads[0]), seconds
+        reads, kept, preprocessing = trimmed[trimmer]
+        folder = root / f'{tool}-{trimmer}'
         folder.mkdir()
-        sh(f'bismark --genome {genome} -p {threads} --basename {name} -o {q(folder)} --temp_dir {q(folder)} '
-           f'{options} {files}')
-        bam = folder / (f'{name}_pe.bam' if paired else f'{name}.bam')
-        sh(f'cd {q(folder)} && bismark dedup {"-p" if paired else "-s"} --bam --outfile dedup {q(bam)}')
-        sh(f'cd {q(folder)} && bismark extract {"-p" if paired else "-s"} --gzip dedup.deduplicated.bam')
-        return bam
-
-    pbat = direction == 'pbat'
-    bams = [arm('pair', '--pbat --unmapped' if pbat else '', f'-1 {q(reads[0])} -2 {q(reads[1])}', True)]
-    if pbat:
-        # Bismark's documented strategy for PBAT: map the mates of unplaced pairs separately.
-        for mate, options in ((1, '--pbat'), (2, '')):
-            left = q(out / f'pair/pair_unmapped_reads_{mate}.fq.gz')
-            bams.append(arm(f'single{mate}', options, left, False))
-    calls = q(*sorted(out.glob('*/CpG_*.txt.gz')))
-    sh(f'cd {q(out)} && bismark bedgraph -o merged.bedGraph.gz --dir {q(out)} {calls}')
-    return bams, out / 'merged.bismark.cov.gz'
+        start = time.monotonic()
+        bam, calls, fmt = run(args, tool, library, reads, folder, clips, trimmer)
+        row = dict(library=library, layout='SE' if args.single else 'PE', tool=tool, trimmer=trimmer,
+                   input_fragments=n, retained_fragments=kept, trim_seconds=preprocessing,
+                   workflow_seconds=round(time.monotonic() - start, 3), format=fmt)
+        if args.reads:
+            row['mapped_primary_reads'] = int(subprocess.check_output(['samtools', 'view', '-c', '-F', '0x904', bam]))
+            if calls:
+                row['observed_cpgs'] = sum(m + u for _, _, m, u in observations(calls, fmt))
+        else:
+            row.update(score(panel, [bam], calls, fmt, len(raw), rrbs=library == 'rrbs',
+                             swapped=not args.single and DIRECTIONS[library] == 'pbat' and tool in SWAP))
+        print(row, flush=True)
+        yield row
 
 
-def run_biscuit(sh, _, index, reads, out, direction, clip, threads):
-    fasta, bam = q(index / 'fasta/reference.fa'), out / 'marked.bam'
-    filters = '-5 0 -3 0'  # the simulated ends carry no bias
-    if direction == 'pbat':
-        reads = reads[::-1]
-        filters += ' -p'  # keep improper pairs, which chimeric fragments produce
-    sh(f'biscuit align -@ {threads} -Y -b 1 {fasta} {q(*reads)} | dupsifter -O {q(out / "dupsifter.stat")} {fasta} - '
-       f'| samtools sort -@ {threads} --write-index -o {q(bam)}##idx##{q(bam)}.bai -')
-    sh(f'biscuit pileup -@ {threads} {filters} -o {q(out / "calls.vcf")} {fasta} {q(bam)}')
-    sh(f'biscuit vcf2bed -t cg -c {q(out / "calls.vcf")} > {q(out / "calls.bed")}')
-    return [bam], out / 'calls.bed'
-
-
-RUN = {'citlali': run_citlali, 'bismark': run_bismark, 'biscuit': run_biscuit}
-
-
-def load_truth(panel):
-    """Expected coordinates for every read base, and M/U molecule counts per cytosine."""
-    expected, calls = {}, Counter()
-    with gzip.open(panel / 'truth.tsv.gz', 'rt') as rows:
-        next(rows)
-        for row in rows:
-            name, original, clip, segments, cpgs = row.rstrip('\n').split('\t')
-            template = []
-            for segment in segments.split(','):
-                contig, interval, strand = segment.rsplit(':', 2)
-                start, end = map(int, interval.split('-'))
-                positions = range(start, end) if strand == '+' else range(end - 1, start - 1, -1)
-                template += [(contig, position, strand) for position in positions]
-            other = [(c, p, '-' if s == '+' else '+') for c, p, s in reversed(template)]
-            expected[name] = int(clip), (template, other)
-            if name == original and cpgs != '.':
-                for cpg in cpgs.split(','):
-                    contig, position, state = cpg.rsplit(':', 2)
-                    calls[contig, int(position), state] += 1
-    return expected, calls
-
-
-def load_reads(panel):
-    reads = {}
-    for mate in (1, 2):
-        with gzip.open(panel / f'R{mate}.fastq.gz', 'rt') as lines:
-            for name in lines:
-                reads.setdefault(name[1:].strip(), []).append(next(lines).strip())
-                next(lines), next(lines)
-    return reads
-
-
-def aligned_bases(bams, reads):
-    """Yield (name, mate, read offset, (contig, position, strand), MAPQ), primary alignments first."""
-    for selection in ('-F 0x904', '-f 0x800 -F 0x4'):
-        for bam in bams:
-            view = subprocess.Popen(['samtools', 'view', *selection.split(), str(bam)], stdout=subprocess.PIPE, text=True)
-            for line in view.stdout:
-                name, flag, contig, position, mapq, cigar, _, _, _, sequence = line.split('\t')[:10]
-                name = name.removesuffix('/1').removesuffix('/2')
-                position, mapq = int(position) - 1, int(mapq)
-                # Locate the possibly trimmed record in the original read. Bismark
-                # sets mate and strand flags by its own convention for PBAT, so
-                # try the opposite strand when the flagged one does not match.
-                shown_as = {False: sequence, True: revcomp(sequence)}
-                flagged = bool(int(flag) & 16)
-                mate, reverse, first = next(
-                    (mate, reverse, read.index(shown))
-                    for reverse in (flagged, not flagged)
-                    for shown in (shown_as[reverse],)
-                    for mate, read in enumerate(reads[name]) if shown in read)
-                offset, digits = 0, ''
-                for char in cigar:
-                    if char.isdigit():
-                        digits += char
-                        continue
-                    length, digits = int(digits), ''
-                    if char in 'M=X':
-                        for i in range(length):
-                            at = offset + i
-                            at = first + (len(sequence) - 1 - at if reverse else at)
-                            yield name, mate, at, (contig, position + i, '-' if reverse else '+'), mapq
-                    offset += length if char in 'MIS=X' else 0
-                    position += length if char in 'MDN=X' else 0
-            view.stdout.close()
-            if view.wait():
-                raise RuntimeError(f'samtools view failed on {bam}')
-
-
-def load_calls(path):
-    calls = Counter()
-    with open_text(path) as rows:
-        for row in rows:
-            fields = row.split()
-            start = int(fields[1]) - (path.suffix == '.gz')  # Bismark coverage is 1-based, BED is 0-based
-            for state, count in zip('MU', map(int, fields[4:6])):
-                if count:
-                    calls[fields[0], start, state] += count
-    return calls
-
-
-def score(panel, bams, calls):
-    expected, truth = load_truth(panel)
-    total = sum(max(0, min(100, len(mates[0])) - clip) * 2 for clip, mates in expected.values())
-    seen, correct, ambiguous = set(), 0, 0
-    for name, mate, at, placed, mapq in aligned_bases(bams, load_reads(panel)):
-        clip, mates = expected[name]
-        if at < clip or (name, mate, at) in seen:
-            continue
-        seen.add((name, mate, at))
-        if at < len(mates[mate]) and mates[mate][at] == placed:
-            correct += 1
-        elif mapq == 0:
-            ambiguous += 1
-    observed = load_calls(calls)
-    matched = (truth & observed).total()
-    return {'bases': total, 'bases_correct': correct, 'bases_wrong': len(seen) - correct - ambiguous,
-            'bases_wrong_mapq0': ambiguous,
-            'cpgs': truth.total(), 'cpgs_correct': matched, 'cpgs_wrong': observed.total() - matched}
-
-
-NAMES = {'citlali': 'CITLALI', 'bismark': 'Bismark', 'biscuit': 'BISCUIT'}
-
-
-def table(rows, condition):
-    lines = [f"{'| Condition ' if condition else ''}| Tool | CpG calls correct | CpG calls wrong "
-             '| Bases placed correctly | Bases placed elsewhere | Elsewhere, MAPQ 0 |',
-             f"{'| --- ' if condition else ''}| --- | ---: | ---: | ---: | ---: | ---: |"]
-    for row in rows:
-        lines.append((f"| `{row['condition']}` " if condition else '') + f"| {NAMES[row['tool']]} "
-                     f"| {row['cpgs_correct']:,} / {row['cpgs']:,} ({row['cpgs_correct'] / row['cpgs']:.1%}) "
-                     f"| {row['cpgs_wrong']:,} | {row['bases_correct'] / row['bases']:.2%} "
-                     f"| {row['bases_wrong'] / row['bases']:.2%} | {row['bases_wrong_mapq0'] / row['bases']:.2%} |")
-    return '\n'.join(lines) + '\n'
-
-
-def markdown(rows):
-    combined = {}
-    for row in rows:
-        total = combined.setdefault(row['tool'], {'tool': row['tool']})
-        for key, value in row.items():
-            if key not in ('condition', 'tool'):
-                total[key] = total.get(key, 0) + value
-    return f"## Combined\n\n{table(combined.values(), False)}\n## By condition\n\n{table(rows, True)}"
+def digest(path):
+    with path.open('rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('reference', type=Path, help='FASTA, plain or gzip')
     parser.add_argument('out', type=Path, help='new output directory')
-    parser.add_argument('--citlali', type=Path, default=Path(__file__).parents[1] / 'target/release/citlali')
-    parser.add_argument('--conditions', nargs='+', choices=CONDITIONS, default=list(CONDITIONS))
-    parser.add_argument('--tools', nargs='+', choices=TOOLS, default=list(TOOLS))
-    parser.add_argument('--pairs', type=int, default=10000)
-    parser.add_argument('--seed', type=int, default=1)
+    parser.add_argument('--citlali', type=Path, default=HERE.parent / 'target/release/citlali')
+    parser.add_argument('--suite', choices=('main', 'trimmers'), default='main')
+    parser.add_argument('--conditions', nargs='+', choices=DIRECTIONS)
+    parser.add_argument('--tools', nargs='+', choices=sorted(set(COMMON + DIRECTIONAL + DNA)))
+    parser.add_argument('--reads', nargs='+', type=Path, help='one or two real FASTQ files in sequencing order')
+    parser.add_argument('--clips', nargs='+', type=int, help="calibrated 5' lengths in sequencing order")
+    parser.add_argument('--single', action='store_true', help='simulate single-end reads')
+    parser.add_argument('--pairs', type=int, default=10000, help='simulated fragments per library')
+    parser.add_argument('--seed', type=int, default=20270102)
     parser.add_argument('--threads', type=int, default=min(8, os.cpu_count()))
     args = parser.parse_args()
-    out, citlali = args.out.resolve(), args.citlali.resolve()
-    out.mkdir(parents=True)
-    sh = Runner(out / 'commands.log')
-    prepare(sh, citlali, args.reference, out / 'index', args.threads, args.tools)
-    genome, rows = load_fasta(args.reference), []
-    for condition in args.conditions:
-        direction, _, clip, _ = CONDITIONS[condition]
-        panel = out / condition / 'reads'
-        write_panel(genome, condition, args.pairs, args.seed, panel)
-        trimmed = None
-        for tool in args.tools:
-            folder = out / condition / tool
-            folder.mkdir()
-            if tool != 'citlali' and trimmed is None:
-                clips = f'--clip_R1 {clip} --clip_R2 {clip}' if clip else ''
-                sh(f'trim_galore --paired {clips} -o {q(out / condition / "trimmed")} '
-                   f'{q(panel / "R1.fastq.gz", panel / "R2.fastq.gz")}')
-                trimmed = [out / condition / f'trimmed/R{mate}_val_{mate}.fq.gz' for mate in (1, 2)]
-            reads = panel if tool == 'citlali' else trimmed
-            bams, calls = RUN[tool](sh, citlali, out / 'index', reads, folder, direction, clip, args.threads)
-            rows.append({'condition': condition, 'tool': tool, **score(panel, bams, calls)})
-            print(rows[-1], flush=True)
-    with open(out / 'summary.tsv', 'w') as table:
-        print(*rows[0], sep='\t', file=table)
-        for row in rows:
-            print(*row.values(), sep='\t', file=table)
-    (out / 'summary.md').write_text(markdown(rows))
-    print(markdown(rows))
+    if args.reads:
+        if len(args.conditions or []) != 1 or len(args.reads) > 2 or args.single:
+            parser.error('supply one condition and one or two real read files, without --single')
+        if any(r.suffix != '.gz' for r in args.reads):
+            parser.error('--reads requires gzip-compressed FASTQ files ending in .gz')
+        args.reads = [r.resolve() for r in args.reads]
+        args.single = len(args.reads) == 1
+        if args.conditions[0] in ('rrbs', 'dna'):
+            args.clips = args.clips or [0] * len(args.reads)
+            if any(args.clips):
+                parser.error('DNA and MspI RRBS do not take extra clips')
+        if len(args.clips or []) != len(args.reads) or min(args.clips) < 0:
+            parser.error('specify one nonnegative --clips length per FASTQ')
+    elif args.clips or any(c not in CONDITIONS for c in args.conditions or []):
+        parser.error('EM-seq, DNA and custom --clips require real --reads')
+    if args.pairs < 1 or args.threads < 1:
+        parser.error('threads and fragment count must be positive')
+    conditions = args.conditions or [c for c in DEFAULTS if workflows(c, not args.single, args.suite)]
+    plan = {}
+    for library in conditions:
+        jobs = workflows(library, not args.single, args.suite)
+        if args.tools:
+            missing = set(args.tools) - {tool for tool, _ in jobs}
+            if missing:
+                parser.error(f'{library} does not support {sorted(missing)} in this suite and layout')
+            jobs = [(tool, trimmer) for tool, trimmer in jobs if tool in args.tools]
+        if not jobs:
+            parser.error(f'{library} is ineligible for the {args.suite} suite')
+        plan[library] = jobs
+    selected = {tool for jobs in plan.values() for tool, _ in jobs}
+    envs = {'default', *selected.intersection(ISOLATED)}
+    if selected.intersection((*DIRECTIONAL, 'abismal', 'hisat-3n', 'minibwa-dna', 'bwa-mem2')) or args.suite == 'trimmers':
+        envs.add('panel')
+    for env in sorted(envs):
+        if not (ENVS / env / 'bin').is_dir():
+            parser.error(f'missing Pixi environment {env}, install the locked environments first')
+    # The scorer and the primary-record counter also invoke samtools.
+    os.environ['PATH'] = str(ENVS / 'default/bin') + os.pathsep + os.environ['PATH']
+    args.out = args.out.resolve()
+    args.citlali = args.citlali.resolve()
+    args.out.mkdir(parents=True)
+    inputs = [args.reference, *(args.reads or []), HERE / 'pixi.lock']
+    inputs.extend(HERE / name for name in ('compare.py', 'aligners.py', 'other_callers.py', 'scoring.py',
+                                           'simulate.py', 'trimming.py'))
+    if 'citlali' in selected:
+        inputs.append(args.citlali)
+    metadata = dict(argv=sys.argv, plan=plan, seed=args.seed, threads=args.threads,
+                    sha256={str(p.resolve()): digest(p) for p in inputs})
+    (args.out / 'manifest.json').write_text(json.dumps(metadata, indent=2) + '\n')
+    with open_text(args.reference) as source, (args.out / 'reference.fa').open('w') as target:
+        shutil.copyfileobj(source, target)
+    genome = None if args.reads else load_fasta(args.out / 'reference.fa')
+    fields = 'library layout tool trimmer input_fragments retained_fragments trim_seconds workflow_seconds format'
+    fields += (' mapped_primary_reads observed_cpgs' if args.reads else
+               ' bases bases_correct bases_wrong bases_wrong_mapq0 cpgs cpgs_correct cpgs_wrong')
+    partial = args.out / 'summary.partial.tsv'
+    with partial.open('w') as table:
+        writer = csv.DictWriter(table, fieldnames=fields.split(), delimiter='\t', lineterminator='\n')
+        writer.writeheader()
+        for library, jobs in plan.items():
+            for row in compare(args, library, jobs, genome):
+                writer.writerow(row)
+                table.flush()
+    partial.rename(args.out / 'summary.tsv')
 
 
 if __name__ == '__main__':

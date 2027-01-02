@@ -1,18 +1,10 @@
 # Real-library validation
 
-Inputs, settings and evaluation code for [issue #72](https://github.com/K81ta/citlali/issues/72). The preparation runs, preliminary comparison and final evaluation are separate:
-
-| Stage | CITLALI revision | What it covers |
-| --- | --- | --- |
-| Historical preparation | `50f4aed254b5be990e4d6dde6c06effd127f80e0` | Smoke test on the first 20,000 pairs per library and one chromosome; calibration on the first 500,000 pairs of six libraries on full references, plus a genome-wide EM-seq sample. These runs checked commands, trim lengths, library orientation and insert size, not accuracy. |
-| [Preliminary subset comparison](https://github.com/K81ta/citlali/issues/72#issuecomment-8022875733) | `f6ca86f0789c40db9a8ea1ac97f427f982285898` | 100,000 pairs each of WGBS, EM-seq and two PBAT libraries, downsampled with seed 72. These were separate specimens or libraries from studies used in calibration, not independent studies. Do not use these results to tune the mapper or treat them as the final evaluation. |
-| Final evaluation | Not pinned | Record one exact mapper commit jointly with [issue #73](https://github.com/K81ta/citlali/issues/73) before running the final held-out panels. Do not tune on the holdouts. |
-
-The historical preparation binary has SHA-256 `acdc73473b2da539a4c635213a9a31a00196c3c73f325a1536e058d44bc61472`. Use it only to reproduce the preparation runs. The historical CITLALI commands in `manifest.json` retain the settings for that revision; check that the final commands apply those settings as intended before running the final evaluation.
+Use the [protocol runner](../README.md) for comparisons. This directory supplies source accessions, calibration records and optional analyses for interpreting individual libraries. Record the exact FASTQ and reference digests for every new comparison. Calibration data must stay separate from evaluation libraries.
 
 | File | Role |
 | --- | --- |
-| `manifest.json` | Accessions, sizes, MD5, protocols, preprocessing arms, run provenance and command templates |
+| `manifest.json` | Accessions, sizes, MD5, protocols, study preprocessing and calibration provenance |
 | `evaluate.py` | Site, recovery, gain, true 3′ end, DNA placement and poly-G reports |
 | `endpoints.py` | Finds pairs that reach the true 3′ end, from the FASTQ sequences |
 | `hairpin_proxy.py` | Two-strand reconstruction and origin score for hairpin reads |
@@ -36,30 +28,13 @@ python3 -m unittest discover -s benchmarks/real_validation -v
 | `short_fragment_dna` | PRJNA1338699, plasma cfDNA, reads of about 148 nt | Short fragments and overlapping mates, against Bowtie 2 |
 | `short_read_dna` | GSM3536510, K562 CUT&Tag, 2×25 nt | Short reads, against Bowtie 2 |
 
-GSE76261 is not a PBAT-only library. In the first 20,000 raw pairs, 60.0% (SRR3088017) and 61.8% (SRR3088015) have the PBAT orientation and the rest the directional one. The calibration confirms it for SRR3088015 on 500,000 pairs and full GRCm38.p3: 63.0% PBAT-like raw pairs, 62.8% of the CITLALI placements at MAPQ 20 or more and 65.4% of the Bismark unique pairs, against 99.7% of the raw pairs in the control SRR19268564. Every tool therefore runs non-directionally on it; `non_directional_commands` in the manifest gives the commands.
-
-For GSE76261, use one non-directional BISCUIT alignment (`align -Y -b 0`) and one duplicate-marked BAM. Score placements from that BAM **once**. This comparison varies only the proper-pair filter; neither pileup nor the placement evaluator includes secondary split records. Run pileup twice: keep the usual proper-pair filter for one result and add `-p` to include non-proper pairs for the other. The manifest gives both commands; do not pool their CpG counts. Keep the same end filters, quality thresholds, and duplicate handling within this pair. The commands show the matched arm (no end exclusion). For the documented BISCUIT caller, omit `-5 0 -3 0` from **both** commands to use its default three-base end filters. The manifest converts each VCF separately with the same `vcf2bed` and `mergecg` commands.
+GSE76261 contains both R1 orientations. Run [the comparison](../compare.py) with `--conditions pbat-mixed` so every eligible workflow searches both orientations. GSE203292 uses `--conditions pbat`.
 
 For the optional scBS-map comparison, both mates have already been clipped. The [pinned script](https://github.com/wupengomics/scBS-map/blob/4aab67be46dc9a6228c376f4a140467e9f7d636b/scBS-map.pl#L105-L149) takes a **one-based start**, so pass `-l 1`, not `-l 0`. The latter removes nine additional bases. Even with `-l 1`, the tool discards reads shorter than 35 bases. Count these per mate in the FASTQ supplied to scBS-map (e.g. `gzip -dc "$mate" | awk 'NR%4==2 {n++; if(length($0)<35) s++} END {print s+0, n+0}'`); retain them in the original input denominator, not as placement errors. On known 34/35/44/45-base inputs, `-l 1` retained lengths 35/44/45; `-l 0` retained only 35/36.
 
 GSE248696 is not a random-priming replicate; the manifest gives the reason.
 
-The two short DNA panels answer different questions. The cfDNA reads are long, so they do not test the search with 25–50 nt reads, but their inserts are short. Median insert sizes, from 500,000 raw pairs per run on full GRCh38:
-
-| Run | Mapper | MAPQ of both mates | Proper pairs | Median |
-| --- | --- | --- | --- | --- |
-| SRR35758676 | Bowtie 2 end-to-end | ≥ 30 | 196,511 | 167 bp |
-| | Bowtie 2 `--local` | ≥ 30 | 284,874 | 167 bp |
-| | CITLALI | ≥ 20 | 362,389 | 166 bp |
-| | CITLALI | ≥ 30 | 352,865 | 166 bp |
-| SRR35758675 | Bowtie 2 end-to-end | ≥ 30 | 204,680 | 177 bp |
-| | Bowtie 2 `--local` | ≥ 30 | 296,566 | 176 bp |
-| | CITLALI | ≥ 20 | 373,876 | 175 bp |
-| | CITLALI | ≥ 30 | 365,339 | 174 bp |
-
-At most 167 bp are 51–56% of the pairs of SRR35758676 and 34–39% of SRR35758675. [Insert size of both-mate-filtered pairs](#insert-size-of-both-mate-filtered-pairs) gives the command.
-
-Their adapters were not fully removed before deposition: 1.1–1.2% of the R1 and 2.4–3.2% of the R2 reads match 5 bp or more.
+The plasma cfDNA panel tests short inserts with long reads. The CUT&Tag panel tests short reads as sequenced.
 
 GSM3536510 (SRR8383503, HiSeq 2500) was sequenced as 2×25 nt:
 
@@ -92,103 +67,18 @@ The EM-seq lengths were therefore checked again on 500,000 pairs drawn uniformly
 
 The ONT levels come from a **separate culture** of the same cell lines (HG002 and HG005). They are not same-specimen truth for EpiQC, so a difference can be biological. The EPIC array data come from the EpiQC study.
 
-### Running the tools
+### Preprocessing for the registered libraries
 
-- **Bismark names:** always give `--icpc`. ENA reads are named `@SRR13051113.12 12/1`, and Bismark otherwise writes `SRR13051113.12_12/1`, which no longer matches the FASTQ.
-- **Bismark threads:** `-p` counts threads per Bowtie 2 process and must be at least 2. A directional or `--pbat` run uses `2×` that number, a `--non_directional` run `4×`.
-- **Environments:** fastp 0.20.1 and bwa-mem2 2.3 need different zlib versions, so install them in separate pixi or conda environments. The bwa-mem2 2.3 package reports its version as `2.2.1`; record the package version.
-- **fastp reports:** the two WGBS passes need their own `-j` and `-h` files, or the second overwrites the first.
+These lengths come from separate calibration samples. Enter them in R1, R2 order before any mapper-specific mate swap.
 
-## Preprocessing arms
+| Library | Condition | R1 start | R2 start |
+| --- | --- | ---: | ---: |
+| EpiQC WGBS | wgbs | 3 | 20 |
+| EpiQC EM-seq | em-seq | 0 | 3 |
+| GSE203292 | pbat | 10 | 10 |
+| GSE76261 | pbat-mixed | 10 | 10 |
 
-- **Original study:** the published settings.
-- **Matched:** one trimmed FASTQ for every tool. Use it to attribute a difference to the mapper.
-- **Documented per tool:** each tool as its own documentation describes. Use it for user-facing claims.
-
-Matched lengths. The 5′ clips are **measured** on `calibration_runs`. There are **no 3′ clips** (see [below](#why-there-are-no-3-clips)). The 9N primer length was not used as evidence.
-
-| Library | R1 5′ | R2 5′ | R1 3′ | R2 3′ | Extra option | Bismark unique pairs of 500,000 raw pairs, no clips → these clips |
-| --- | --- | --- | --- | --- | --- | --- |
-| EpiQC WGBS | 3 | 20 | 0 | 0 | | 52.3% → 77.0% |
-| EpiQC EM-seq | 0 | 3 | 0 | 0 | `--trim-n` | 73.4% → 72.8% (genome-wide sample) |
-| Mouse PBAT 1 | 10 | 10 | 0 | 0 | | 25.1% → 43.0% |
-| Mouse PBAT 2 | 10 | 10 | 0 | 0 | | 15.6% → 22.1% |
-
-- **Basis:** 500,000 pairs of one run per library, on full GRCh38 or GRCm38.p3, with CITLALI at the historical preparation revision and Bismark 3.6.0. The thresholds were set after inspecting the curves, and `citlali calibrate meth` does not recommend lengths.
-- **WGBS R2:** 15 left 2.3% CHH at the first remaining cycle, against a plateau of 0.4%. With 20 it is 0.8%.
-- **EM-seq R2:** the CpG level is low at the first cycles. At cycle 3 it is 8.5–8.8 points below the plateau in the first 500,000 pairs and 5.4–5.8 points genome-wide, so 3 holds genome-wide.
-- **EM-seq `--trim-n`:** it gains 3,881 Bismark unique pairs on the first 500,000 pairs (343,956 → 347,837, both with the mirrored 3′ clips).
-- **Mouse PBAT:** the break is after cycle 9, and cycle 10 is borderline. CpG stays up to 9 points low for about 5 more cycles in both libraries; a run with 15 is an optional sensitivity check.
-
-### Why there are no 3′ clips
-
-The alternative was to mirror the 5′ clip of the other mate (at least 1): 20,3 for WGBS, 3,1 for EM-seq and 10,10 for PBAT. The choice came from the calibration runs only, before any evaluation run.
-
-- **Reason:** the mirrored values are not a measurement, and on the pairs that survive trimming in both arms they cost CITLALI CpG calls on every library: 12.7% on PBAT 1, 3.9% on PBAT 2, 2.8% on WGBS and 0.8% on EM-seq. With them, it also maps 368 and 121 fewer pairs on PBAT 1 and 2.
-- **Cost:** of the same 500,000 raw pairs, Bismark, which aligns end to end, places fewer uniquely without 3′ clips: 21,961 fewer on WGBS, 10,111 on PBAT 2 and 5,947 on PBAT 1. On EM-seq it places 1,029 more.
-- **Limit on claims:** a claim that CITLALI recovers more than Bismark must either hold with the mirrored clips too, or be limited to the condition without 3′ clips.
-- **Not known:** these data have no truth for the lost calls, so they do not show how many of them were wrong. The CpG level moves by at most 0.03 points, except on PBAT 1 (−0.46).
-- **Optional sensitivity analysis:** the matched arm with the mirrored clips, with the same trimmed FASTQ for all tools (`optional_sensitivity_mirrored_3p` in the manifest). It is required for the first kind of claim.
-
-A read that reaches the fragment end is expected to carry the 5′ bias of the other mate at its 3′ end; a read that stops inside the fragment is not. With `CLIP3 = 0`, the interior 3′ ends show no bias as long as the 5′ one, but mainly a shift at the last base: Trim Galore removes a final `A` of G>A reads as possible adapter. A global 3′ clip also removes these interior bases.
-
-**Whole processing, Bismark.** `CLIP3 = 0` → mirrored, with the same 5′ clips and the same 500,000 raw pairs. Trim Galore drops more pairs with the mirrored clips, so the percentage Bismark reports, of the pairs left in each arm, has a different denominator in each arm:
-
-| Library | Bismark unique pairs | Of the raw pairs | Of the pairs left in each arm | Bismark CHH |
-| --- | --- | --- | --- | --- |
-| EpiQC WGBS | 385,237 → 407,198 | 77.0% → 81.4% | 77.1% → 81.5% | 0.6% → 0.4% |
-| EpiQC EM-seq, genome-wide | 364,020 → 362,991 | 72.8% → 72.6% | 72.9% → 72.7% | 0.3% → 0.3% |
-| Mouse PBAT 1 | 215,137 → 221,084 | 43.0% → 44.2% | 43.4% → 45.1% | 3.7% → 3.5% |
-| Mouse PBAT 2 | 110,603 → 120,714 | 22.1% → 24.1% | 23.0% → 25.5% | 1.7% → 1.7% |
-
-**Same raw pairs, CITLALI.** The raw pairs are fixed before trimming: the first 100,000 of each library, and 100,109 for EM-seq.
-
-| Library | Raw pairs | Dropped by Trim Galore | Dropped only with mirrored clips | Mapped pairs | CpG calls of the pairs left only with `CLIP3 = 0` |
-| --- | --- | --- | --- | --- | --- |
-| EpiQC WGBS | 100,000 | 48 → 54 | 6 | 98,753 → 98,750 | 6 |
-| EpiQC EM-seq, genome-wide | 100,109 | 109 → 109 | 0 | 97,932 → 97,932 | 0 |
-| Mouse PBAT 1 | 100,000 | 880 → 2,070 | 1,190 | 97,420 → 96,596 | 251 |
-| Mouse PBAT 2 | 100,000 | 10,273 → 12,643 | 2,370 | 87,385 → 85,257 | 1,893 |
-
-No pair is dropped only with `CLIP3 = 0`. On the pairs that survive in **both** arms, the difference comes from the clips alone:
-
-| Library | Pairs in both arms | Mapped pairs | CpG calls | Change | CpG level (points) |
-| --- | --- | --- | --- | --- | --- |
-| EpiQC WGBS | 99,946 | 98,750 → 98,750 | 147,507 → 143,445 | -4,062 (-2.8%) | 50.42% → 50.45% (+0.03) |
-| EpiQC EM-seq, genome-wide | 100,000 | 97,932 → 97,932 | 194,432 → 192,960 | -1,472 (-0.8%) | 50.94% → 50.94% (0.00) |
-| Mouse PBAT 1 | 97,930 | 96,964 → 96,596 | 93,949 → 82,054 | -11,895 (-12.7%) | 72.67% → 72.21% (-0.46) |
-| Mouse PBAT 2 | 87,357 | 85,378 → 85,257 | 124,872 → 120,013 | -4,859 (-3.9%) | 64.63% → 64.61% (-0.02) |
-
-Bismark level at the last base **that is left after trimming**, `CLIP3 = 0` → mirrored. The clip moves the last base inwards, so the two values belong to different positions of the read and to different sets of calls. The table does not match positions between the arms or give the number of calls. It shows that the level at the last remaining base changes, not that a bias at the physical fragment end was removed:
-
-| Library | Reads that stop at the start of the other mate (within 1 bp) or beyond | Interior reads |
-| --- | --- | --- |
-| EpiQC WGBS | R1 CHH 41.9% → 0.7% | R1 CHH 0.5% → 0.4%; R2 CpG 76.2% → 51.3% |
-| EpiQC EM-seq, genome-wide | R1 CpG 5.8% → 42.5% (about 100 calls) | R2 CpG 77.7% → 48.0% |
-| Mouse PBAT 1 | R1 CHH 11.9% → 2.4%; R2 CHH 15.2% → 1.9% | R1 CpG 89.8% → 73.2% |
-| Mouse PBAT 2 | R1 CHH 17.8% → 3.6%; R2 CHH 17.6% → 4.2% | R1 CpG 83.5% → 66.7% |
-
-### Documented arm used in preparation
-
-In the historical documented arm, CITLALI reads the raw FASTQ with the same 5′ lengths. `--trim-3p` also cuts reads that end inside the fragment, so it stays 0:
-
-| Library | CITLALI options |
-| --- | --- |
-| EpiQC WGBS | `--trim 3,20 --trim-3p 0` |
-| EpiQC EM-seq | `--trim 0,3 --trim-3p 0` |
-| Mouse PBAT 1 and 2 | `--trim 10,10 --trim-3p 0` |
-
-These options are for the historical preparation mapper, where a length also excludes the other mate's bases at the same place. Do not reuse them with a later version. There, each length applies to its own read only, so `--trim 10,10` keeps the primer bases that the other mate reads at the end of a short fragment. To target the same physical ends, name both ends, with the lengths of the other mate at 3′. This matches the excluded range; it is not a claim that the mapping results are the same:
-
-| Library | Options for the same physical ends with independent read ends (#179) |
-| --- | --- |
-| EpiQC WGBS | `--trim 3,20 --trim-3p 20,3 --end-3p fragment` |
-| EpiQC EM-seq | `--trim 0,3 --trim-3p 3,0 --end-3p fragment` |
-| Mouse PBAT 1 and 2 | `--trim 10,10 --trim-3p 10,10 --end-3p fragment` |
-
-The other tools read Trim Galore output with the matched clips, without `--no_poly_g`, and with `--trim-n` for EM-seq.
-
-Poly-G trimming is a separate on/off comparison within the matched arm. In the documented arm of GSE203292, give Trim Galore `--poly_g` explicitly, because its automatic detection depends on the sample size. On SRR19268564 it stayed off with 20,000 pairs and turned on with 500,000 (320 reads detected). There the output is byte-identical to that of `--poly_g`: both drop 20,258 pairs, against 1,506 with `--no_poly_g`.
+Use the [current workflow definitions](../compare.py). The manifest also records study-specific processing and calibration experiments. Do not apply those steps a second time. The optional analyses below may need separate inputs such as diagnostic journals, orthogonal assays, or single-end rescue alignments.
 
 ## Which placements contribute the final CpG calls?
 
@@ -325,7 +215,7 @@ Read the disagreements together with `reads_with_mapq_at_least_20`: in a repeat,
 
 ### Insert size of both-mate-filtered pairs
 
-`evaluate.py dna --min-mapq` does **not** filter pairs by the MAPQ of both mates. It only sets the MAPQ count in the disagreement table, and the insert sizes of `dna` cover all proper pairs. The cfDNA medians [above](#panels) use proper primary pairs on one contig with **both mates** at the MAPQ threshold, and the outer aligned span without clipped bases. This command reproduces them; replace `{bam}` and `{min_mapq}`:
+`evaluate.py dna --min-mapq` controls the disagreement table. Its insert sizes include all proper pairs. To measure spans with both mates above a threshold, select primary proper pairs on one contig and compute the outer aligned span excluding clips. Replace `{bam}` and `{min_mapq}` in the command below.
 
 ```sh
 samtools view -F 0x900 {bam} | python3 -c '
@@ -380,13 +270,3 @@ Every aligned base of the selected place is in the denominator. The primary and 
 One wrong base is enough for `any_wrong`, so a gap placed differently in a repeat also counts. Read the base counts together with the read counts. `confident` counts only the records with a sufficient MAPQ, of the reads that have one. `ZT:i:1` does not exclude a record, because it also marks a placed source whose fragment ties elsewhere.
 
 This tests one strand of single-end reads. The selected reads are easier than the library, so do not pool the result with PE or PBAT, or quote it as a library-wide error rate.
-
-In the smoke test, 91.2% of the first 20,000 pairs of GSE48229 were recovered.
-
-## Remaining work for #72
-
-The evaluation scripts, calibration and preliminary subset comparison are complete. The final evaluation remains:
-
-- Resolve `manual_confirmation`.
-- Check the sort order of every EM-seq evaluation FASTQ, and sample any subset of a coordinate-sorted one uniformly across the full file.
-- Pin one exact mapper commit jointly with #73, verify the inputs and settings, and run the final panels. Report null and unfavourable results too.

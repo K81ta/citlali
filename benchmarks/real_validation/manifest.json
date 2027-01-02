@@ -2,8 +2,7 @@
   "schema": 1,
   "issue": 72,
   "prepared_on": "2026-12-22",
-  "status": "Historical preparation and a preliminary subset comparison are complete; the final evaluation mapper is not pinned.",
-  "execution": "Smoke test (2026-12-23) and 500k calibration slices (2026-12-23) used the historical preparation revision in tools.citlali. The smoke test used the first 20,000 pairs of one run per library on one chromosome. The calibration used the first 500,000 pairs of six libraries on full GRCh38 and full GRCm38.p3, and a uniform 500,000-pair sample of the EM-seq run, to choose trim lengths, confirm the strands of GSE76261 and measure cfDNA insert sizes. Neither was an accuracy evaluation. The later subset comparison and the final evaluation are recorded separately under evaluation.",
+  "status": "Source data and study calibration. The executable comparison plan is in ../compare.py.",
   "verification": {
     "date": "2026-12-22",
     "method": "Run metadata, sizes and MD5: ENA portal filereport. Protocols and sample identity: NCBI GEO SOFT and SRA records. URLs: HTTP HEAD, or for three processed tables the first 20 kB to read the columns.",
@@ -481,36 +480,18 @@
           "note": "The paper does not say how fastp was called; the options reproduce its description."
         },
         "matched": {
-          "purpose": "mapper attribution: every tool reads the same FASTQ",
-          "command": "trim_galore --paired --no_poly_g --length 20 --clip_R1 {CLIP5_R1} --clip_R2 {CLIP5_R2} --three_prime_clip_R1 {CLIP3_R1} --three_prime_clip_R2 {CLIP3_R2} {EXTRA_TRIM_GALORE} --cores {threads} --basename {library} -o {out} {r1} {r2}",
-          "citlali_options": "--trim 0 --trim-3p 0",
           "lengths": {
             "wgbs": {
               "clip5_r1": 3,
               "clip5_r2": 20,
               "clip3_r1": 0,
-              "clip3_r2": 0,
-              "extra_trim_galore": ""
+              "clip3_r2": 0
             },
             "em_seq": {
               "clip5_r1": 0,
               "clip5_r2": 3,
               "clip3_r1": 0,
-              "clip3_r2": 0,
-              "extra_trim_galore": "--trim-n"
-            }
-          },
-          "optional_sensitivity_mirrored_3p": {
-            "use": "Optional sensitivity analysis, not the matched arm: the same command with these 3-prime clips, and the same trimmed FASTQ for all tools. They mirror the 5-prime clip of the other mate (at least 1) and are not a measurement. It is required before a claim that CITLALI recovers more than Bismark, unless the claim is limited to the condition without 3-prime clips.",
-            "lengths": {
-              "wgbs": {
-                "clip3_r1": 20,
-                "clip3_r2": 3
-              },
-              "em_seq": {
-                "clip3_r1": 3,
-                "clip3_r2": 1
-              }
+              "clip3_r2": 0
             }
           },
           "lengths_basis": {
@@ -519,181 +500,9 @@
               "wgbs": "SRR13051113. CLIP5_R1 = 3 and CLIP5_R2 = 20 are measured. R2 starts with an added sequence of variable length. A first try with 15 at the R2 5-prime end left 2.3% CHH at the first remaining cycle, against a 0.4% plateau, because pairs with longer tails had not mapped before clipping. It was therefore retested at 20, which leaves 0.8%. The recorded lengths raise the Bismark unique pairs from 52.3% to 77.0% of the 500,000 raw pairs.",
               "em_seq": "SRR13051147. CLIP5_R1 = 0 and CLIP5_R2 = 3 are measured, first on the first 500,000 pairs and then genome-wide. Prefix: the run is coordinate-sorted and these pairs lie on chr1:0.8-9.9 Mb; R2 CpG was 8.5-8.8 points below the plateau at cycle 3. Genome-wide: R1 has no biased cycle; R2 CpG is 43-45 points below the plateau at cycle 1, 37-38 at cycle 2, 5.4-5.8 at cycle 3 and 4.1-4.9 at cycle 4. The rule alone gives 2 in both samples, and cycle 3 is still low, so 3 holds genome-wide. Most adapters are masked with N, so Trim Galore cannot find them. --trim-n is therefore required; on the prefix it gains 3,881 Bismark unique pairs (343,956 to 347,837, both with the mirrored 3-prime clips). Genome-wide with --trim-n, Bismark maps 367,027 unique pairs (73.5%) without clips and 364,020 (72.9%) with the recorded lengths, so the 5-prime clip removes bias but does not raise its yield."
             },
-            "clip3_decision": "No 3-prime clips (decided 2026-12-23, from calibration runs only, before any evaluation run). The mirrored values were never measured, and on the pairs that survive trimming in both arms they cost CITLALI 0.8% of its CpG calls on EM-seq and 2.8% on WGBS. The cost of the decision: of the same 500,000 raw pairs, Bismark places 21,961 fewer uniquely on WGBS without them (77.0% against 81.4%) and 1,029 more on EM-seq (72.8% against 72.6%). A claim that CITLALI recovers more than Bismark must either hold with the mirrored clips too, or be limited to the condition without 3-prime clips. A read that reaches the fragment end is expected to carry the 5-prime bias of the other mate at its 3-prime end; a read that stops inside the fragment is not. With CLIP3 = 0, the interior 3-prime ends show no bias as long as the 5-prime one, but mainly a shift at the last base, because Trim Galore removes a final A of G-to-A reads as possible adapter. A global 3-prime clip also removes these interior bases. last_base_* gives the level at the last base left after trimming. The clip moves that base, so the two arms differ in position and in calls; the values do not show that a bias at the physical fragment end was removed.",
-            "clip3_check": {
-              "setup": "CLIP3 = 0 against the mirrored CLIP3, with the same 5-prime clips and options (2026-12-23). WGBS uses the first 500,000 pairs, EM-seq the genome-wide sample with --trim-n. The Bismark numbers are differences of the whole processing: both arms start from the same 500,000 raw pairs, but Trim Galore drops more pairs with the mirrored clips, so there are two percentages: of the raw pairs (the same in both arms) and of the pairs left in each arm (as Bismark reports it). The last-base values are Bismark calls. same_pairs gives the CITLALI comparison: a fixed set of raw pairs per library, chosen before trimming, with the CpG calls of the pairs that survive in both arms counted separately from those of the pairs that survive in one arm only. EM-seq covers 100,109 raw pairs instead of 100,000, because its existing runs already hold the same 100,000 trimmed pairs in both arms.",
-              "wgbs": {
-                "finding": "The mirrored clips raise the Bismark unique pairs from 385,237 to 407,198 and change the level at the last base left after trimming (R1 CHH in reads at the fragment end 41.9% to 0.7%). On the pairs that survive in both arms they cost CITLALI 2.8% of its CpG calls. Interior ends show no long bias without them.",
-                "clip3_zero": {
-                  "lengths": "3,20,0,0",
-                  "bismark_unique_pairs": 385237,
-                  "bismark_unique_percent_of_raw_pairs": 77.0,
-                  "bismark_unique_percent_of_pairs_left": 77.1,
-                  "bismark_chh_percent": 0.6,
-                  "bismark_cpg_calls": 987038,
-                  "last_base_fragment_end": {
-                    "r1_cpg_percent": 68.9,
-                    "r1_chh_percent": 41.9,
-                    "r2_cpg_percent": 45.7,
-                    "r2_chh_percent": 1.0
-                  },
-                  "last_base_interior": {
-                    "r1_cpg_percent": 49.8,
-                    "r1_chh_percent": 0.5,
-                    "r2_cpg_percent": 76.2,
-                    "r2_chh_percent": 0.8
-                  }
-                },
-                "mirrored": {
-                  "lengths": "3,20,20,3",
-                  "bismark_unique_pairs": 407198,
-                  "bismark_unique_percent_of_raw_pairs": 81.4,
-                  "bismark_unique_percent_of_pairs_left": 81.5,
-                  "bismark_chh_percent": 0.4,
-                  "bismark_cpg_calls": 952421,
-                  "last_base_fragment_end": {
-                    "r1_cpg_percent": 46.8,
-                    "r1_chh_percent": 0.7,
-                    "r2_cpg_percent": 45.1,
-                    "r2_chh_percent": 0.8
-                  },
-                  "last_base_interior": {
-                    "r1_cpg_percent": 52.6,
-                    "r1_chh_percent": 0.4,
-                    "r2_cpg_percent": 51.3,
-                    "r2_chh_percent": 0.5
-                  }
-                },
-                "same_pairs": {
-                  "raw_pairs": 100000,
-                  "dropped_by_trim_galore": {
-                    "clip3_zero": 48,
-                    "mirrored": 54,
-                    "only_clip3_zero": 0,
-                    "only_mirrored": 6
-                  },
-                  "mapped_pairs": {
-                    "clip3_zero": 98753,
-                    "mirrored": 98750
-                  },
-                  "pairs_in_both_arms": {
-                    "pairs": 99946,
-                    "clip3_zero": {
-                      "mapped_pairs": 98750,
-                      "cpg_calls": 147507,
-                      "cpg_percent": 50.42
-                    },
-                    "mirrored": {
-                      "mapped_pairs": 98750,
-                      "cpg_calls": 143445,
-                      "cpg_percent": 50.45
-                    },
-                    "cpg_call_change": -4062,
-                    "cpg_call_change_percent": -2.8,
-                    "cpg_level_change_points": 0.03
-                  },
-                  "pairs_only_in_clip3_zero": {
-                    "pairs": 6,
-                    "mapped_pairs": 3,
-                    "cpg_calls": 6,
-                    "cpg_percent": 83.33
-                  },
-                  "pairs_only_in_mirrored": 0
-                }
-              },
-              "em_seq": {
-                "finding": "The mirrored clips do not raise the Bismark unique pairs (364,020 to 362,991), and on the pairs that survive in both arms they cost CITLALI 0.8% of its CpG calls. The CpG level at the last base left after trimming changes from 5.8% to 42.5% in R1 reads at the fragment end (about 100 calls) and from 77.7% to 48.0% in interior R2 reads.",
-                "clip3_zero": {
-                  "lengths": "0,3,0,0",
-                  "bismark_unique_pairs": 364020,
-                  "bismark_unique_percent_of_raw_pairs": 72.8,
-                  "bismark_unique_percent_of_pairs_left": 72.9,
-                  "bismark_chh_percent": 0.3,
-                  "bismark_cpg_calls": 983871,
-                  "last_base_fragment_end": {
-                    "r1_cpg_percent": 5.8,
-                    "r1_chh_percent": 0.4,
-                    "r2_cpg_percent": 61.2,
-                    "r2_chh_percent": 3.8
-                  },
-                  "last_base_interior": {
-                    "r1_cpg_percent": 56.7,
-                    "r1_chh_percent": 0.3,
-                    "r2_cpg_percent": 77.7,
-                    "r2_chh_percent": 0.4
-                  }
-                },
-                "mirrored": {
-                  "lengths": "0,3,3,1",
-                  "bismark_unique_pairs": 362991,
-                  "bismark_unique_percent_of_raw_pairs": 72.6,
-                  "bismark_unique_percent_of_pairs_left": 72.7,
-                  "bismark_chh_percent": 0.3,
-                  "bismark_cpg_calls": 965901,
-                  "last_base_fragment_end": {
-                    "r1_cpg_percent": 42.5,
-                    "r1_chh_percent": 0.8,
-                    "r2_cpg_percent": 54.3,
-                    "r2_chh_percent": 2.3
-                  },
-                  "last_base_interior": {
-                    "r1_cpg_percent": 53.4,
-                    "r1_chh_percent": 0.2,
-                    "r2_cpg_percent": 48.0,
-                    "r2_chh_percent": 0.3
-                  }
-                },
-                "same_pairs": {
-                  "raw_pairs": 100109,
-                  "dropped_by_trim_galore": {
-                    "clip3_zero": 109,
-                    "mirrored": 109,
-                    "only_clip3_zero": 0,
-                    "only_mirrored": 0
-                  },
-                  "mapped_pairs": {
-                    "clip3_zero": 97932,
-                    "mirrored": 97932
-                  },
-                  "pairs_in_both_arms": {
-                    "pairs": 100000,
-                    "clip3_zero": {
-                      "mapped_pairs": 97932,
-                      "cpg_calls": 194432,
-                      "cpg_percent": 50.94
-                    },
-                    "mirrored": {
-                      "mapped_pairs": 97932,
-                      "cpg_calls": 192960,
-                      "cpg_percent": 50.94
-                    },
-                    "cpg_call_change": -1472,
-                    "cpg_call_change_percent": -0.8,
-                    "cpg_level_change_points": 0.0
-                  },
-                  "pairs_only_in_clip3_zero": {
-                    "pairs": 0,
-                    "mapped_pairs": 0,
-                    "cpg_calls": 0,
-                    "cpg_percent": null
-                  },
-                  "pairs_only_in_mirrored": 0
-                }
-              }
-            }
+            "clip3_decision": "No 3-prime clips (decided 2026-12-23, from calibration runs only, before any evaluation run). The mirrored values were never measured, and on the pairs that survive trimming in both arms they cost CITLALI 0.8% of its CpG calls on EM-seq and 2.8% on WGBS. The cost of the decision: of the same 500,000 raw pairs, Bismark places 21,961 fewer uniquely on WGBS without them (77.0% against 81.4%) and 1,029 more on EM-seq (72.8% against 72.6%). A claim that CITLALI recovers more than Bismark must either hold with the mirrored clips too, or be limited to the condition without 3-prime clips. A read that reaches the fragment end is expected to carry the 5-prime bias of the other mate at its 3-prime end; a read that stops inside the fragment is not. With CLIP3 = 0, the interior 3-prime ends show no bias as long as the 5-prime one, but mainly a shift at the last base, because Trim Galore removes a final A of G-to-A reads as possible adapter. A global 3-prime clip also removes these interior bases. last_base_* gives the level at the last base left after trimming. The clip moves that base, so the two arms differ in position and in calls; the values do not show that a bias at the physical fragment end was removed."
           },
           "lengths_rule": "Measure the 5-prime bias of each mate with `citlali calibrate meth` and the Bismark M-bias on calibration_runs only. This sets CLIP5_R1 and CLIP5_R2. CLIP3_R1 and CLIP3_R2 are 0 (see lengths_basis.clip3_decision). Record the four lengths here before any evaluation run is mapped. The 9N primer length is not evidence for a trim length."
-        },
-        "documented_per_tool": {
-          "purpose": "user-facing comparison: each tool as its documentation describes",
-          "citlali": {
-            "wgbs": "raw FASTQ; --trim 3,20 --trim-3p 0. --trim-3p also cuts reads that end inside the fragment, so it stays 0 as in the matched arm.",
-            "em_seq": "raw FASTQ; --trim 0,3 --trim-3p 0. Most adapters are N-masked, so on raw reads there is mostly no adapter sequence to find."
-          },
-          "bismark_biscuit_scbsmap": {
-            "wgbs": "trim_galore as in matched, without --no_poly_g",
-            "em_seq": "trim_galore as in matched, with --trim-n and without --no_poly_g"
-          }
         },
         "calibration_runs": [
           {
@@ -1137,112 +946,17 @@
           "note": "--no_poly_g reproduces version 0.4.2, which had no poly-G detection."
         },
         "matched": {
-          "purpose": "mapper attribution: every tool reads the same FASTQ",
-          "command": "trim_galore --paired --no_poly_g --length 20 --clip_R1 {CLIP5_R1} --clip_R2 {CLIP5_R2} --three_prime_clip_R1 {CLIP3_R1} --three_prime_clip_R2 {CLIP3_R2} --cores {threads} --basename {library} -o {out} {r1} {r2}",
-          "citlali_options": "--trim 0 --trim-3p 0",
           "lengths": {
             "clip5_r1": 10,
             "clip5_r2": 10,
             "clip3_r1": 0,
             "clip3_r2": 0
           },
-          "optional_sensitivity_mirrored_3p": {
-            "use": "Optional sensitivity analysis, not the matched arm: the same command with these 3-prime clips, and the same trimmed FASTQ for all tools. They mirror the 5-prime clip of the other mate (at least 1) and are not a measurement. It is required before a claim that CITLALI recovers more than Bismark, unless the claim is limited to the condition without 3-prime clips.",
-            "lengths": {
-              "clip3_r1": 10,
-              "clip3_r2": 10
-            }
-          },
           "lengths_basis": {
             "clip5_measured": "First 500,000 pairs of SRR19268564 on full GRCm38.p3, with CITLALI at the frozen 50f4aed and Bismark 3.6.0 (2026-12-23). Both mates and both tools show a clear break after cycle 9. Cycle 10 of R1 is borderline, so one base is added. This sets CLIP5_R1 and CLIP5_R2. The recorded lengths raise the Bismark unique pairs from 25.1% to 43.0% of the 500,000 raw pairs. CpG stays low for about the first 5 remaining cycles (up to 9 points); an optional sensitivity check with 15 would show whether it matters.",
-            "clip3_decision": "No 3-prime clips (decided 2026-12-23, from calibration runs only, before any evaluation run). The mirrored values were never measured, and on the pairs that survive trimming in both arms they cost CITLALI 12.7% of its CpG calls. The cost of the decision: of the same 500,000 raw pairs, Bismark places 5,947 fewer uniquely without them (43.0% against 44.2%). A claim that CITLALI recovers more than Bismark must either hold with the mirrored clips too, or be limited to the condition without 3-prime clips. A read that reaches the fragment end is expected to carry the 5-prime bias of the other mate at its 3-prime end; a read that stops inside the fragment is not. With CLIP3 = 0, the interior 3-prime ends show no bias as long as the 5-prime one, but mainly a shift at the last base, because Trim Galore removes a final A of G-to-A reads as possible adapter. A global 3-prime clip also removes these interior bases. last_base_* gives the level at the last base left after trimming. The clip moves that base, so the two arms differ in position and in calls; the values do not show that a bias at the physical fragment end was removed.",
-            "clip3_check": {
-              "setup": "CLIP3 = 0 against the mirrored CLIP3, with the same 5-prime clips and options (2026-12-23). Both arms use the first 500,000 pairs. The Bismark numbers are differences of the whole processing: both arms start from the same 500,000 raw pairs, but Trim Galore drops more pairs with the mirrored clips, so there are two percentages: of the raw pairs (the same in both arms) and of the pairs left in each arm (as Bismark reports it). The last-base values are Bismark calls. same_pairs gives the CITLALI comparison: a fixed set of raw pairs per library, chosen before trimming, with the CpG calls of the pairs that survive in both arms counted separately from those of the pairs that survive in one arm only.",
-              "finding": "The mirrored clips raise the Bismark unique pairs from 215,137 to 221,084 and change the CHH level at the last base left after trimming, in reads at the fragment end (11.9% to 2.4% on R1, 15.2% to 1.9% on R2). On the pairs that survive in both arms they cost CITLALI 12.7% of its CpG calls. In interior R1 reads, the CpG level at that base changes from 89.8% to 73.2%.",
-              "clip3_zero": {
-                "lengths": "10,10,0,0",
-                "bismark_unique_pairs": 215137,
-                "bismark_unique_percent_of_raw_pairs": 43.0,
-                "bismark_unique_percent_of_pairs_left": 43.4,
-                "bismark_chh_percent": 3.7,
-                "bismark_cpg_calls": 330878,
-                "last_base_fragment_end": {
-                  "r1_cpg_percent": 78.3,
-                  "r1_chh_percent": 11.9,
-                  "r2_cpg_percent": 71.4,
-                  "r2_chh_percent": 15.2
-                },
-                "last_base_interior": {
-                  "r1_cpg_percent": 89.8,
-                  "r1_chh_percent": 6.5,
-                  "r2_cpg_percent": 76.2,
-                  "r2_chh_percent": 4.7
-                }
-              },
-              "mirrored": {
-                "lengths": "10,10,10,10",
-                "bismark_unique_pairs": 221084,
-                "bismark_unique_percent_of_raw_pairs": 44.2,
-                "bismark_unique_percent_of_pairs_left": 45.1,
-                "bismark_chh_percent": 3.5,
-                "bismark_cpg_calls": 281904,
-                "last_base_fragment_end": {
-                  "r1_cpg_percent": 67.2,
-                  "r1_chh_percent": 2.4,
-                  "r2_cpg_percent": 57.4,
-                  "r2_chh_percent": 1.9
-                },
-                "last_base_interior": {
-                  "r1_cpg_percent": 73.2,
-                  "r1_chh_percent": 3.9,
-                  "r2_cpg_percent": 73.5,
-                  "r2_chh_percent": 3.8
-                }
-              },
-              "same_pairs": {
-                "raw_pairs": 100000,
-                "dropped_by_trim_galore": {
-                  "clip3_zero": 880,
-                  "mirrored": 2070,
-                  "only_clip3_zero": 0,
-                  "only_mirrored": 1190
-                },
-                "mapped_pairs": {
-                  "clip3_zero": 97420,
-                  "mirrored": 96596
-                },
-                "pairs_in_both_arms": {
-                  "pairs": 97930,
-                  "clip3_zero": {
-                    "mapped_pairs": 96964,
-                    "cpg_calls": 93949,
-                    "cpg_percent": 72.67
-                  },
-                  "mirrored": {
-                    "mapped_pairs": 96596,
-                    "cpg_calls": 82054,
-                    "cpg_percent": 72.21
-                  },
-                  "cpg_call_change": -11895,
-                  "cpg_call_change_percent": -12.7,
-                  "cpg_level_change_points": -0.46
-                },
-                "pairs_only_in_clip3_zero": {
-                  "pairs": 1190,
-                  "mapped_pairs": 456,
-                  "cpg_calls": 251,
-                  "cpg_percent": 50.2
-                },
-                "pairs_only_in_mirrored": 0
-              }
-            }
+            "clip3_decision": "No 3-prime clips (decided 2026-12-23, from calibration runs only, before any evaluation run). The mirrored values were never measured, and on the pairs that survive trimming in both arms they cost CITLALI 12.7% of its CpG calls. The cost of the decision: of the same 500,000 raw pairs, Bismark places 5,947 fewer uniquely without them (43.0% against 44.2%). A claim that CITLALI recovers more than Bismark must either hold with the mirrored clips too, or be limited to the condition without 3-prime clips. A read that reaches the fragment end is expected to carry the 5-prime bias of the other mate at its 3-prime end; a read that stops inside the fragment is not. With CLIP3 = 0, the interior 3-prime ends show no bias as long as the 5-prime one, but mainly a shift at the last base, because Trim Galore removes a final A of G-to-A reads as possible adapter. A global 3-prime clip also removes these interior bases. last_base_* gives the level at the last base left after trimming. The clip moves that base, so the two arms differ in position and in calls; the values do not show that a bias at the physical fragment end was removed."
           },
           "lengths_rule": "Measure the 5-prime bias of each mate with `citlali calibrate meth` and the Bismark M-bias on calibration_runs only. This sets CLIP5_R1 and CLIP5_R2. CLIP3_R1 and CLIP3_R2 are 0 (see lengths_basis.clip3_decision). Record the four lengths here before any evaluation run is mapped. The 9N primer length is not evidence for a trim length."
-        },
-        "documented_per_tool": {
-          "purpose": "user-facing comparison: each tool as its documentation describes",
-          "citlali": "raw FASTQ; --trim 10,10 --trim-3p 0",
-          "bismark_biscuit_scbsmap": "trim_galore as in matched, with --poly_g instead of --no_poly_g. Give --poly_g explicitly, because automatic detection depends on the sample size: for SRR19268564 it stayed off on the 20,000-pair smoke slice and turned on at 500,000 pairs (320 of 500,000 reads detected). There its output is byte-identical to that of explicit --poly_g: both drop 20,258 pairs, against 1,506 with --no_poly_g."
         },
         "calibration_runs": [
           {
@@ -1283,27 +997,6 @@
       "reference": "mouse",
       "direction": "non-directional",
       "direction_basis": "Base composition of the first 20,000 raw pairs, without a mapper: SRR3088017 has 60.0% PBAT-like and 40.0% directional-like pairs, SRR3088015 61.8% and 38.2%. The 500k calibration on full GRCm38.p3 confirms it for SRR3088015: 63.0% PBAT-like and 37.0% directional-like raw pairs, 62.8% and 37.2% of the CITLALI R1 placements at MAPQ >= 20, and 65.4% and 34.6% of the Bismark unique pairs. The control GSE203292 (SRR19268564) has 99.7% PBAT-like pairs. Mapping of the smoke-test slices agreed: about 35% of the placements are original-strand in both CITLALI -d non-directional and Bismark --non_directional. The primers alone suggest PBAT, because the first-strand primer carries the P5 adapter, but -d pbat cannot place the directional pairs. SRR3088018 was not checked.",
-      "non_directional_commands": {
-        "use": "Instead of the directional and PBAT options in commands. Steps not listed here are the same.",
-        "citlali": "citlali run meth -r {citlali_ref} -1 {r1} -2 {r2} -d non-directional --trim {TRIM_5P} --trim-3p {TRIM_3P} -t {threads} -e bam,coverage,merged-coverage -o {out}",
-        "bismark": [
-          "bismark --genome {bismark_genome} -p {threads} {MODE} --non_directional --icpc --unmapped --basename pair -o {out}/pair --temp_dir {out}/pair -1 {r1} -2 {r2}",
-          "bismark --genome {bismark_genome} -p {threads} {MODE} --non_directional --icpc --basename single1 -o {out}/single1 --temp_dir {out}/single1 {out}/pair/pair_unmapped_reads_1.fq.gz",
-          "bismark --genome {bismark_genome} -p {threads} {MODE} --non_directional --icpc --basename single2 -o {out}/single2 --temp_dir {out}/single2 {out}/pair/pair_unmapped_reads_2.fq.gz"
-        ],
-        "bismark_evaluate_sam": "nondir={out}/pair/pair_pe.bam 1={out}/single1/single1.bam 2={out}/single2/single2.bam",
-        "biscuit": [
-          "biscuit align -@ {threads} -Y -b 0 {fasta} {r1} {r2} | dupsifter -O {out}/dupsifter.stat {fasta} - | samtools sort -@ {threads} --write-index -o {out}/marked.bam##idx##{out}/marked.bam.bai -",
-          "biscuit pileup -@ {threads} -5 0 -3 0 -o {out}/calls.vcf {fasta} {out}/marked.bam",
-          "biscuit pileup -@ {threads} -p -5 0 -3 0 -o {out}/calls.include-improper.vcf {fasta} {out}/marked.bam",
-          "biscuit vcf2bed -t cg {out}/calls.vcf > {out}/calls.bed",
-          "biscuit mergecg {fasta} {out}/calls.bed > {out}/merged.bed",
-          "biscuit vcf2bed -t cg {out}/calls.include-improper.vcf > {out}/calls.include-improper.bed",
-          "biscuit mergecg {fasta} {out}/calls.include-improper.bed > {out}/merged.include-improper.bed"
-        ],
-        "biscuit_evaluate_sam": "{out}/marked.bam",
-        "note": "Bismark flags R1 of the PBAT-like pairs as the second mate and R1 of the others as the first, so neither a plain path nor swap= is right for the whole file. nondir= takes the unsorted Bismark output, which holds R1 and then R2 of every pair, and refuses sorted files. BISCUIT keeps R1 as the first mate. Score placements once from marked.bam. These commands test non-proper pair inclusion, not secondary split-alignment inclusion. Report the two pileups separately: calls.vcf uses the default proper-pair filter; calls.include-improper.vcf also admits non-proper pairs (-p). Both commands show the matched end filters (-5 0 -3 0). For documented BISCUIT caller settings omit both end options from both commands: by default three bases are excluded per end and non-proper pairs are excluded unless -p is specified. Leave quality and duplicate filters unchanged."
-      },
       "layout": "2 x 150 nt sequenced; deposited mates average 147 nt",
       "accessions_verified": true,
       "random_priming_verified": true,
@@ -1371,112 +1064,17 @@
           "command": null
         },
         "matched": {
-          "purpose": "mapper attribution: every tool reads the same FASTQ",
-          "command": "trim_galore --paired --no_poly_g --length 20 --clip_R1 {CLIP5_R1} --clip_R2 {CLIP5_R2} --three_prime_clip_R1 {CLIP3_R1} --three_prime_clip_R2 {CLIP3_R2} --cores {threads} --basename {library} -o {out} {r1} {r2}",
-          "citlali_options": "--trim 0 --trim-3p 0",
           "lengths": {
             "clip5_r1": 10,
             "clip5_r2": 10,
             "clip3_r1": 0,
             "clip3_r2": 0
           },
-          "optional_sensitivity_mirrored_3p": {
-            "use": "Optional sensitivity analysis, not the matched arm: the same command with these 3-prime clips, and the same trimmed FASTQ for all tools. They mirror the 5-prime clip of the other mate (at least 1) and are not a measurement. It is required before a claim that CITLALI recovers more than Bismark, unless the claim is limited to the condition without 3-prime clips.",
-            "lengths": {
-              "clip3_r1": 10,
-              "clip3_r2": 10
-            }
-          },
           "lengths_basis": {
             "clip5_measured": "First 500,000 pairs of SRR3088015 on full GRCm38.p3, with CITLALI at the frozen 50f4aed and Bismark 3.6.0 (2026-12-23). The clear break is after cycle 9 in both mates and both tools; cycle 10 of R1 is borderline, so one base is added. This sets CLIP5_R1 and CLIP5_R2. The recorded lengths raise the Bismark unique pairs from 15.6% to 22.1% of the 500,000 raw pairs. CpG stays low for about the first 5 remaining cycles (up to 9 points); an optional sensitivity check with 15 would show whether it matters.",
-            "clip3_decision": "No 3-prime clips (decided 2026-12-23, from calibration runs only, before any evaluation run). The mirrored values were never measured, and on the pairs that survive trimming in both arms they cost CITLALI 3.9% of its CpG calls. The cost of the decision: of the same 500,000 raw pairs, Bismark places 10,111 fewer uniquely without them (22.1% against 24.1%). A claim that CITLALI recovers more than Bismark must either hold with the mirrored clips too, or be limited to the condition without 3-prime clips. A read that reaches the fragment end is expected to carry the 5-prime bias of the other mate at its 3-prime end; a read that stops inside the fragment is not. With CLIP3 = 0, the interior 3-prime ends show no bias as long as the 5-prime one, but mainly a shift at the last base, because Trim Galore removes a final A of G-to-A reads as possible adapter. A global 3-prime clip also removes these interior bases. last_base_* gives the level at the last base left after trimming. The clip moves that base, so the two arms differ in position and in calls; the values do not show that a bias at the physical fragment end was removed.",
-            "clip3_check": {
-              "setup": "CLIP3 = 0 against the mirrored CLIP3, with the same 5-prime clips and options (2026-12-23). Both arms use the first 500,000 pairs. The Bismark numbers are differences of the whole processing: both arms start from the same 500,000 raw pairs, but Trim Galore drops more pairs with the mirrored clips, so there are two percentages: of the raw pairs (the same in both arms) and of the pairs left in each arm (as Bismark reports it). The last-base values are Bismark calls. same_pairs gives the CITLALI comparison: a fixed set of raw pairs per library, chosen before trimming, with the CpG calls of the pairs that survive in both arms counted separately from those of the pairs that survive in one arm only.",
-              "finding": "The mirrored clips raise the Bismark unique pairs from 110,603 to 120,714 and change the CHH level at the last base left after trimming, in reads at the fragment end (17.8% to 3.6% on R1, 17.6% to 4.2% on R2). On the pairs that survive in both arms they cost CITLALI 3.9% of its CpG calls. In interior R1 reads, the CpG level at that base changes from 83.5% to 66.7%.",
-              "clip3_zero": {
-                "lengths": "10,10,0,0",
-                "bismark_unique_pairs": 110603,
-                "bismark_unique_percent_of_raw_pairs": 22.1,
-                "bismark_unique_percent_of_pairs_left": 23.0,
-                "bismark_chh_percent": 1.7,
-                "bismark_cpg_calls": 344087,
-                "last_base_fragment_end": {
-                  "r1_cpg_percent": 57.5,
-                  "r1_chh_percent": 17.8,
-                  "r2_cpg_percent": 58.6,
-                  "r2_chh_percent": 17.6
-                },
-                "last_base_interior": {
-                  "r1_cpg_percent": 83.5,
-                  "r1_chh_percent": 2.0,
-                  "r2_cpg_percent": 75.7,
-                  "r2_chh_percent": 1.8
-                }
-              },
-              "mirrored": {
-                "lengths": "10,10,10,10",
-                "bismark_unique_pairs": 120714,
-                "bismark_unique_percent_of_raw_pairs": 24.1,
-                "bismark_unique_percent_of_pairs_left": 25.5,
-                "bismark_chh_percent": 1.7,
-                "bismark_cpg_calls": 346140,
-                "last_base_fragment_end": {
-                  "r1_cpg_percent": 52.4,
-                  "r1_chh_percent": 3.6,
-                  "r2_cpg_percent": 51.4,
-                  "r2_chh_percent": 4.2
-                },
-                "last_base_interior": {
-                  "r1_cpg_percent": 66.7,
-                  "r1_chh_percent": 1.8,
-                  "r2_cpg_percent": 63.5,
-                  "r2_chh_percent": 1.7
-                }
-              },
-              "same_pairs": {
-                "raw_pairs": 100000,
-                "dropped_by_trim_galore": {
-                  "clip3_zero": 10273,
-                  "mirrored": 12643,
-                  "only_clip3_zero": 0,
-                  "only_mirrored": 2370
-                },
-                "mapped_pairs": {
-                  "clip3_zero": 87385,
-                  "mirrored": 85257
-                },
-                "pairs_in_both_arms": {
-                  "pairs": 87357,
-                  "clip3_zero": {
-                    "mapped_pairs": 85378,
-                    "cpg_calls": 124872,
-                    "cpg_percent": 64.63
-                  },
-                  "mirrored": {
-                    "mapped_pairs": 85257,
-                    "cpg_calls": 120013,
-                    "cpg_percent": 64.61
-                  },
-                  "cpg_call_change": -4859,
-                  "cpg_call_change_percent": -3.9,
-                  "cpg_level_change_points": -0.02
-                },
-                "pairs_only_in_clip3_zero": {
-                  "pairs": 2370,
-                  "mapped_pairs": 2007,
-                  "cpg_calls": 1893,
-                  "cpg_percent": 61.86
-                },
-                "pairs_only_in_mirrored": 0
-              }
-            }
+            "clip3_decision": "No 3-prime clips (decided 2026-12-23, from calibration runs only, before any evaluation run). The mirrored values were never measured, and on the pairs that survive trimming in both arms they cost CITLALI 3.9% of its CpG calls. The cost of the decision: of the same 500,000 raw pairs, Bismark places 10,111 fewer uniquely without them (22.1% against 24.1%). A claim that CITLALI recovers more than Bismark must either hold with the mirrored clips too, or be limited to the condition without 3-prime clips. A read that reaches the fragment end is expected to carry the 5-prime bias of the other mate at its 3-prime end; a read that stops inside the fragment is not. With CLIP3 = 0, the interior 3-prime ends show no bias as long as the 5-prime one, but mainly a shift at the last base, because Trim Galore removes a final A of G-to-A reads as possible adapter. A global 3-prime clip also removes these interior bases. last_base_* gives the level at the last base left after trimming. The clip moves that base, so the two arms differ in position and in calls; the values do not show that a bias at the physical fragment end was removed."
           },
           "lengths_rule": "Measure the 5-prime bias of each mate with `citlali calibrate meth` and the Bismark M-bias on calibration_runs only. This sets CLIP5_R1 and CLIP5_R2. CLIP3_R1 and CLIP3_R2 are 0 (see lengths_basis.clip3_decision). Record the four lengths here before any evaluation run is mapped. The 9N primer length is not evidence for a trim length."
-        },
-        "documented_per_tool": {
-          "purpose": "user-facing comparison: each tool as its documentation describes",
-          "citlali": "raw FASTQ; --trim 10,10 --trim-3p 0",
-          "bismark_biscuit_scbsmap": "trim_galore as in matched, without --no_poly_g"
         },
         "calibration_runs": [
           {
@@ -1848,7 +1446,6 @@
         "biscuit align -@ {threads} -b 1 {fasta} {out}/converted_R1.fq.gz > {out}/biscuit.sam",
         "hairpin_proxy.py score {out}/recovered.sam {test_bam}"
       ],
-      "smoke_test": "First 20,000 pairs of SRR919302: 18,239 recovered (91.2%), 1278 discordant, 464 short, 19 unconverted.",
       "caveats": [
         "The proxy-selected reads depend on BWA-MEM2 and are easier than the library. The selection is not independent ground truth.",
         "E14TG2a is a 129 line, so the reference differs from the sample."
@@ -1989,63 +1586,8 @@
           ]
         }
       ],
-      "insert_evidence": "Measured on the first 500,000 raw pairs of each run on full GRCh38 (2026-12-23), as the outer aligned span of proper pairs with both mates at the MAPQ filter. SRR35758676: median 167 bp with Bowtie 2 end-to-end (MAPQ >= 30), 167 with Bowtie 2 --local (MAPQ >= 30) and 166 with CITLALI (MAPQ >= 20); 51-55% of the pairs are at most 167 bp. SRR35758675: 177, 176 and 175 bp; 34-39% are at most 167 bp. Both are short-insert libraries, and the mates overlap almost completely. An adapter match of at least 5 bp remains in 1.1-1.2% of the R1 and 2.4-3.2% of the R2 reads. The share above 500 bp cannot be compared between the tools, because Bowtie 2 only calls pairs proper up to 500 bp by default.",
       "insert_method": "evaluate.py dna --min-mapq does not filter pairs by the MAPQ of both mates: it only sets the MAPQ count in its disagreement table, and its insert sizes cover all proper pairs. The medians here come from insert_command instead. It takes primary records (samtools view -F 0x900) that are mapped and properly paired (flag 0x2), needs both mates on the same contig and both at MAPQ >= {min_mapq}, and measures the outer aligned span over M, D, N, = and X, without clipped bases.",
       "insert_command": "samtools view -F 0x900 {bam} | python3 -c '\nimport re, sys\nfrom collections import Counter\nminimum, waiting, spans = int(sys.argv[1]), {}, Counter()\nfor line in sys.stdin:\n    name, flag, contig, start, mapq, cigar = line.split(\"\\t\", 6)[:6]\n    if int(flag) & 4 or not int(flag) & 2: continue\n    start = int(start)\n    end = start + sum(int(n) for n, op in re.findall(r\"(\\d+)([MIDNSHP=X])\", cigar) if op in \"MDN=X\")\n    if name not in waiting: waiting[name] = contig, start, end, int(mapq); continue\n    other = waiting.pop(name)\n    if other[0] == contig and min(other[3], int(mapq)) >= minimum: spans[max(other[2], end) - min(other[1], start)] += 1\npairs, seen = sum(spans.values()), 0\nfor span in sorted(spans):\n    seen += spans[span]\n    if 2 * seen >= pairs: break\nprint(\"pairs\", pairs, \"median\", span, \"at most 167 bp\", sum(spans[s] for s in spans if s <= 167))\n' {min_mapq}",
-      "insert_pairs": {
-        "SRR35758676": [
-          {
-            "mapper": "Bowtie 2 end-to-end",
-            "min_mapq": 30,
-            "proper_pairs": 196511,
-            "median": 167
-          },
-          {
-            "mapper": "Bowtie 2 --local",
-            "min_mapq": 30,
-            "proper_pairs": 284874,
-            "median": 167
-          },
-          {
-            "mapper": "CITLALI",
-            "min_mapq": 20,
-            "proper_pairs": 362389,
-            "median": 166
-          },
-          {
-            "mapper": "CITLALI",
-            "min_mapq": 30,
-            "proper_pairs": 352865,
-            "median": 166
-          }
-        ],
-        "SRR35758675": [
-          {
-            "mapper": "Bowtie 2 end-to-end",
-            "min_mapq": 30,
-            "proper_pairs": 204680,
-            "median": 177
-          },
-          {
-            "mapper": "Bowtie 2 --local",
-            "min_mapq": 30,
-            "proper_pairs": 296566,
-            "median": 176
-          },
-          {
-            "mapper": "CITLALI",
-            "min_mapq": 20,
-            "proper_pairs": 373876,
-            "median": 175
-          },
-          {
-            "mapper": "CITLALI",
-            "min_mapq": 30,
-            "proper_pairs": 365339,
-            "median": 174
-          }
-        ]
-      },
       "preprocessing": "matched: trim_galore --paired --no_poly_g for both tools; documented: raw reads for CITLALI",
       "poly_g": {
         "prevalence": "evaluate.py polyg {r1} {r2}, on raw FASTQ; the A, C and T tails give the background",
@@ -2145,97 +1687,7 @@
       "reason": "Healthy plasma cfDNA, 2 x 75 nt, but a TGIRT template-switching library, not an ordinary short-insert one."
     }
   ],
-  "tools": {
-    "pinned_in": "benchmarks/pixi.toml (Bismark 3.6.0, Bowtie 2 2.5.5, BISCUIT 1.11.0, Dupsifter 1.4.0, samtools 1.25, Trim Galore 2.7.0)",
-    "to_install": {
-      "bwa-mem2": "2.3",
-      "fastp": "0.20.1, as in EpiQC",
-      "scBS-map": "https://github.com/wupengomics/scBS-map at 4aab67be46dc9a6228c376f4a140467e9f7d636b, with BS-Seeker2"
-    },
-    "environments": "Install fastp 0.20.1 and bwa-mem2 2.3 in two separate pixi or conda environments, because they need different zlib versions. The bwa-mem2 2.3 package reports its version as 2.2.1, so record the package version.",
-    "citlali": {
-      "commit": "50f4aed254b5be990e4d6dde6c06effd127f80e0",
-      "role": "historical_preparation",
-      "state": "This was main after #70, #71 and the #71 state.rs follow-up fixes in PR #82. The binary SHA-256 is for reproducing preparation, not the preliminary comparison or the final evaluation. The CITLALI command templates and documented_per_tool options record historical settings; since #179, a length no longer excludes the bases of the other mate at the same place. README.md gives the options that target the same physical ends in later versions.",
-      "binary_sha256": "acdc73473b2da539a4c635213a9a31a00196c3c73f325a1536e058d44bc61472"
-    }
-  },
-  "commands": {
-    "citlali_meth_note": "Historical preparation template for tools.citlali.commit. Review command and trim semantics before using a later commit.",
-    "citlali_meth": [
-      "citlali prepare {fasta} -i meth -t {threads} -o {citlali_ref}",
-      "citlali run meth -r {citlali_ref} -1 {r1} -2 {r2} -d {direction} --trim {TRIM_5P} --trim-3p {TRIM_3P} -t {threads} -e bam,coverage,merged-coverage -o {out}"
-    ],
-    "bismark_pe_se_rescue": {
-      "note": "Three separate alignments, each deduplicated alone, then one coverage file. {MODE} is empty here and --local in the next arm. Directional: PE_STRAND empty, R1_STRAND empty, R2_STRAND --pbat. PBAT: PE_STRAND --pbat, R1_STRAND --pbat, R2_STRAND empty. Non-directional: use panels.mouse_pbat_2.non_directional_commands.",
-      "threads": "Bismark -p counts threads per Bowtie 2 process and Bismark refuses less than -p 2. It starts two processes for directional and --pbat runs and four for --non_directional, so a run uses 2 x or 4 x {threads}. Choose -p so that the total matches the other tools.",
-      "names": "Always give --icpc. Without it Bismark joins the FASTQ comment to the read name, the names no longer match the FASTQ, and evaluate.py stops.",
-      "steps": [
-        "bismark prepare {bismark_genome}",
-        "bismark --genome {bismark_genome} -p {threads} {MODE} {PE_STRAND} --icpc --unmapped --basename pair -o {out}/pair --temp_dir {out}/pair -1 {r1} -2 {r2}",
-        "bismark --genome {bismark_genome} -p {threads} {MODE} {R1_STRAND} --icpc --basename single1 -o {out}/single1 --temp_dir {out}/single1 {out}/pair/pair_unmapped_reads_1.fq.gz",
-        "bismark --genome {bismark_genome} -p {threads} {MODE} {R2_STRAND} --icpc --basename single2 -o {out}/single2 --temp_dir {out}/single2 {out}/pair/pair_unmapped_reads_2.fq.gz",
-        "in each folder: bismark dedup {-p for pair, -s for singles} --bam --outfile dedup {bam} && bismark extract {-p or -s} --gzip dedup.deduplicated.bam",
-        "bismark bedgraph -o merged.bedGraph.gz --dir {out} {out}/*/CpG_*.txt.gz",
-        "bismark cov2cyt --merge_CpGs --gzip -g {bismark_genome} --dir {out} -o cpg {out}/merged.bismark.cov.gz"
-      ],
-      "evaluate_sam_note": "PBAT: write swap={out}/pair/pair_pe.bam, because Bismark flags R1 of a PBAT pair as the second mate.",
-      "evaluate_sam": "{out}/pair/pair_pe.bam 1={out}/single1/single1.bam 2={out}/single2/single2.bam"
-    },
-    "bismark_local": "The same steps with MODE = --local. Report soft-clipped recovery against bismark_pe_se_rescue with evaluate.py recovery; Bismark reports no split placement.",
-    "biscuit_dupsifter": {
-      "note": "For PBAT, give R2 before R1 and add -p to pileup. BISCUIT then flags R2 as the first mate, so give evaluate.py swap={out}/marked.bam. For a non-directional library, use -b 0 with R1 before R2 and no swap=. For GSE76261, run pileup both without and with -p, as in non_directional_commands.",
-      "steps": [
-        "samtools faidx {fasta} && biscuit index {fasta}",
-        "biscuit align -@ {threads} -Y -b 1 {fasta} {r1} {r2} | dupsifter -O {out}/dupsifter.stat {fasta} - | samtools sort -@ {threads} --write-index -o {out}/marked.bam##idx##{out}/marked.bam.bai -",
-        "biscuit pileup -@ {threads} -5 0 -3 0 -o {out}/calls.vcf {fasta} {out}/marked.bam",
-        "biscuit vcf2bed -t cg {out}/calls.vcf > {out}/calls.bed",
-        "biscuit mergecg {fasta} {out}/calls.bed > {out}/merged.bed"
-      ],
-      "documented_arm": "use the default end filters of biscuit pileup"
-    },
-    "scbs_map": {
-      "optional": true,
-      "compatible_panels": [
-        "mouse_pbat_1",
-        "mouse_pbat_2"
-      ],
-      "use": "split-recovery claim only; each mate is mapped as single-end",
-      "step": "perl scBS-map.pl -l 1 -n 10 -p {threads} -f {mate}.fastq.gz -g {fasta} -o {out}/{mate}.bam",
-      "note": "Use the already preprocessed FASTQ. In the pinned program -l is the one-based start of the retained sequence: -l 1 removes zero extra bases, while -l 0 falls back to 10 and removes nine. Reads shorter than 35 bases after this step are excluded; report their number per mate against the original input denominator. The tool remaps unaligned reads locally and does not write SA tags."
-    },
-    "citlali_dna": [
-      "citlali prepare {fasta} -i dna -t {threads} -o {citlali_ref}",
-      "citlali run dna -r {citlali_ref} -1 {r1} -2 {r2} -t {threads} -o {out}"
-    ],
-    "bwa_mem2": [
-      "bwa-mem2 index {fasta}",
-      "bwa-mem2 mem -t {threads} {fasta} {r1} {r2} | samtools sort -@ {threads} --write-index -o {out}/bwa.bam##idx##{out}/bwa.bam.bai -"
-    ],
-    "bowtie2": [
-      "bowtie2-build --threads {threads} {fasta} {bowtie2_index}",
-      "bowtie2 -p {threads} -x {bowtie2_index} -1 {r1} -2 {r2} | samtools sort -@ {threads} --write-index -o {out}/bowtie2.bam##idx##{out}/bowtie2.bam.bai -",
-      "as a second arm, the same with --local"
-    ]
-  },
   "evaluation": {
-    "preliminary_subset": {
-      "mapper_commit": "f6ca86f0789c40db9a8ea1ac97f427f982285898",
-      "pairs_per_library": 100000,
-      "seed": 72,
-      "runs": {
-        "wgbs": "SRR13051081",
-        "em_seq": "SRR13051260",
-        "pbat_1": "SRR19268566",
-        "pbat_2": "SRR3088018"
-      },
-      "results": "https://github.com/K81ta/citlali/issues/72#issuecomment-8022875733",
-      "scope": "Separate specimens or libraries from the calibration studies, not independent studies. These inputs and results must not be used for tuning or treated as the final evaluation."
-    },
-    "final_evaluation": {
-      "mapper_commit": null,
-      "shared_pin_with_issue": 73
-    },
     "rules": [
       "Give every tool the same input fragments. If a subset is needed, draw it once by a fixed seed and record its SHA-256 before mapping.",
       "Mapping rate, agreement between tools and replicate concordance are not per-read truth.",
@@ -2245,11 +1697,6 @@
     "poly_g": "With --sam, read confident_mapped_fraction (MAPQ >= 20, not ZT:i:1) next to mapped_fraction. In the first 500,000 pairs of SRR19268564 (GSE203292) on full GRCm38.p3, 3.38% of the R2 reads (16,900) have a poly-G tail. CITLALI maps 99.40% of them, but only 0.67% confidently, against 67.69% of the R2 reads without a tail.",
     "additional_sites": "Describe additional CpGs that agree with ONT or EPIC as concordant with an orthogonal assay, not as confirmed placement rescues.",
     "denominator": "Give recovery, gains, endpoints and dna the raw FASTQ with --input-fastq, and the trimmed FASTQ with --trimmed-fastq. Bismark writes unmapped reads to FASTQ, not BAM, so its unmapped reads appear as missing_from_output.",
-    "remaining_issue_72_work": [
-      "resolve manual_confirmation",
-      "check the sort order of every EM-seq evaluation FASTQ, and sample any subset of a coordinate-sorted one uniformly across the full file",
-      "record the exact mapper commit jointly with issue #73, verify the command settings, and run the final held-out panels"
-    ],
     "true_3p_endpoints": "evaluate.py endpoints classifies pairs from the raw FASTQ alone. Take the adapter of each mate from the library protocol; an adapter in a CITLALI report is not independent evidence.",
     "dna_placement": "evaluate.py dna compares CITLALI with BWA-MEM2 (standard_dna) or Bowtie 2 (short_fragment_dna, short_read_dna) on the pairs of the raw FASTQ. No aligner is the truth. Use bases and bases_by_stratum only when both tools receive the exact same preprocessed FASTQ: evaluate.py checks BAM read lengths only and cannot distinguish 5′-trimmed from 3′-trimmed reads of equal length. Do not report per-base coordinate agreement for tool-specific preprocessing arms unless the offsets are aligned back to the raw FASTQ."
   }

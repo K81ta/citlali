@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Simulate bisulfite read pairs whose origin and CpG states are known.
+"""Simulate bisulfite reads whose origin and CpG states are known.
 
 Writes R1.fastq.gz, R2.fastq.gz and truth.tsv.gz. Only the Python standard
 library is needed, and the same arguments always give the same files.
 
+`--single` omits R2, its truth and simulated PCR copies.
 `--example` writes the reads shipped in example/ instead.
 
 The opt-in pbat-readthrough-n6 and pbat-readthrough-n9 conditions add random
@@ -23,6 +24,8 @@ Truth columns:
 import argparse
 import gzip
 import random
+import re
+from itertools import pairwise
 from pathlib import Path
 
 READ_LENGTH = 100
@@ -38,6 +41,9 @@ CONDITIONS = {
     'short': ('directional', [(30, 90)], 0, 0.0),
     'pbat': ('pbat', [(110, 300)], 6, 0.0),
     'chimera': ('pbat', [(55, 150), (55, 150)], 6, 0.0),
+    'wgbs-mixed': ('non-directional', [(150, 400)], 0, 0.1),
+    'pbat-mixed': ('non-directional', [(110, 300)], 6, 0.0),
+    'rrbs': ('directional', [(40, 220)], 0, 0.0),
 }
 # Keep these separate so both this script and compare.py retain their defaults.
 # Vary the end from a long adapter tail to a partially sequenced copied primer.
@@ -79,6 +85,16 @@ def sample_segment(rng, genome, contigs, weights, length):
         start = rng.randrange(1, len(genome[contig]) - length - 1)
         if set(genome[contig][start - 1:start + length + 1]) <= set('ACGT'):
             return contig, start, start + length, rng.choice('+-')
+
+
+def mspi_fragments(genome, minimum, maximum):
+    """Size-select complete C|CGG digests with two bases of 3' fill-in."""
+    for contig, seq in genome.items():
+        cuts = (match.start() + 1 for match in re.finditer('CCGG', seq))
+        for start, cut in pairwise(cuts):
+            end = cut + 2
+            if minimum <= end - start <= maximum and not re.search('[^ACGT]', seq[start:end]):
+                yield contig, start, end
 
 
 def convert(rng, genome, segments):
@@ -129,7 +145,7 @@ def sequence_read(rng, template, adapter):
     return bases, ''.join(chr(q + 33) for q in qualities)
 
 
-def simulate(genome, condition, pairs, seed):
+def simulate(genome, condition, pairs, seed, single=False):
     copied = condition in READ_THROUGH
     if copied:
         direction, lengths, clip, copies = READ_THROUGH[condition]
@@ -138,25 +154,44 @@ def simulate(genome, condition, pairs, seed):
     rng = random.Random(f'{condition}:{seed}')
     contigs = [name for name in genome if len(genome[name]) > 1000]
     weights = [len(genome[name]) for name in contigs]
-    previous = None
+    if condition == 'rrbs':
+        fragments = list(mspi_fragments(genome, *lengths[0]))
+        if not fragments:
+            raise ValueError('No size-selected MspI fragments in the reference')
+    if direction == 'non-directional':
+        orientations = [i % 2 == 1 for i in range(pairs)]
+        rng.shuffle(orientations)
+    previous = {}
     for number in range(pairs):
         name = f'{condition}_{number}'
-        if previous and rng.random() < copies:
-            original, templates, segments, cpgs = previous
+        pbat = orientations[number] if direction == 'non-directional' else direction == 'pbat'
+        if not single and pbat in previous and rng.random() < copies:
+            original, templates, segments, cpgs = previous[pbat]
         else:
-            segments = [sample_segment(rng, genome, contigs, weights, rng.randint(*size)) for size in lengths]
+            if condition == 'rrbs':
+                segments = [(*rng.choice(fragments), rng.choice('+-'))]
+            else:
+                segments = [sample_segment(rng, genome, contigs, weights, rng.randint(*size)) for size in lengths]
             converted, states = convert(rng, genome, segments)
             if condition == 'example':
                 converted, states = fill_in(rng, converted, states)
+            if condition == 'rrbs':
+                # In either orientation the synthesized CG converts to TG.
+                converted = converted[:-2] + 'TG'
+                states[-2:] = [None, None]
             size = len(converted)
             # Every genomic base fits between the synthetic primers and is
             # sequenced by both mates in the copied-primer panel.
-            covered = range(size) if copied else [
-                i for i in range(size) if clip <= i < READ_LENGTH or size - READ_LENGTH <= i < size - clip
-            ]
-            cpgs = [states[i] for i in covered if states[i]]
+            if single and not copied:
+                visible = (states[::-1] if pbat else states)[clip:READ_LENGTH]
+            else:
+                visible = states if copied else [
+                    state for i, state in enumerate(states)
+                    if clip <= i < READ_LENGTH or size - READ_LENGTH <= i < size - clip
+                ]
+            cpgs = [state for state in visible if state]
             templates = [converted, revcomp(converted)]
-            if direction == 'pbat':
+            if pbat:
                 templates.reverse()
                 segments = [(c, s, e, '-' if strand == '+' else '+') for c, s, e, strand in reversed(segments)]
             if copied:
@@ -166,7 +201,9 @@ def simulate(genome, condition, pairs, seed):
             else:
                 templates = [add_primer(rng, template, clip) for template in templates]
             original = name
-            previous = original, templates, segments, cpgs
+            previous[pbat] = original, templates, segments, cpgs
+        if single:
+            templates = templates[:1]
         reads = [sequence_read(rng, template, adapter) for template, adapter in zip(templates, ADAPTERS)]
         row = (name, original, str(clip),
                ','.join(f'{c}:{s}-{e}:{strand}' for c, s, e, strand in segments),
@@ -178,10 +215,11 @@ def write_gzip(path, text):
     path.write_bytes(gzip.compress(text.encode(), 9, mtime=0))
 
 
-def write_panel(genome, condition, pairs, seed, out, prefix=''):
+def write_panel(genome, condition, pairs, seed, out, prefix='', single=False):
     out.mkdir(parents=True, exist_ok=True)
-    fastqs, truth = ([], []), ['name\toriginal\tclip\tsegments\tcpgs\n']
-    for name, reads, row in simulate(genome, condition, pairs, seed):
+    fastqs = [[] for _ in range(1 if single else 2)]
+    truth = ['name\toriginal\tclip\tsegments\tcpgs\n']
+    for name, reads, row in simulate(genome, condition, pairs, seed, single):
         for fastq, (bases, qualities) in zip(fastqs, reads):
             fastq.append(f'@{name}\n{bases}\n+\n{qualities}\n')
         truth.append('\t'.join(row) + '\n')
@@ -196,7 +234,9 @@ if __name__ == '__main__':
     parser.add_argument('reference', type=Path, help='FASTA, plain or gzip')
     parser.add_argument('out', type=Path, help='output directory; one subdirectory per condition')
     parser.add_argument('--example', action='store_true', help='write the reads of example/ straight into `out`')
-    parser.add_argument('--conditions', nargs='+', choices=[*CONDITIONS, *READ_THROUGH], default=list(CONDITIONS))
+    parser.add_argument('--conditions', nargs='+', choices=[*CONDITIONS, *READ_THROUGH],
+                        default=['wgbs', 'short', 'pbat', 'chimera'])
+    parser.add_argument('--single', action='store_true', help='sequence only R1')
     parser.add_argument('--pairs', type=int, default=10000)
     parser.add_argument('--seed', type=int, default=1)
     args = parser.parse_args()
@@ -205,4 +245,4 @@ if __name__ == '__main__':
         write_panel(genome, 'example', EXAMPLE_PAIRS, 1, args.out, 'sample_')
     else:
         for condition in args.conditions:
-            write_panel(genome, condition, args.pairs, args.seed, args.out / condition)
+            write_panel(genome, condition, args.pairs, args.seed, args.out / condition, single=args.single)
